@@ -2,5 +2,14 @@
 
 name: azure-proactive-agent
 
-# M0 はインフラだけ。アプリのコンテナー（services）は M1 以降で足す。
 # infra/main.bicep と infra/main.parameters.json は azd の既定の場所なので、infra の指定は省く。
+# hosted agent（agent/）は azd の services には入れず、scripts/deploy_agent.py で Foundry にデプロイする。
+services:
+  worker:
+    project: .
+    language: python
+    host: containerapp
+    docker:
+      path: ./Dockerfile
+      # ローカルに Docker がなくても動くよう、イメージは Container Registry の中でビルドする。
+      remoteBuild: true

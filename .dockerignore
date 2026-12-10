@@ -1,0 +1,15 @@
+.git
+.claude
+.azure
+.venv
+.github
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+agent
+demo
+docs
+infra
+scripts
+tests

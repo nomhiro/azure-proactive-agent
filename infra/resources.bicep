@@ -15,6 +15,7 @@ param principalId string = ''
 param principalType string = 'User'
 param modelSkuName string
 param modelCapacity int
+param workerImage string
 
 // 命名: 略称 + リソーストークン。
 var abbrs = {
@@ -27,6 +28,7 @@ var abbrs = {
   serviceBus: 'sb-'
   containerRegistry: 'cr'
   containerAppsEnvironment: 'cae-'
+  containerApp: 'ca-worker-'
   foundryAccount: 'aif-'
   foundryProject: 'proj-'
 }
@@ -39,6 +41,7 @@ var serviceBusNamespaceName = '${abbrs.serviceBus}${resourceToken}'
 var containerRegistryName = '${abbrs.containerRegistry}${resourceToken}'
 var foundryAccountName = '${abbrs.foundryAccount}${resourceToken}'
 var foundryProjectName = '${abbrs.foundryProject}${resourceToken}'
+var workerAppName = '${abbrs.containerApp}${resourceToken}'
 
 // 固定の名前。後のマイルストーンのコードがこの名前を前提にする。
 var memoryContainerName = 'memory'
@@ -73,6 +76,8 @@ func assignRole(principals array, role string) array =>
 // 組み込みロール。GUID は Microsoft Learn で確認したもの（docs/design.md 13章）。
 // Foundry User は旧名 Azure AI User。名前の変更中なので GUID で指定する。
 var foundryUserRoleId = '53ca6127-db72-4b80-b1b0-d745d6d5456d'
+// Foundry Agent Consumer。エージェントのエンドポイントを呼ぶだけの利用者に付ける（worker 用）。
+var foundryAgentConsumerRoleId = 'eed3b665-ab3a-47b6-8f48-c9382fb1dad6'
 
 // 監視
 module logAnalytics 'br/public:avm/res/operational-insights/workspace:0.16.2' = {
@@ -312,7 +317,9 @@ module foundry 'br/public:avm/res/cognitive-services/account:0.19.3' = {
         }
       }
     ]
-    roleAssignments: assignRole(dataPlanePrincipals, foundryUserRoleId)
+    // Foundry User は開発者（azd を実行した人）だけ。worker は呼ぶだけなので、
+    // プロジェクトのスコープの Foundry Agent Consumer を付ける（下の workerAgentConsumer）。
+    roleAssignments: assignRole(developerPrincipals, foundryUserRoleId)
   }
 }
 
@@ -337,6 +344,90 @@ resource foundryProject 'Microsoft.CognitiveServices/accounts/projects@2025-06-0
   dependsOn: [foundry]
 }
 
+// worker は hosted agent を呼ぶだけなので、Foundry Agent Consumer をプロジェクトのスコープで付ける。
+// エージェント単位のスコープは、エージェントが Bicep の管理外（データプレーンで作る）なので使えない。
+resource workerAgentConsumer 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(foundryProject.id, workerIdentityName, foundryAgentConsumerRoleId)
+  scope: foundryProject
+  properties: {
+    roleDefinitionId: subscriptionResourceId(
+      'Microsoft.Authorization/roleDefinitions',
+      foundryAgentConsumerRoleId
+    )
+    principalId: workerIdentity.outputs.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// worker（D7）。Service Bus の inbox の長さで 0 から増える。インバウンドの通信は受けない。
+// イメージは azd deploy が入れ替える（azure.yaml の services.worker。azd-service-name のタグで対応づける）。
+module workerApp 'br/public:avm/res/app/container-app:0.23.1' = {
+  name: 'worker-app'
+  params: {
+    name: workerAppName
+    location: location
+    tags: union(tags, { 'azd-service-name': 'worker' })
+    environmentResourceId: containerAppsEnvironment.outputs.resourceId
+    workloadProfileName: 'Consumption'
+    disableIngress: true
+    activeRevisionsMode: 'Single'
+    managedIdentities: {
+      userAssignedResourceIds: [workerIdentity.outputs.resourceId]
+    }
+    // ACR からのイメージの取得は worker の Managed Identity（AcrPull）。パスワードは使わない。
+    registries: [
+      {
+        server: containerRegistry.outputs.loginServer
+        identity: workerIdentity.outputs.resourceId
+      }
+    ]
+    containers: [
+      {
+        name: 'worker'
+        image: workerImage
+        resources: {
+          cpu: json('0.25')
+          memory: '0.5Gi'
+        }
+        env: [
+          // DefaultAzureCredential が worker の Managed Identity を選ぶのに使う。
+          { name: 'AZURE_CLIENT_ID', value: workerIdentity.outputs.clientId }
+          { name: 'AZURE_SERVICEBUS_ENDPOINT', value: serviceBus.outputs.serviceBusEndpoint }
+          { name: 'AZURE_STORAGE_BLOB_ENDPOINT', value: storage.outputs.primaryBlobEndpoint }
+          { name: 'AZURE_MEMORY_CONTAINER_NAME', value: memoryContainerName }
+          {
+            name: 'AZURE_FOUNDRY_PROJECT_ENDPOINT'
+            value: 'https://${foundryAccountName}.services.ai.azure.com/api/projects/${foundryProjectName}'
+          }
+        ]
+      }
+    ]
+    scaleSettings: {
+      // 眠っている間は課金されない。inbox にメッセージがあると 1 つ起き、プロジェクト（session）が
+      // 増えると最大 3 つまで増える。
+      minReplicas: 0
+      maxReplicas: 3
+      pollingInterval: 15
+      rules: [
+        {
+          name: 'inbox-messages'
+          custom: {
+            type: 'azure-servicebus'
+            metadata: {
+              queueName: 'inbox'
+              namespace: serviceBusNamespaceName
+              messageCount: '1'
+            }
+            // KEDA が worker の Managed Identity でキューの長さを読む（Data Owner を付けてある）。
+            identity: workerIdentity.outputs.resourceId
+          }
+        }
+      ]
+    }
+  }
+  dependsOn: [workerAgentConsumer]
+}
+
 // 出力。エンドポイント、名前、Managed Identity の clientId だけ。
 output workerIdentityName string = workerIdentity.outputs.name
 output workerIdentityClientId string = workerIdentity.outputs.clientId
@@ -355,6 +446,7 @@ output serviceBusEndpoint string = serviceBus.outputs.serviceBusEndpoint
 output containerRegistryName string = containerRegistry.outputs.name
 output containerRegistryEndpoint string = containerRegistry.outputs.loginServer
 output containerAppsEnvironmentName string = containerAppsEnvironment.outputs.name
+output workerAppName string = workerApp.outputs.name
 output foundryAccountName string = foundry.outputs.name
 output foundryEndpoint string = foundry.outputs.endpoint
 output foundryProjectName string = foundryProject.name

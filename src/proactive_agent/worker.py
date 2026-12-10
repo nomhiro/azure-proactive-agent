@@ -14,6 +14,8 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import signal
+import sys
 import time
 from collections.abc import Sequence
 
@@ -164,7 +166,18 @@ def serve_forever(
             time.sleep(FAILURE_BACKOFF_SECONDS)
 
 
+def _exit_on_sigterm(signum: int, frame: object) -> None:
+    """コンテナの停止（revision の再起動やスケールイン）。進行中の run は捨てて終わる。
+
+    SystemExit が finally を通るので、hosted agent の session は止まり、ロックは手放される。
+    complete していないメッセージは別の worker に再配信される（run は最初からやり直す）。
+    PID 1 は SIGTERM の既定の動作を持たないので、ハンドラーがないと猶予の30秒まで止まらない。
+    """
+    sys.exit(128 + signum)
+
+
 def main() -> None:
+    signal.signal(signal.SIGTERM, _exit_on_sigterm)
     parser = argparse.ArgumentParser(description="inbox から run を動かす worker")
     parser.add_argument("--azd-env", action="store_true", help="azd の環境変数を読む（ローカル用）")
     args = parser.parse_args()

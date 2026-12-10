@@ -24,6 +24,9 @@ param modelSkuName string = 'GlobalStandard'
 @description('モデルのデプロイの容量。1 が毎分 1,000 トークン。')
 param modelCapacity int = 10
 
+@description('worker のイメージ。初回の provision は、azd deploy がイメージを押すまでの仮のイメージを使う。azd deploy のあとは azd が SERVICE_WORKER_IMAGE_NAME に入れるので、再度 provision してもイメージは戻らない。')
+param workerImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+
 // 同じサブスクリプションで別のテンプレートが同じ環境名を使っても衝突しないよう、
 // リソースグループ名とトークンにこのリポジトリの名前を入れる。
 // 衝突すると、azd は既存のリソースグループのリソースを上書きする。
@@ -57,6 +60,7 @@ module resources 'resources.bicep' = {
     principalType: principalType
     modelSkuName: modelSkuName
     modelCapacity: modelCapacity
+    workerImage: workerImage
   }
 }
 
@@ -82,6 +86,7 @@ output AZURE_SERVICEBUS_ENDPOINT string = resources.outputs.serviceBusEndpoint
 output AZURE_CONTAINER_REGISTRY_NAME string = resources.outputs.containerRegistryName
 output AZURE_CONTAINER_REGISTRY_ENDPOINT string = resources.outputs.containerRegistryEndpoint
 output AZURE_CONTAINER_APPS_ENVIRONMENT_NAME string = resources.outputs.containerAppsEnvironmentName
+output AZURE_WORKER_APP_NAME string = resources.outputs.workerAppName
 output AZURE_FOUNDRY_ACCOUNT_NAME string = resources.outputs.foundryAccountName
 output AZURE_FOUNDRY_ENDPOINT string = resources.outputs.foundryEndpoint
 output AZURE_FOUNDRY_PROJECT_NAME string = resources.outputs.foundryProjectName
