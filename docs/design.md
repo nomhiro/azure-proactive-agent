@@ -1,6 +1,6 @@
 # 設計書: Azure 上のプロアクティブエージェント（ドラフト）
 
-状態: v0.5（2026-12-10）。決定事項 D1〜D11 がそろった。試作の結果で見直す点は10章にある。M0 のインフラは13章にある。
+状態: v0.6（2026-12-10）。決定事項 D1〜D11 がそろった。試作の結果で見直す点は10章にある。M0 のインフラは13章、M1 の実装と確かめた結果は14章にある。
 
 v0.2 での変更: 社内外のシステムからイベントを受け付ける汎用の Event Gateway と、エージェントを起こすかどうかを判断する Triage を、inbox の手前に追加した（4.1、4.2）。
 
@@ -9,6 +9,8 @@ v0.3 での変更: D2〜D7 を決めた。エージェント本体を Foundry �
 v0.4 での変更: エージェントの単位を個人からチームとプロジェクトに変えた（1章）。「購読」を「担当割り当て」に改めた。D8〜D11 を決めた。UI と試し方を11章に書いた。ユースケースを開発プロジェクトの進行管理に決め、12章に書いた（D1）。D9 は gpt-6-luna の Decisions API にした。
 
 v0.5 での変更: M0 で作るインフラを13章に書いた。
+
+v0.6 での変更: M1 の実装と、Azure で確かめた結果を14章に書いた。10章と13章を、確かめた結果に合わせて直した。
 
 ## 1. 目的
 
@@ -548,7 +550,7 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 | # | 内容 | 完了の確かめ方 |
 |---|---|---|
 | M0 | リポジトリの骨組み、Bicep / azd、CI | `azd provision` が通る |
-| M1 | Inbox、Worker、hosted agent（memory の読み書き、関数呼び出しの往復） | 最初に、関数呼び出しで止めて後から再開できることを確かめる。2件のイベントが1回の run にまとまる。worker を落としてもイベントが再処理される |
+| M1（済。14章） | Inbox、Worker、hosted agent（memory の読み書き、関数呼び出しの往復） | 最初に、関数呼び出しで止めて後から再開できることを確かめる。2件のイベントが1回の run にまとまる。worker を落としてもイベントが再処理される |
 | M2 | Event Gateway、Triage、運用コンソール（イベント送信とタイムライン） | 運用コンソールから GitHub の webhook と同じ形の CloudEvent を送ると、ルールで決まるものは決まり、決まらないものはモデルが判断する。GitHub の署名検証が通る。同じイベントを2回送っても1回しか処理されない。判断ログに全件が残る |
 | M3 | Timers（Follow-up、Schedule） | 毎朝の brief が届き、保留イベントがまとめて報告される。フォローアップが期限どおりに起きる |
 | M4 | Outbox と Teams ボット | プロジェクトのチャネルに通知が届き、続報が同じスレッドに返る。レート制限で 429 が返っても再試行で届く |
@@ -580,15 +582,15 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 
 ## 10. 試作で確かめること
 
-- Service Bus の session を有効にしたキューで、セッション単位にまとめて受信し、ロックを保ったまま数分の run を回せるか（ロックの更新を含む）
-- ローカル開発に Service Bus エミュレーターを使えるか。エミュレーターは Docker で動き、Windows では WSL が要る。Entra ID 連携はなく、メッセージの TTL は既定で1時間である。session への対応はドキュメントに明記がないので、実際に試す（[出典](https://learn.microsoft.com/azure/service-bus-messaging/overview-emulator)、抜粋）
+- 済（2026-12-10）: Service Bus の session を有効にしたキューで、セッション単位にまとめて受信できた（2件を1回の run に。14.4）。ロック（1分）より長い150秒の run でも、`AutoLockRenewer` で session のロックを保って complete できた。分単位の長い run（数分から十数分）は、まだ確かめていない
+- ローカル開発に Service Bus エミュレーターを使えるか（M1 は試していない。M1 のローカル確認は Azure の Service Bus に自分の Entra ID で入って行った）。エミュレーターは Docker で動き、Windows では WSL が要る。Entra ID 連携はなく、メッセージの TTL は既定で1時間である。session への対応はドキュメントに明記がないので、実際に試す（[出典](https://learn.microsoft.com/azure/service-bus-messaging/overview-emulator)、抜粋）
 - outbox に書いた後、complete する前に worker を止め、再処理で二重送信にならないことを確かめる
 - 同じアラートを短時間に大量に送り、Triage が correlation key で1件にまとめて起こすことを確かめる（嵐の抑制）
 - イベントの `data` にエージェントへの指示を埋め込んだ場合に、Triage の判断が `wake` 以外の副作用を起こさないことを確かめる
 - Teams ボットから、プロジェクトのチャネルに proactive に承認カードを投稿し、承認者のロールを持つメンバーが押した結果だけを受け付けられるか
 - 済（2026-12-10）: hosted agent で、worker 側のツールの呼び出しが `function_call` として呼び出し元に返り、session を止めて約13分後に `function_call_output` を渡して再開できた。D2 は維持する。ただし、ツールの定義は呼び出しのたびに渡せず、agent の version に固定する（4.9）
 - 数日後に `function_call_output` を渡して再開できるか（分単位までしか確かめていない）
-- Foundry Agent Consumer ロールだけで、hosted agent の呼び出しと session の `:stop` ができるか。デプロイに Foundry Project Manager が要るか（試作は Owner で実行した）
+- 済（2026-12-10）: worker の Managed Identity に Foundry Agent Consumer だけを付けて、conversation の作成と応答、memory の往復が通った。session の `:stop` も通ったと見られる（警告が出ず、session の最終アクセス時刻が run の終わりと一致。直接の応答は未確認）。デプロイに Foundry Project Manager が要るかは未確認（デプロイは Owner で行った）。エージェント単位のスコープは Bicep で書けないので、プロジェクトのスコープで付けた（14章）
 - worker の Managed Identity 1つで全プロジェクト分を呼ぶ構成で、Foundry の呼び出し元ごとの session 分離を使えるか
 - gpt-6-luna の Decisions API が Japan East のデプロイで使えるか。Triage のイベントで、しきい値をいくつにすれば見逃しとうるささの釣り合いが取れるか
 
@@ -747,7 +749,7 @@ GitHub のアカウントと Teams のユーザーの対応はこの表で持つ
 
 ## 13. インフラ（M0）
 
-M0 の完了条件は `azd provision` が通ることである（8章）。後のマイルストーンが共通で使う土台だけを作り、API Management、Function、Cosmos DB のコンテナー、アプリのコンテナー、Teams ボットは作らない。
+M0 の完了条件は `azd provision` が通ることである（8章）。後のマイルストーンが共通で使う土台だけを作り、API Management、Function、Cosmos DB のコンテナー、アプリのコンテナー、Teams ボットは作らない。worker の Container App は M1 で足した（14章）。
 
 ### 13.1 構成
 
@@ -764,12 +766,13 @@ M0 の完了条件は `azd provision` が通ることである（8章）。後�
 | Container Registry | Basic、管理者ユーザー無効 | worker 等のイメージ（D7） |
 | Container Apps 環境 | workload profiles（Consumption）、ログは送信先を Azure Monitor にして、診断設定で Log Analytics に送る | worker 等を載せる先（D7） |
 | Foundry | AIServices アカウント（キー認証無効、プロジェクト管理あり）とプロジェクト。モデル `gpt-6-luna`（GlobalStandard、容量10）をデプロイ | D3 と D9 |
+| Container App（M1） | worker。ingress なし、最小0、最大3、0.25 vCPU、0.5 GiB。KEDA の `azure-servicebus` ルールで inbox の長さを見て起きる（14.3） | D7。手足の実行 |
 
 デプロイの種類と容量は `modelSkuName` と `modelCapacity` のパラメーターで変えられる。D3 のとおり、データの所在に要件があるときは `DataZoneStandard` に切り替える。
 
 ### 13.2 ロールの割り当て
 
-worker の Managed Identity と、`azd` を実行した人（`principalId`。ローカル開発用）の両方に付ける。AcrPull だけは worker のみ。いずれもリソースのスコープで付け、サブスクリプション全体には付けない。
+worker の Managed Identity と、`azd` を実行した人（`principalId`。ローカル開発用）の両方に付ける。AcrPull と Foundry Agent Consumer は worker のみで、Foundry User は `azd` を実行した人のみ。いずれもリソースのスコープで付け、サブスクリプション全体には付けない。
 
 | 対象 | ロール | 備考 |
 |---|---|---|
@@ -777,7 +780,8 @@ worker の Managed Identity と、`azd` を実行した人（`principalId`。ロ
 | Storage | Storage Blob Data Contributor | |
 | Cosmos DB | Cosmos DB Built-in Data Contributor（`00000000-0000-0000-0000-000000000002`） | アカウント内の SQL ロール。ARM の RBAC ではない |
 | Key Vault | Key Vault Secrets User | |
-| Foundry | Foundry User（`53ca6127-db72-4b80-b1b0-d745d6d5456d`） | 旧名 Azure AI User。名前の変更中なので GUID で指定する。`Cognitive Services OpenAI User` と `Azure AI Developer` は Foundry の用途に使わない |
+| Foundry（`azd` を実行した人） | Foundry User（`53ca6127-db72-4b80-b1b0-d745d6d5456d`） | 旧名 Azure AI User。名前の変更中なので GUID で指定する。`Cognitive Services OpenAI User` と `Azure AI Developer` は Foundry の用途に使わない |
+| Foundry のプロジェクト（worker） | Foundry Agent Consumer（`eed3b665-ab3a-47b6-8f48-c9382fb1dad6`） | worker は hosted agent を呼ぶだけなので、Foundry User は付けない（M1 で変えた。14.5）。エージェント単位のスコープは Bicep で書けないので、プロジェクトのスコープにした |
 | Application Insights | Monitoring Metrics Publisher | キーでの送信を止めたので、送る側に付ける |
 | Container Registry | AcrPull | worker のみ |
 
@@ -847,13 +851,154 @@ M0 はどのリソースも公開エンドポイントのまま、Entra ID と R
 ### 13.6 まだ確かめていないこと
 
 - `provision` の前には、`azd provision --preview` の結果がすべて新規作成であることを確かめる。変更（Modify）が出たら、同じ名前の既存のリソースがあるので止める。
-- 2026-12-10 に `azd provision` が通った（Japan East、約5分）。作ったあとに、`azd` を実行した人の Entra ID で次を確かめた。Storage の `memory` への書き込みと読み出し、共有キーでの操作の拒否、Cosmos DB のデータベース `agent` の読み出し、Service Bus の `inbox` への session つきの送信と受信、`gpt-6-luna` の呼び出し（キーでの呼び出しは 401）、Container Apps 環境のログの送信先（`azure-monitor` と Log Analytics への診断設定）。worker の Managed Identity からの確認は、worker を作る M1 以降で行う。
+- 2026-12-10 に `azd provision` が通った（Japan East、約5分）。作ったあとに、`azd` を実行した人の Entra ID で次を確かめた。Storage の `memory` への書き込みと読み出し、共有キーでの操作の拒否、Cosmos DB のデータベース `agent` の読み出し、Service Bus の `inbox` への session つきの送信と受信、`gpt-6-luna` の呼び出し（キーでの呼び出しは 401）、Container Apps 環境のログの送信先（`azure-monitor` と Log Analytics への診断設定）。worker の Managed Identity からの確認は M1 で行った（14.4）。
 - Cosmos DB の serverless と継続バックアップの組み合わせ（未）。定期バックアップにしてある。
 - Storage の二重暗号化（`requireInfrastructureEncryption`）が Japan East で使えるか（未）。使わない設定にしてある。
-- Container Registry の Basic に AVM の既定のポリシーは通った。AVM は ARM 向けトークンでの認証（`azureADAuthenticationAsArmPolicy`）を無効にする（Azure の既定は有効、推奨は無効）。Container Apps が Managed Identity でイメージを引けるかは、worker を載せる M1 で確かめる（[ACR の認証スコープ](https://learn.microsoft.com/azure/container-registry/container-registry-disable-authentication-as-arm)）。
+- Container Registry の Basic に AVM の既定のポリシーは通った。AVM は ARM 向けトークンでの認証（`azureADAuthenticationAsArmPolicy`）を無効にする（Azure の既定は有効、推奨は無効）。Container Apps が Managed Identity でイメージを引けることは、M1 で確かめた（引けた。14.4。[ACR の認証スコープ](https://learn.microsoft.com/azure/container-registry/container-registry-disable-authentication-as-arm)）。
 - Key Vault のパージ保護は無効にした。有効にすると後から無効にできず、`azd down` のあと保存期間が過ぎるまで同じ環境名で作り直せない。このリポジトリは作っては消して試すことが多いので、作り直せることを優先した。無効なら `azd down --purge` でソフト削除中の Key Vault も消せる。本番で使うときは `enablePurgeProtection` を true にする。
 - Foundry のアカウントも削除後はソフト削除され、同じ名前を48時間使えない。作り直す前に `azd down --purge` を使う。
 - Application Insights の接続文字列は出力に含めていない。M1 以降は、`AZURE_APPLICATION_INSIGHTS_NAME` から Entra ID 認証で取得する。
+
+## 14. M1 の実装
+
+M1 では、inbox（Service Bus の session）、worker（Container Apps）、hosted agent（Foundry）をつなぎ、memory の読み書きを関数呼び出しの往復で動かした。Event Gateway、Triage、Timers、Outbox、権限の関所は M1 に入れていない。run の入力は、InboxEvent の束と、プロジェクトの `charter.md` と `index.md` である。
+
+### 14.1 作ったもの
+
+| 場所 | 役割 |
+|---|---|
+| `src/proactive_agent/events.py` | InboxEvent と、イベント ID の集合から決める run ID |
+| `src/proactive_agent/memory.py` | プロジェクトの範囲に閉じた memory（`MemoryScope`、`Memory`、Blob の `BlobStore`） |
+| `src/proactive_agent/tool_schemas.py` | worker 側ツールの定義の正本。標準ライブラリだけに依存し、hosted agent の ZIP にも入る |
+| `src/proactive_agent/tools.py`、`turns.py` | ツールの表と実行。応答から「組のない `function_call`」を取り出す処理 |
+| `src/proactive_agent/run.py` | 1回の run のループ（`run_batch`）。往復の上限、束の検査、session の停止 |
+| `src/proactive_agent/agent_client.py` | hosted agent の呼び出し（conversation の作成、応答、session の停止。429 と 5xx は3回まで再試行） |
+| `src/proactive_agent/worker.py` | session のロックを取り、溜まったメッセージを空になるまで受信して1回の run に渡す |
+| `agent/main.py`、`agent/requirements.txt` | hosted agent の本体。memory ツールを実装なしの関数ツールとして宣言する |
+| `scripts/` | `deploy_agent.py`（agent の version を作る）、`seed_memory.py`（デモの memory を Blob に置く）、`send_event.py`（inbox に送る）、`run_once.py`（Service Bus を通さずに1回の run を動かす） |
+| `demo/memory/contoso/checkout-demo/` | デモ用の `charter.md` と `index.md`（12.5 の形） |
+| `Dockerfile`、`azure.yaml`、`infra/` | worker のイメージ、azd の service `worker`、Container App と KEDA のスケールルール、ロール |
+
+### 14.2 データの形（作ったとおり）
+
+6章の InboxEvent に、項目を1つ足した。M1 には GatewayEvent の保管先（M2）がないので、エージェントに渡す本文を `text`（任意）に持たせた。M2 で保管先ができたら、`text` は参照に置き換える。
+
+| 項目 | 内容 |
+|---|---|
+| Service Bus のメッセージ | 本文は InboxEvent の JSON。`SessionId` は `project_id`、`MessageId` は `event_id`。キュー `inbox` は session あり、ロック1分、最大配信10回 |
+| InboxEvent | `event_id`、`tenant_id`、`project_id`、`kind`（`source`、`timer`、`member_message`、`approval_result`）、`actor_id`、`source`、`session_id`、`event_key`、`urgency`（`high`、`normal`、`low`）、`received_at`、`text`。未知の項目は拒否する |
+| run ID | 束のイベント ID を並べ替えて連結した SHA-256 の先頭16文字。同じ束なら同じ ID になる |
+| memory の blob | コンテナー `memory`、blob 名は `{tenant_id}/{project_id}/{path}`。`tenant_id` と `project_id` は `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`。`path` は相対パスで、絶対パス、`..`、`.`、空の区間、`\`、ドライブ名、制御文字、256文字超を拒否する。1ファイル 64 KiB まで。`charter.md` は読み取り専用（大文字小文字を区別せずに比べる） |
+| ツール | `memory_read(path)`、`memory_list(prefix)`、`memory_write(path, content)`。定義は `tool_schemas.py` |
+| 往復 | 応答の中で、対になる `function_call_output` がない `function_call` が保留。worker は `{"type": "function_call_output", "call_id": ..., "output": ...}` の配列を同じ conversation に渡す。ツールの失敗は `Error: ...` の文字列としてモデルに返す。往復の上限は8回 |
+| 環境変数（worker） | `AZURE_CLIENT_ID`、`AZURE_SERVICEBUS_ENDPOINT`、`AZURE_STORAGE_BLOB_ENDPOINT`、`AZURE_MEMORY_CONTAINER_NAME`、`AZURE_FOUNDRY_PROJECT_ENDPOINT`、任意で `PROACTIVE_AGENT_NAME`（既定 `proactive-agent`）と `WORKER_RUN_MAX_SECONDS`（既定900） |
+
+メッセージの扱いは次のとおり。
+
+| 結果 | 扱い |
+|---|---|
+| run が最後まで終わった | 束の全部を complete |
+| 読めないメッセージ、session と `project_id` が違うメッセージ | そのメッセージだけ dead-letter（`PoisonMessage`）。残りは run に進む |
+| 往復の上限超過（`RunLimitExceeded`）、束の検査の失敗（`InvalidBatch`） | 束の全部を dead-letter。同じ入力でやり直しても直らない |
+| それ以外の例外 | 束の全部を abandon して10秒待つ。配信回数が最大に達するまで再配信される |
+| プロセスの停止（SIGTERM、強制終了） | complete していないメッセージはロックが切れて再配信される。SIGTERM では `finally` を通り、hosted agent の session を止める |
+
+`delivery_count` は、Python SDK で0から始まる。abandon とロックの期限切れでは増えるが、接続が切れた場合と session を閉じた場合（プロセスの強制終了を含む）では増えない。そのため、強制終了のあとの再配信は、配信回数ではなく、同じ `message_id` と、完了が1回だけであることで確かめた。
+
+### 14.3 動かし方
+
+前提は 13 章の `azd provision` が済んでいること。
+
+1. `uv run python scripts/deploy_agent.py`: agent の version を作る（Foundry のリモートビルド。数分）。ツールの集合を変えたときも、同じ script で新しい version を作る。`idle_timeout_seconds` は120にした。
+2. `uv run python scripts/seed_memory.py`: `demo/memory` を Blob に置く。`charter.md` はエージェントが書けないので、この script で置く。
+3. `azd deploy worker`: イメージを Container Registry の中でビルドして、Container App を更新する（`remoteBuild: true`。ローカルに Docker は要らない）。2回目以降の `azd provision` は `SERVICE_WORKER_IMAGE_NAME` を引き継ぐので、イメージは初期値に戻らない。
+4. `uv run python scripts/send_event.py --text "..."`: inbox に送る。worker は 0 から起きる。
+
+worker の Container App は、最小 0、最大 3、ポーリング15秒、冷却300秒（既定）である。スケールルールは `azure-servicebus`（`queueName: inbox`、`messageCount: 1`）で、認証は worker のユーザー割り当て Managed Identity（`identity` にリソース ID を指定）。イメージの取得も同じ Managed Identity（AcrPull）。ルールが数えるのはメッセージで session ではないので、1つの session に3件溜まると replica が3つ起きる。session は1つなので、2つはロックが取れずに待つ。M1 ではこれを許した。session の数で増やす設定は M2 以降で決める。
+
+### 14.4 確かめたこと
+
+2026-12-10、Japan East の `rg-proagent-m0` で実測した。時刻は UTC。ログは実行した場所の `m1-evidence` に保存した（このリポジトリには入れていない）。
+
+**(a) 溜まった2件が1回の run にまとまる。** worker が 0 の状態で、`checkout-demo` に別々に2件を送った（13:17:14 と 13:17:23）。KEDA が worker を起こし（13:17:38）、1つの run になった。
+
+```
+13:17:42 受信 session=checkout-demo message_id=875870f1-... delivery_count=0
+13:17:42 受信 session=checkout-demo message_id=5010d9ef-... delivery_count=0
+13:17:42 session checkout-demo: 2 件を1回の run にまとめる
+13:17:42 run 1b81b7e22a39aaea: 開始 events=2
+13:18:27 run 1b81b7e22a39aaea: 完了 round_trips=4
+13:18:28 session checkout-demo: run 1b81b7e22a39aaea の 2 件を complete した
+```
+
+**(b) worker が落ちても、イベントが再処理される。** 3件を送り、run の途中（`notes/pr27-review.md` を書いたあとの13:53:24）に revision を deactivate して worker を落とした。inbox には3件が残り（active 3、dead-letter 0。13:53:48）、revision を activate し直すと、新しい replica が3件を1回の run で処理した。
+
+```
+13:53:01 run 90362477c2c8626a: 開始 events=1            （落ちる前の replica）
+13:53:23 run 90362477c2c8626a: tool memory_write -> notes/pr27-review.md を書いた
+                                                      （complete の行はない）
+13:54:10 受信 message_id=667a4267-... delivery_count=0   （新しい replica で同じメッセージ）
+13:54:10 session checkout-demo: 3 件を1回の run にまとめる
+13:54:45 session checkout-demo: run 3107b30c593923ee の 3 件を complete した
+```
+
+run ID が違うのは、落ちたときの束が1件で、再配信後は溜まった3件になったからである。run ID は束が同じときだけ同じ値になる。同じ束で落ちた場合は、ローカルで確かめた（run `5945b0761ada0bab` が落ちて再配信され、同じ ID で1回だけ complete した）。また、モデルは再実行で別の名前のノートを書いた（`pr27-review.md` と `pr27-comment.md`）。at-least-once で再配信される以上、memory への書き込みは冪等にならない。重複の整理は、エージェントの指示とレビューの仕組みで受ける（M2 以降の課題）。
+
+`az containerapp revision restart` は、旧 replica に SIGTERM を送るまでに30秒近くかかり、短い run は先に終わってしまうので、落とす手段には使えなかった。`az containerapp exec` で PID 1 に `kill` を送る方法は、Container Apps 側が 500 を返して使えなかった。
+
+**(c) 関数呼び出しの往復で memory が Blob に入る。worker の Managed Identity でも通る。** (a) の run は、hosted agent の `function_call`（`memory_read`、`memory_list`、`memory_write`）を worker が実行して `function_call_output` を返す往復を4回行い、Blob に書いた。
+
+```
+13:18:03 run 1b81b7e22a39aaea: tool memory_read -> # PR #16 のレビュー状況 ...
+13:18:10 run 1b81b7e22a39aaea: tool memory_write -> notes/pr21-review.md を書いた
+13:18:24 run 1b81b7e22a39aaea: tool memory_write -> index.md を書いた
+```
+
+Blob の更新時刻は `notes/pr21-review.md` が 13:18:10、`notes/checkout-web-main-ci.md` が 13:18:15 で、ログと一致する。この run を動かした worker の Managed Identity には、Foundry のロールとして Foundry Agent Consumer（プロジェクトのスコープ）だけが付いている。Foundry User は外した。会話の作成、応答、session の停止まで通った。
+
+**その他に確かめたこと。**
+
+- worker は `min 0` から、inbox のメッセージで起きる。KEDA のスケールルールは Managed Identity で認証でき、メッセージが空になって約5分で replica は 0 に戻った。
+- イメージは Container Registry から worker の Managed Identity で引けた。M0 の時点で気にしていた「AVM は ARM 向けトークンでの認証を無効にする」設定でも、Container Apps は引けた。
+- run がロックの期間（1分）より長くても、`AutoLockRenewer` が session のロックを保った。偽の agent で150秒かけて、complete できた（ローカルの worker、本物の Service Bus）。
+- 失敗した run は abandon され、`delivery_count` が0、1、2、3 と増えて再配信され、直したあとに処理された。
+- run が終わるたびに hosted agent の session は止まった。session の最終アクセス時刻は run の終わり（13:18:28）、落とした直後（13:53:30）と一致し、worker のログに `止められなかった` の警告はない。`:stop` が Foundry Agent Consumer で通ることの確認は、この間接的な証拠による。
+- 2回目の `azd provision` は既存のリソースを消さず、worker のイメージも保たれた。
+
+### 14.5 設計から変えたところ
+
+| 変えたところ | 理由 |
+|---|---|
+| InboxEvent に `text` を足した | 6章には本文がなく、M1 には GatewayEvent の保管先がない |
+| worker の Foundry ロールを Foundry User から Foundry Agent Consumer に変えた | 呼ぶだけなので足りる。エージェント単位のスコープは Bicep で書けない（エージェントがデータプレーンで作られる）ので、プロジェクトのスコープにした |
+| hosted agent を azd の `services` に入れていない | version の作成は Foundry のデータプレーンの操作で、Container Apps のイメージのデプロイとは別の手順になる。`scripts/deploy_agent.py` で version を作る |
+| `delivery_count` を再配信の証拠にしない | 強制終了では増えない（14.2） |
+
+### 14.6 まだ確かめていないこと
+
+- `:stop` を Foundry Agent Consumer で直接呼んだときの応答（14.4 は間接的な証拠）。hosted agent のデプロイに Foundry Project Manager が要るか（デプロイは Owner で行った）。
+- run が分を超えて、アイドル時間（120秒）を越える場合の振る舞い。Foundry の session が止まるのは、worker が止めたときか、アイドル時間を過ぎたときである。ロックの更新は150秒まで確かめた。
+- worker の Managed Identity 1つで全プロジェクトを呼ぶときの、呼び出し元ごとの session 分離（10章）。
+- 複数のプロジェクトが同時に溜まったときの、worker 2つ以上での並行処理（M1 の確認は1プロジェクト）。
+- Service Bus エミュレーター（10章）。ローカルに Docker がなく、試していない。
+- 再配信後の memory の重複。モデルが別の名前で書くことがある。
+
+### 14.7 出典
+
+確認の凡例は4章と同じである。
+
+| 事実 | 出典 | 確認 |
+|---|---|---|
+| `NEXT_AVAILABLE_SESSION` で空いている session を受け取る。session のロックは更新できる | [Message sessions](https://learn.microsoft.com/azure/service-bus-messaging/message-sessions)、[ロックの更新](https://learn.microsoft.com/azure/service-bus-messaging/message-transfers-locks-settlement#renew-locks) | 抜粋、ロックの更新は 済（実測） |
+| 配信回数、dead-letter への移動、受信側を閉じる前の決済 | [Dead-letter queues](https://learn.microsoft.com/azure/service-bus-messaging/service-bus-dead-letter-queues)、[Message loss and duplicates](https://learn.microsoft.com/azure/service-bus-messaging/service-bus-message-loss-and-duplicates) | 抜粋、配信回数の増え方は 済（実測） |
+| Container Apps のスケールルールは Managed Identity で認証できる（`identity` にリソース ID を指定） | [Managed identity のスケールルール](https://learn.microsoft.com/azure/container-apps/managed-identity#scale-rules)、[スケールの設定](https://learn.microsoft.com/azure/container-apps/scale-app#custom) | 抜粋、動作は 済（実測） |
+| session の停止、実行中のターンへの影響 | [Manage hosted sessions](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-sessions#stop-a-session) | 抜粋 |
+| 呼び出し元に付けるロール（Foundry Agent Consumer） | [hosted agent の権限](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agent-permissions#agent-interaction)、[エンドポイントの認可](https://learn.microsoft.com/azure/foundry/agents/how-to/configure-agent-endpoint-authorization#configure-azure-rbac-access) | 抜粋、動作は 済（実測） |
+| コードからの version の作成（`create_version_from_code`、リモートビルド） | [コードから hosted agent をデプロイ](https://learn.microsoft.com/azure/foundry/agents/how-to/deploy-hosted-agent-code) | 抜粋、動作は 済（実測） |
+| 関数呼び出しの往復 | [Function calling](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/function-calling) | 4.9 のとおり 済（実測） |
+| Container Registry から Managed Identity でイメージを引く | [ACR の認証スコープ](https://learn.microsoft.com/azure/container-registry/container-registry-disable-authentication-as-arm) | 抜粋、動作は 済（実測） |
+
+AVM は `avm/res/app/container-app` の 0.23.1 を使った（MCR のタグ一覧で確かめた）。
 
 ## 参考
 
