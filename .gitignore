@@ -20,3 +20,7 @@ build/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Bicep のコンパイル結果（az bicep build が横に出力する）
+infra/*.json
+!infra/main.parameters.json

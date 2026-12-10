@@ -1,0 +1,85 @@
+// azd のエントリポイント。サブスクリプションスコープでリソースグループを作り、
+// 実際のリソースは resources.bicep（リソースグループスコープ）に任せる。
+targetScope = 'subscription'
+
+@minLength(1)
+@maxLength(40)
+@description('azd の環境名。リソースグループ名と、リソース名の一意なトークンのもとになる。')
+param environmentName string
+
+@description('デプロイ先のリージョン。Foundry のモデルが Japan East の Global Standard にあるので、既定は japaneast。')
+param location string = 'japaneast'
+
+@description('azd を実行した人のオブジェクト ID。ローカル開発用に、データプレーンのロールを付ける。空なら付けない。')
+param principalId string = ''
+
+@description('principalId の種類。サービスプリンシパルで azd を動かすときは ServicePrincipal にする。')
+@allowed(['User', 'ServicePrincipal'])
+param principalType string = 'User'
+
+@description('モデルのデプロイの種類。データの所在に要件があるときは DataZoneStandard に切り替える（design.md D3）。')
+@allowed(['GlobalStandard', 'DataZoneStandard'])
+param modelSkuName string = 'GlobalStandard'
+
+@description('モデルのデプロイの容量。1 が毎分 1,000 トークン。')
+param modelCapacity int = 10
+
+var resourceGroupName = 'rg-${environmentName}'
+var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
+
+// azd は azd-env-name タグでリソースグループを見つける。
+var tags = {
+  'azd-env-name': environmentName
+}
+
+module resourceGroupModule 'br/public:avm/res/resources/resource-group:0.4.4' = {
+  name: 'resource-group'
+  params: {
+    name: resourceGroupName
+    location: location
+    tags: tags
+  }
+}
+
+module resources 'resources.bicep' = {
+  name: 'resources'
+  scope: resourceGroup(resourceGroupName)
+  dependsOn: [resourceGroupModule]
+  params: {
+    location: location
+    tags: tags
+    resourceToken: resourceToken
+    principalId: principalId
+    principalType: principalType
+    modelSkuName: modelSkuName
+    modelCapacity: modelCapacity
+  }
+}
+
+// 出力はエンドポイント、名前、Managed Identity の clientId だけにする。キーと接続文字列は出さない。
+// azd は出力を環境変数（.azure/<env>/.env）に保存する。
+output AZURE_LOCATION string = location
+output AZURE_TENANT_ID string = tenant().tenantId
+output AZURE_RESOURCE_GROUP string = resourceGroupName
+output AZURE_WORKER_IDENTITY_NAME string = resources.outputs.workerIdentityName
+output AZURE_WORKER_IDENTITY_CLIENT_ID string = resources.outputs.workerIdentityClientId
+output AZURE_LOG_ANALYTICS_WORKSPACE_NAME string = resources.outputs.logAnalyticsWorkspaceName
+output AZURE_APPLICATION_INSIGHTS_NAME string = resources.outputs.applicationInsightsName
+output AZURE_KEY_VAULT_NAME string = resources.outputs.keyVaultName
+output AZURE_KEY_VAULT_ENDPOINT string = resources.outputs.keyVaultEndpoint
+output AZURE_STORAGE_ACCOUNT_NAME string = resources.outputs.storageAccountName
+output AZURE_STORAGE_BLOB_ENDPOINT string = resources.outputs.storageBlobEndpoint
+output AZURE_MEMORY_CONTAINER_NAME string = resources.outputs.memoryContainerName
+output AZURE_COSMOS_ACCOUNT_NAME string = resources.outputs.cosmosAccountName
+output AZURE_COSMOS_ENDPOINT string = resources.outputs.cosmosEndpoint
+output AZURE_COSMOS_DATABASE_NAME string = resources.outputs.cosmosDatabaseName
+output AZURE_SERVICEBUS_NAMESPACE string = resources.outputs.serviceBusNamespaceName
+output AZURE_SERVICEBUS_ENDPOINT string = resources.outputs.serviceBusEndpoint
+output AZURE_CONTAINER_REGISTRY_NAME string = resources.outputs.containerRegistryName
+output AZURE_CONTAINER_REGISTRY_ENDPOINT string = resources.outputs.containerRegistryEndpoint
+output AZURE_CONTAINER_APPS_ENVIRONMENT_NAME string = resources.outputs.containerAppsEnvironmentName
+output AZURE_FOUNDRY_ACCOUNT_NAME string = resources.outputs.foundryAccountName
+output AZURE_FOUNDRY_ENDPOINT string = resources.outputs.foundryEndpoint
+output AZURE_FOUNDRY_PROJECT_NAME string = resources.outputs.foundryProjectName
+output AZURE_FOUNDRY_PROJECT_ENDPOINT string = resources.outputs.foundryProjectEndpoint
+output AZURE_FOUNDRY_MODEL_DEPLOYMENT_NAME string = resources.outputs.foundryModelDeploymentName

@@ -1,0 +1,6 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/Azure/azure-dev/main/schemas/v1.0/azure.yaml.json
+
+name: azure-proactive-agent
+
+# M0 はインフラだけ。アプリのコンテナー（services）は M1 以降で足す。
+# infra/main.bicep と infra/main.parameters.json は azd の既定の場所なので、infra の指定は省く。
