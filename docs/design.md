@@ -1,12 +1,14 @@
 # 設計書: Azure 上のプロアクティブエージェント（ドラフト）
 
-状態: v0.4（2026-12-09）。決定事項 D1〜D11 がそろった。試作の結果で見直す点は10章にある。
+状態: v0.5（2026-12-10）。決定事項 D1〜D11 がそろった。試作の結果で見直す点は10章にある。M0 のインフラは13章にある。
 
 v0.2 での変更: 社内外のシステムからイベントを受け付ける汎用の Event Gateway と、エージェントを起こすかどうかを判断する Triage を、inbox の手前に追加した（4.1、4.2）。
 
 v0.3 での変更: D2〜D7 を決めた。エージェント本体を Foundry の hosted agent にし、worker と役割を分けた（4.9）。
 
 v0.4 での変更: エージェントの単位を個人からチームとプロジェクトに変えた（1章）。「購読」を「担当割り当て」に改めた。D8〜D11 を決めた。UI と試し方を11章に書いた。ユースケースを開発プロジェクトの進行管理に決め、12章に書いた（D1）。D9 は gpt-6-luna の Decisions API にした。
+
+v0.5 での変更: M0 で作るインフラを13章に書いた。
 
 ## 1. 目的
 
@@ -739,6 +741,107 @@ GitHub のアカウントと Teams のユーザーの対応はこの表で持つ
 - **エージェント**: CI の失敗の見立てが当たっていたか、朝の brief で挙げた PR が本当に止まっていたかを、人が採点する。
 - **うるささ**: 1日あたりのチャネルへの投稿数と、「不要」ボタンが押された割合を見る。
 
+## 13. インフラ（M0）
+
+M0 の完了条件は `azd provision` が通ることである（8章）。後のマイルストーンが共通で使う土台だけを作り、API Management、Function、Cosmos DB のコンテナー、アプリのコンテナー、Teams ボットは作らない。
+
+### 13.1 構成
+
+`infra/main.bicep`（サブスクリプションスコープ）がリソースグループを作り、`infra/resources.bicep`（リソースグループスコープ）が Azure Verified Modules（AVM）を直接呼ぶ。自作のラッパーモジュールは置かない。AVM にないもの（Foundry のプロジェクト）だけ、素の resource 宣言で書く。名前は「略称 + `uniqueString(subscription().id, 環境名, リージョン)` のトークン」で決める。
+
+| リソース | 主な設定 | 設計上の役割 |
+|---|---|---|
+| Log Analytics と Application Insights | 保存30日。Application Insights は Entra ID 認証のみ（キーでの送信を拒否）、IP マスクあり | 全コンポーネントのログ |
+| User-assigned Managed Identity | worker 用 | 4.9 と D6。手足の ID |
+| Key Vault | standard、RBAC 認可、ソフト削除（90日）とパージ保護は AVM の既定 | 外部 SaaS の秘密情報（4.7、12.4） |
+| Storage | Standard_LRS、共有キー無効、`memory` コンテナー、BLOB と コンテナーのソフト削除 | 4.5 の memory |
+| Cosmos DB（NoSQL） | serverless、ローカル認証無効、データベース `agent` だけ。コンテナーは作らない | Timer ストア、outbox、保留イベントなど（各コンテナーのパーティションキーは、そのデータを扱うマイルストーンで決める） |
+| Service Bus | Standard、ローカル認証無効。キュー `inbox`（session あり）、`events`（重複検出あり、窓10分） | 4.1 と 4.3 |
+| Container Registry | Basic、管理者ユーザー無効 | worker 等のイメージ（D7） |
+| Container Apps 環境 | workload profiles（Consumption）、ログは Log Analytics | worker 等を載せる先（D7） |
+| Foundry | AIServices アカウント（キー認証無効、プロジェクト管理あり）とプロジェクト。モデル `gpt-6-luna`（GlobalStandard、容量10）をデプロイ | D3 と D9 |
+
+デプロイの種類と容量は `modelSkuName` と `modelCapacity` のパラメーターで変えられる。D3 のとおり、データの所在に要件があるときは `DataZoneStandard` に切り替える。
+
+### 13.2 ロールの割り当て
+
+worker の Managed Identity と、`azd` を実行した人（`principalId`。ローカル開発用）の両方に付ける。AcrPull だけは worker のみ。いずれもリソースのスコープで付け、サブスクリプション全体には付けない。
+
+| 対象 | ロール | 備考 |
+|---|---|---|
+| Service Bus | Azure Service Bus Data Owner | |
+| Storage | Storage Blob Data Contributor | |
+| Cosmos DB | Cosmos DB Built-in Data Contributor（`00000000-0000-0000-0000-000000000002`） | アカウント内の SQL ロール。ARM の RBAC ではない |
+| Key Vault | Key Vault Secrets User | |
+| Foundry | Foundry User（`53ca6127-db72-4b80-b1b0-d745d6d5456d`） | 旧名 Azure AI User。名前の変更中なので GUID で指定する。`Cognitive Services OpenAI User` と `Azure AI Developer` は Foundry の用途に使わない |
+| Application Insights | Monitoring Metrics Publisher | キーでの送信を止めたので、送る側に付ける |
+| Container Registry | AcrPull | worker のみ |
+
+### 13.3 資格情報
+
+Bicep の出力はエンドポイント、名前、Managed Identity の clientId だけで、キーと接続文字列は出さない。出力は `azd` の環境変数（`.azure/<環境名>/.env`）に入る。Service Bus、Storage（共有キー）、Cosmos DB、Foundry、Application Insights はローカル認証を無効にし、Container Registry は管理者ユーザーを無効にした。Log Analytics のワークスペースキーは、Container Apps 環境のログ送信のために AVM のモジュールがテンプレートの中だけで使う（出力には出ない）。
+
+### 13.4 AVM の既定から変えた設定
+
+AVM の既定は WAF（Well-Architected）寄りで、閉域ネットワークとゾーン冗長を前提にしている。M0 は仮想ネットワークを使わないので、次を変えた。
+
+| 対象 | 変えた設定 | 理由 |
+|---|---|---|
+| Storage | `networkAcls` を Allow、`requireInfrastructureEncryption` を false | 省くと既定で Deny になり、ローカル開発と worker から届かない。二重暗号化は要件にない |
+| Cosmos DB | `networkRestrictions` で公開を Enabled、`zoneRedundant` と `enableAutomaticFailover` を false、`backupPolicyType` を Periodic | 既定は公開を無効にする。serverless は1リージョン。serverless と継続バックアップの組み合わせは Learn で確かめられなかった |
+| Service Bus | `skuObject` を Standard、`zoneRedundant` を false | 既定は Premium |
+| Container Registry | `acrSku` を Basic、`networkRuleSetDefaultAction` を Allow | 既定は Premium と Deny。ネットワークルールとゾーン冗長は Premium の機能 |
+| Container Apps 環境 | `publicNetworkAccess` を Enabled、`zoneRedundant` を false | 既定は公開を無効にし、ゾーン冗長にはサブネットが要る |
+| Foundry | `restrictOutboundNetworkAccess` を false、`publicNetworkAccess` を Enabled | 既定は送信を制限する |
+| Key Vault | `sku` を standard、`enableVaultFor*` を false | 既定は premium。仮想マシン、ディスク暗号化、テンプレートからの参照は使わない |
+| Application Insights | `disableLocalAuth` を true、`disableIpMasking` を false、保存30日 | 既定は IP マスクなし、保存365日 |
+
+M0 はどのリソースも公開エンドポイントのまま、Entra ID と RBAC だけで守る。閉域化（Private Endpoint、仮想ネットワーク）は M0 の範囲に入れていない。
+
+### 13.5 確かめた事実と出典
+
+確認の凡例は4章と同じである。確認日は 2026-12-10。
+
+| 事実 | 出典 | 確認 |
+|---|---|---|
+| AVM は Microsoft Artifact Registry の公開レジストリ（`br/public:avm/res/...`）から使う。パッチ版は公開のたびに自動で上がる。使うバージョンは MCR のタグ一覧で確かめた（下の表） | [AVM の仕様 SNFR17](https://azure.github.io/Azure-Verified-Modules/specs/bcp/res/#id-snfr17---category-release---semantic-versioning)、[タグ一覧の例](https://mcr.microsoft.com/v2/bicep/avm/res/storage/storage-account/tags/list)、[Microsoft Q&A の案内](https://learn.microsoft.com/answers/a/12715322) | 抜粋（バージョンは API で確認） |
+| Foundry は `Microsoft.CognitiveServices/accounts`（`kind: AIServices`、`allowProjectManagement: true`、`customSubDomainName`）と `accounts/projects`（`identity` が SystemAssigned）で作る。モデルは `accounts/deployments` | [Foundry リソースを Bicep でデプロイ](https://learn.microsoft.com/azure/foundry/how-to/create-resource-template)、[accounts/projects のリファレンス](https://learn.microsoft.com/azure/templates/microsoft.cognitiveservices/2026-09-01/accounts/projects)、[サンプルの main.bicep](https://github.com/microsoft-foundry/foundry-samples/blob/main/infrastructure/infrastructure-setup-bicep/00-basic/main.bicep) | 済（リファレンス）、抜粋（クイックスタート） |
+| AVM の `cognitive-services/account` はプロジェクトのリソースを持たない（0.19.3 のテンプレートを確認）ので、プロジェクトは素の resource にする。パターンモジュール `avm/ptn/ai-ml/ai-foundry` は別にあるが、M0 は個別のリソースを直接指定したいので使わない | [MCR のモジュール一覧](https://mcr.microsoft.com/v2/_catalog?n=100000) | 済（テンプレートを直接確認） |
+| Foundry のデータプレーンには Foundry User を付ける（GUID `53ca6127-db72-4b80-b1b0-d745d6d5456d`）。`Cognitive Services` で始まるロールと `Azure AI Developer` は Foundry の用途では使わない。エージェントのエンドポイントを呼ぶだけの利用者には Foundry Agent Consumer（`eed3b665-ab3a-47b6-8f48-c9382fb1dad6`）で足りる | [Foundry の RBAC](https://learn.microsoft.com/azure/foundry/concepts/rbac-foundry) | 済 |
+| Foundry のキー認証は `disableLocalAuth: true` で無効にする。トークン認証には独自サブドメインが要る | [Foundry Tools のローカル認証の無効化](https://learn.microsoft.com/azure/ai-services/disable-local-auth)、[Foundry の認証と認可](https://learn.microsoft.com/azure/foundry/concepts/authentication-authorization-foundry) | 抜粋 |
+| `gpt-6-luna` のバージョンは `2026-09-22`。Japan East の Global Standard にある。Data Zone Standard の枠もある | [リージョン別の提供状況](https://learn.microsoft.com/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure-region-availability)、[クォータ](https://learn.microsoft.com/azure/foundry/openai/quotas-limits) | 抜粋（ページ全体の取得は失敗し、検索結果の抜粋で確認） |
+| モデルのクォータはサブスクリプションごと。`provision` の前に `az cognitiveservices usage list -l japaneast` で `gpt-6-luna` の残りを確かめる | 同上 | 抜粋 |
+| Cosmos DB のデータプレーンのロールは、アカウント内の SQL ロール（`sqlRoleAssignments`）で付ける。組み込みの Data Contributor の ID は `00000000-0000-0000-0000-000000000002` | [データプレーンのセキュリティ](https://learn.microsoft.com/azure/cosmos-db/reference-data-plane-security#built-in-roles)、[RBAC で接続する（Bicep）](https://learn.microsoft.com/azure/cosmos-db/how-to-connect-role-based-access-control) | 抜粋 |
+| Cosmos DB のローカル認証は AVM の `disableLocalAuthentication`（既定 true）で無効にする。AVM のテンプレートは Cosmos DB に preview の API（`2026-04-01-preview`）を使っている | AVM `document-db/database-account` 0.21.2 のテンプレート | 済（テンプレートを直接確認） |
+| Service Bus のキューは `requiresSession`、`requiresDuplicateDetection`、`duplicateDetectionHistoryTimeWindow`（ISO 8601。既定は10分）で設定する。session を使うには Standard 以上 | [namespaces/queues のリファレンス](https://learn.microsoft.com/azure/templates/microsoft.servicebus/namespaces/queues)、[重複検出をテンプレートで有効にする](https://learn.microsoft.com/azure/service-bus-messaging/enable-duplicate-detection#using-a-template) | 抜粋（session の要件は4.3で済） |
+| Application Insights は `DisableLocalAuth` を true にすると Entra ID 認証のみを受け付ける。送る側に Monitoring Metrics Publisher が要る | [Application Insights の Entra ID 認証](https://learn.microsoft.com/azure/azure-monitor/app/azure-ad-authentication) | 抜粋 |
+| Container Apps の環境は workload profiles（v2）が既定で、Consumption プロファイルが入る。Consumption のみ（v1）は旧形式 | [Container Apps の構造](https://learn.microsoft.com/azure/container-apps/structure) | 抜粋 |
+| `azd` はインフラだけのテンプレート（`services` なし）を使える。`infra/main.parameters.json` の `${AZURE_ENV_NAME}` などを環境から埋め、Bicep の出力を環境変数に保存する。`azd provision --preview` は変更を加えずに結果を示す | [azd テンプレートの概要](https://learn.microsoft.com/azure/developer/azure-developer-cli/azd-templates)、[azd スキーマ](https://learn.microsoft.com/azure/developer/azure-developer-cli/azd-schema) | 抜粋（`azd provision --preview` はローカルで実行して確認） |
+| Foundry のプロジェクトのエンドポイントは `https://{アカウント名}.services.ai.azure.com/api/projects/{プロジェクト名}` | [Foundry のクイックスタート](https://learn.microsoft.com/azure/foundry/tutorials/quickstart-create-foundry-resources#get-your-project-connection-details) | 抜粋 |
+
+使った AVM モジュールのバージョン（MCR のタグ一覧で最新を確かめて固定した）は次のとおり。
+
+| モジュール | バージョン |
+|---|---|
+| `avm/res/resources/resource-group` | 0.4.4 |
+| `avm/res/operational-insights/workspace` | 0.16.2 |
+| `avm/res/insights/component` | 0.8.0 |
+| `avm/res/managed-identity/user-assigned-identity` | 0.6.0 |
+| `avm/res/key-vault/vault` | 0.15.0 |
+| `avm/res/storage/storage-account` | 0.33.4 |
+| `avm/res/document-db/database-account` | 0.21.2 |
+| `avm/res/service-bus/namespace` | 0.17.2 |
+| `avm/res/container-registry/registry` | 0.13.3 |
+| `avm/res/app/managed-environment` | 0.17.1 |
+| `avm/res/cognitive-services/account` | 0.19.3 |
+
+### 13.6 まだ確かめていないこと
+
+- `azd provision` の実際の実行は、持ち主の確認を待っている。確かめたのは、Bicep のビルドと lint、`azd provision --preview`（変更の予測）、`az deployment sub validate`（事前の検証）までである。リソースの作成そのもので出る失敗（クォータ、名前の衝突、ロールの反映の遅れなど）は、実際に作るまでわからない。
+- Cosmos DB の serverless と継続バックアップの組み合わせ（未）。定期バックアップにしてある。
+- Storage の二重暗号化（`requireInfrastructureEncryption`）が Japan East で使えるか（未）。使わない設定にしてある。
+- Container Registry の Basic に、AVM が既定で送るポリシーのプロパティがそのまま通るか（未）。`provision` の結果で確かめる。
+- Key Vault はパージ保護が有効なので、削除しても90日は同じ名前を使えない。同じ環境名で作り直すときは、削除した Key Vault を回復するか、別の環境名を使う。
 
 ## 参考
 
