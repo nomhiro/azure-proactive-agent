@@ -110,7 +110,9 @@ module workerIdentity 'br/public:avm/res/managed-identity/user-assigned-identity
   }
 }
 
-// Key Vault（外部 SaaS の秘密情報）。ソフト削除とパージ保護は AVM の既定のまま。
+// Key Vault（外部 SaaS の秘密情報）。ソフト削除は AVM の既定のまま。
+// パージ保護は無効にする。有効にすると後から無効にできず、azd down のあと保存期間が過ぎるまで同じ環境名で作り直せない。
+// 本番で使うときは true にする（docs/design.md 13章）。
 module keyVault 'br/public:avm/res/key-vault/vault:0.15.0' = {
   name: 'key-vault'
   params: {
@@ -119,6 +121,7 @@ module keyVault 'br/public:avm/res/key-vault/vault:0.15.0' = {
     tags: tags
     sku: 'standard'
     enableRbacAuthorization: true
+    enablePurgeProtection: false
     // 仮想マシンやディスク暗号化からの参照は使わない。
     enableVaultForDeployment: false
     enableVaultForTemplateDeployment: false

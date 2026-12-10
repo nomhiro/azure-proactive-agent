@@ -753,7 +753,7 @@ M0 の完了条件は `azd provision` が通ることである（8章）。後�
 |---|---|---|
 | Log Analytics と Application Insights | 保存30日。Application Insights は Entra ID 認証のみ（キーでの送信を拒否）、IP マスクあり | 全コンポーネントのログ |
 | User-assigned Managed Identity | worker 用 | 4.9 と D6。手足の ID |
-| Key Vault | standard、RBAC 認可、ソフト削除（90日）とパージ保護は AVM の既定 | 外部 SaaS の秘密情報（4.7、12.4） |
+| Key Vault | standard、RBAC 認可、ソフト削除（90日）は AVM の既定。パージ保護は無効（本番では有効にする） | 外部 SaaS の秘密情報（4.7、12.4） |
 | Storage | Standard_LRS、共有キー無効、`memory` コンテナー、BLOB と コンテナーのソフト削除 | 4.5 の memory |
 | Cosmos DB（NoSQL） | serverless、ローカル認証無効、データベース `agent` だけ。コンテナーは作らない | Timer ストア、outbox、保留イベントなど（各コンテナーのパーティションキーは、そのデータを扱うマイルストーンで決める） |
 | Service Bus | Standard、ローカル認証無効。キュー `inbox`（session あり）、`events`（重複検出あり、窓10分） | 4.1 と 4.3 |
@@ -845,7 +845,7 @@ M0 はどのリソースも公開エンドポイントのまま、Entra ID と R
 - Cosmos DB の serverless と継続バックアップの組み合わせ（未）。定期バックアップにしてある。
 - Storage の二重暗号化（`requireInfrastructureEncryption`）が Japan East で使えるか（未）。使わない設定にしてある。
 - Container Registry の Basic に、AVM が既定で送るポリシーのプロパティがそのまま通るか（未）。`provision` の結果で確かめる。
-- Key Vault のパージ保護は有効にしてあり、後から無効にできない。名前は環境名から決まるので、`azd down` のあとに同じ環境名で `azd provision` すると、ソフト削除中の Key Vault と衝突する。開発で作っては消す運用にするなら、`enablePurgeProtection: false` にする案がある。M0 では AVM の既定（有効）のままにしてあり、持ち主の判断を待つ。
+- Key Vault のパージ保護は無効にした。有効にすると後から無効にできず、`azd down` のあと保存期間が過ぎるまで同じ環境名で作り直せない。このリポジトリは作っては消して試すことが多いので、作り直せることを優先した。無効なら `azd down --purge` でソフト削除中の Key Vault も消せる。本番で使うときは `enablePurgeProtection` を true にする。
 - Foundry のアカウントも削除後はソフト削除され、同じ名前を48時間使えない。作り直す前に `azd down --purge` を使う。
 - Application Insights の接続文字列は出力に含めていない。M1 以降は、`AZURE_APPLICATION_INSIGHTS_NAME` から Entra ID 認証で取得する。
 - 全リソースのローカル認証は無効にしたが、Container Apps の環境が Log Analytics にログを送るときだけ、AVM のモジュールがワークスペースの共有キーをテンプレートの中で使う（出力には出ない）。
