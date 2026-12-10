@@ -24,8 +24,12 @@ param modelSkuName string = 'GlobalStandard'
 @description('モデルのデプロイの容量。1 が毎分 1,000 トークン。')
 param modelCapacity int = 10
 
-var resourceGroupName = 'rg-${environmentName}'
-var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
+// 同じサブスクリプションで別のテンプレートが同じ環境名を使っても衝突しないよう、
+// リソースグループ名とトークンにこのリポジトリの名前を入れる。
+// 衝突すると、azd は既存のリソースグループのリソースを上書きする。
+var projectName = 'proagent'
+var resourceGroupName = 'rg-${projectName}-${environmentName}'
+var resourceToken = toLower(uniqueString(subscription().id, projectName, environmentName, location))
 
 // azd は azd-env-name タグでリソースグループを見つける。
 var tags = {

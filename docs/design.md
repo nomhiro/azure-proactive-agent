@@ -747,7 +747,7 @@ M0 の完了条件は `azd provision` が通ることである（8章）。後�
 
 ### 13.1 構成
 
-`infra/main.bicep`（サブスクリプションスコープ）がリソースグループを作り、`infra/resources.bicep`（リソースグループスコープ）が Azure Verified Modules（AVM）を直接呼ぶ。自作のラッパーモジュールは置かない。AVM にないもの（Foundry のプロジェクト）だけ、素の resource 宣言で書く。名前は「略称 + `uniqueString(subscription().id, 環境名, リージョン)` のトークン」で決める。
+`infra/main.bicep`（サブスクリプションスコープ）がリソースグループを作り、`infra/resources.bicep`（リソースグループスコープ）が Azure Verified Modules（AVM）を直接呼ぶ。自作のラッパーモジュールは置かない。AVM にないもの（Foundry のプロジェクト）だけ、素の resource 宣言で書く。リソースグループは `rg-proagent-<環境名>`、リソースの名前は「略称 + `uniqueString(subscription().id, 'proagent', 環境名, リージョン)` のトークン」で決める。`proagent` はこのリポジトリの固定の接頭辞である。これがないと、同じサブスクリプションで別のテンプレートが同じ環境名を使ったとき、リソースグループ名とリソース名が一致する。そのとき `azd provision` は、既存のリソースグループのリソースを上書きで更新する（2026-12-10 の初回の実行で実際に起きた）。
 
 | リソース | 主な設定 | 設計上の役割 |
 |---|---|---|
@@ -758,7 +758,7 @@ M0 の完了条件は `azd provision` が通ることである（8章）。後�
 | Cosmos DB（NoSQL） | serverless、ローカル認証無効、データベース `agent` だけ。コンテナーは作らない | Timer ストア、outbox、保留イベントなど（各コンテナーのパーティションキーは、そのデータを扱うマイルストーンで決める） |
 | Service Bus | Standard、ローカル認証無効。キュー `inbox`（session あり）、`events`（重複検出あり、窓10分） | 4.1 と 4.3 |
 | Container Registry | Basic、管理者ユーザー無効 | worker 等のイメージ（D7） |
-| Container Apps 環境 | workload profiles（Consumption）、ログは Log Analytics | worker 等を載せる先（D7） |
+| Container Apps 環境 | workload profiles（Consumption）、ログは送信先を Azure Monitor にして、診断設定で Log Analytics に送る | worker 等を載せる先（D7） |
 | Foundry | AIServices アカウント（キー認証無効、プロジェクト管理あり）とプロジェクト。モデル `gpt-6-luna`（GlobalStandard、容量10）をデプロイ | D3 と D9 |
 
 デプロイの種類と容量は `modelSkuName` と `modelCapacity` のパラメーターで変えられる。D3 のとおり、データの所在に要件があるときは `DataZoneStandard` に切り替える。
@@ -779,7 +779,7 @@ worker の Managed Identity と、`azd` を実行した人（`principalId`。ロ
 
 ### 13.3 資格情報
 
-Bicep の出力はエンドポイント、名前、Managed Identity の clientId だけで、キーと接続文字列は出さない。出力は `azd` の環境変数（`.azure/<環境名>/.env`）に入る。Service Bus、Storage（共有キー）、Cosmos DB、Foundry、Application Insights はローカル認証を無効にし、Container Registry は管理者ユーザーを無効にした。Log Analytics のワークスペースキーは、Container Apps 環境のログ送信のために AVM のモジュールがテンプレートの中だけで使う（出力には出ない）。
+Bicep の出力はエンドポイント、名前、Managed Identity の clientId だけで、キーと接続文字列は出さない。出力は `azd` の環境変数（`.azure/<環境名>/.env`）に入る。Service Bus、Storage（共有キー）、Cosmos DB、Foundry、Application Insights はローカル認証を無効にし、Container Registry は管理者ユーザーを無効にした。Container Apps 環境のログは診断設定で送るので、Log Analytics のワークスペースの共有キーも使わない。
 
 ### 13.4 AVM の既定から変えた設定
 
@@ -819,6 +819,7 @@ M0 はどのリソースも公開エンドポイントのまま、Entra ID と R
 | Cosmos DB のローカル認証は AVM の `disableLocalAuthentication`（既定 true）で無効にする。AVM のテンプレートは Cosmos DB に preview の API（`2026-04-01-preview`）を使っている | AVM `document-db/database-account` 0.21.2 のテンプレート | 済（テンプレートを直接確認） |
 | Service Bus のキューは `requiresSession`、`requiresDuplicateDetection`、`duplicateDetectionHistoryTimeWindow`（ISO 8601。既定は10分）で設定する。session を使うには Standard 以上 | [namespaces/queues のリファレンス](https://learn.microsoft.com/azure/templates/microsoft.servicebus/namespaces/queues)、[重複検出をテンプレートで有効にする](https://learn.microsoft.com/azure/service-bus-messaging/enable-duplicate-detection#using-a-template) | 抜粋（session の要件は4.3で済） |
 | Application Insights は `DisableLocalAuth` を true にすると Entra ID 認証のみを受け付ける。送る側に Monitoring Metrics Publisher が要る | [Application Insights の Entra ID 認証](https://learn.microsoft.com/azure/azure-monitor/app/azure-ad-authentication) | 抜粋 |
+| Container Apps 環境のログの送信先 `log-analytics` は HTTP Data Collector API とワークスペースの共有キーを使う。この API のサポートは 2026-09-14 に終わったので、送信先を `azure-monitor` にして、診断設定で Log Analytics に送る | [Azure Monitor への移行](https://learn.microsoft.com/azure/container-apps/migrate-logs-azure-monitor)、[ログの保存先の選択肢](https://learn.microsoft.com/azure/container-apps/log-options) | 抜粋 |
 | Container Apps の環境は workload profiles（v2）が既定で、Consumption プロファイルが入る。Consumption のみ（v1）は旧形式 | [Container Apps の構造](https://learn.microsoft.com/azure/container-apps/structure) | 抜粋 |
 | `azd` はインフラだけのテンプレート（`services` なし）を使える。`infra/main.parameters.json` の `${AZURE_ENV_NAME}` などを環境から埋め、Bicep の出力を環境変数に保存する。`azd provision --preview` は変更を加えずに結果を示す | [azd テンプレートの概要](https://learn.microsoft.com/azure/developer/azure-developer-cli/azd-templates)、[azd スキーマ](https://learn.microsoft.com/azure/developer/azure-developer-cli/azd-schema) | 抜粋（`azd provision --preview` はローカルで実行して確認） |
 | Foundry のプロジェクトのエンドポイントは `https://{アカウント名}.services.ai.azure.com/api/projects/{プロジェクト名}` | [Foundry のクイックスタート](https://learn.microsoft.com/azure/foundry/tutorials/quickstart-create-foundry-resources#get-your-project-connection-details) | 抜粋 |
@@ -841,14 +842,13 @@ M0 はどのリソースも公開エンドポイントのまま、Entra ID と R
 
 ### 13.6 まだ確かめていないこと
 
-- `azd provision` の実際の実行は、持ち主の確認を待っている。確かめたのは、Bicep のビルドと lint、`azd provision --preview`（変更の予測）、`az deployment sub validate`（事前の検証）までである。リソースの作成そのもので出る失敗（クォータ、名前の衝突、ロールの反映の遅れなど）は、実際に作るまでわからない。
+- `provision` の前には、`azd provision --preview` の結果がすべて新規作成であることを確かめる。変更（Modify）が出たら、同じ名前の既存のリソースがあるので止める。
 - Cosmos DB の serverless と継続バックアップの組み合わせ（未）。定期バックアップにしてある。
 - Storage の二重暗号化（`requireInfrastructureEncryption`）が Japan East で使えるか（未）。使わない設定にしてある。
 - Container Registry の Basic に、AVM が既定で送るポリシーのプロパティがそのまま通るか（未）。`provision` の結果で確かめる。
 - Key Vault のパージ保護は無効にした。有効にすると後から無効にできず、`azd down` のあと保存期間が過ぎるまで同じ環境名で作り直せない。このリポジトリは作っては消して試すことが多いので、作り直せることを優先した。無効なら `azd down --purge` でソフト削除中の Key Vault も消せる。本番で使うときは `enablePurgeProtection` を true にする。
 - Foundry のアカウントも削除後はソフト削除され、同じ名前を48時間使えない。作り直す前に `azd down --purge` を使う。
 - Application Insights の接続文字列は出力に含めていない。M1 以降は、`AZURE_APPLICATION_INSIGHTS_NAME` から Entra ID 認証で取得する。
-- 全リソースのローカル認証は無効にしたが、Container Apps の環境が Log Analytics にログを送るときだけ、AVM のモジュールがワークスペースの共有キーをテンプレートの中で使う（出力には出ない）。
 
 ## 参考
 

@@ -19,10 +19,12 @@
 ```bash
 azd auth login
 azd env new <環境名>              # リージョンは japaneast を選ぶ
-azd provision --preview           # 変更の予測だけを見る（何も作らない）
+azd provision --preview           # 変更の予測だけを見る（何も作らない）。すべて新規作成であることを確かめる
 azd provision                     # リソースを作る
 azd env get-values                # エンドポイントと名前を見る
 ```
+
+リソースグループは `rg-proagent-<環境名>` になります。予行の結果に既存のリソースの変更が出たら、同じ名前のリソースがすでにあるので、別の環境名にしてください。
 
 作ったものを消すときは `azd down --purge` を使います。Key Vault と Foundry のアカウントはソフト削除されるので、`--purge` を付けないと名前が残り、同じ環境名で作り直すと衝突します。
 

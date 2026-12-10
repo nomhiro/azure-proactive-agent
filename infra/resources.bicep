@@ -265,10 +265,16 @@ module containerAppsEnvironment 'br/public:avm/res/app/managed-environment:0.17.
         workloadProfileType: 'Consumption'
       }
     ]
+    // 送信先は Azure Monitor（診断設定）。従来の log-analytics は HTTP Data Collector API と
+    // ワークスペースの共有キーを使い、API のサポートは 2026-09-14 に終わった（docs/design.md 13章）。
     appLogsConfiguration: {
-      destination: 'log-analytics'
-      logAnalyticsWorkspaceResourceId: logAnalytics.outputs.resourceId
+      destination: 'azure-monitor'
     }
+    diagnosticSettings: [
+      {
+        workspaceResourceId: logAnalytics.outputs.resourceId
+      }
+    ]
   }
 }
 
