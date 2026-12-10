@@ -810,7 +810,11 @@ M0 はどのリソースも公開エンドポイントのまま、Entra ID と R
 | Foundry のデータプレーンには Foundry User を付ける（GUID `53ca6127-db72-4b80-b1b0-d745d6d5456d`）。`Cognitive Services` で始まるロールと `Azure AI Developer` は Foundry の用途では使わない。エージェントのエンドポイントを呼ぶだけの利用者には Foundry Agent Consumer（`eed3b665-ab3a-47b6-8f48-c9382fb1dad6`）で足りる | [Foundry の RBAC](https://learn.microsoft.com/azure/foundry/concepts/rbac-foundry) | 済 |
 | Foundry のキー認証は `disableLocalAuth: true` で無効にする。トークン認証には独自サブドメインが要る | [Foundry Tools のローカル認証の無効化](https://learn.microsoft.com/azure/ai-services/disable-local-auth)、[Foundry の認証と認可](https://learn.microsoft.com/azure/foundry/concepts/authentication-authorization-foundry) | 抜粋 |
 | `gpt-6-luna` のバージョンは `2026-09-22`。Japan East の Global Standard にある。Data Zone Standard の枠もある | [リージョン別の提供状況](https://learn.microsoft.com/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure-region-availability)、[クォータ](https://learn.microsoft.com/azure/foundry/openai/quotas-limits) | 抜粋（ページ全体の取得は失敗し、検索結果の抜粋で確認） |
-| モデルのクォータはサブスクリプションごと。`provision` の前に `az cognitiveservices usage list -l japaneast` で `gpt-6-luna` の残りを確かめる | 同上 | 抜粋 |
+| デプロイの `capacity` の 1 は毎分 1,000 トークン。クォータはサブスクリプションの、リージョン、モデル、デプロイの種類ごとに割り当てられる。`gpt-6-luna` の GlobalStandard は Tier 1 で 250,000 TPM（容量 250）なので、既定の容量 10 は収まる。`provision` の前に `az cognitiveservices usage list -l japaneast` で残りを確かめる | [クォータの管理](https://learn.microsoft.com/azure/foundry/openai/how-to/quota)、[クォータと制限](https://learn.microsoft.com/azure/foundry/openai/quotas-limits#quota-tiers) | 抜粋（`usage list` のコマンドは未実行） |
+| Key Vault のパージ保護は有効にすると無効にできず、保存期間（既定90日）が過ぎるまでパージも同名での再作成もできない。作成時の既定は無効で、AVM の既定は有効 | [Key Vault の回復管理](https://learn.microsoft.com/azure/key-vault/general/key-vault-recovery)、[ソフト削除の概要](https://learn.microsoft.com/azure/key-vault/general/soft-delete-overview) | 済（Learn）、AVM の既定は 済（テンプレートを直接確認） |
+| Foundry のアカウントは削除後48時間は同じ名前で作れず、パージで解除できる。`azd down --purge` が使える | [削除した Foundry リソースの回復とパージ](https://learn.microsoft.com/azure/ai-services/recover-purge-resources)、[azd down --purge の例](https://learn.microsoft.com/azure/developer/ai/how-to/deploy-claude-foundry#clean-up-resources) | 抜粋 |
+| サブスクリプションスコープのデプロイでロールを割り当てるには、`Microsoft.Authorization/roleAssignments/write` を含むロール（Owner、Role Based Access Control Administrator、User Access Administrator）が要る | [Bicep でロールを割り当てる前提条件](https://learn.microsoft.com/azure/role-based-access-control/role-assignments-template#prerequisites) | 抜粋 |
+| AVM の `cognitive-services/account` は、`disableLocalAuth` が true で `secretsExportConfiguration` を渡さないとき、`listKeys` を呼ぶデプロイを条件で飛ばす（キーは出力に出ない） | AVM 0.19.3 のテンプレート | 済（テンプレートを直接確認） |
 | Cosmos DB のデータプレーンのロールは、アカウント内の SQL ロール（`sqlRoleAssignments`）で付ける。組み込みの Data Contributor の ID は `00000000-0000-0000-0000-000000000002` | [データプレーンのセキュリティ](https://learn.microsoft.com/azure/cosmos-db/reference-data-plane-security#built-in-roles)、[RBAC で接続する（Bicep）](https://learn.microsoft.com/azure/cosmos-db/how-to-connect-role-based-access-control) | 抜粋 |
 | Cosmos DB のローカル認証は AVM の `disableLocalAuthentication`（既定 true）で無効にする。AVM のテンプレートは Cosmos DB に preview の API（`2026-04-01-preview`）を使っている | AVM `document-db/database-account` 0.21.2 のテンプレート | 済（テンプレートを直接確認） |
 | Service Bus のキューは `requiresSession`、`requiresDuplicateDetection`、`duplicateDetectionHistoryTimeWindow`（ISO 8601。既定は10分）で設定する。session を使うには Standard 以上 | [namespaces/queues のリファレンス](https://learn.microsoft.com/azure/templates/microsoft.servicebus/namespaces/queues)、[重複検出をテンプレートで有効にする](https://learn.microsoft.com/azure/service-bus-messaging/enable-duplicate-detection#using-a-template) | 抜粋（session の要件は4.3で済） |
@@ -841,7 +845,10 @@ M0 はどのリソースも公開エンドポイントのまま、Entra ID と R
 - Cosmos DB の serverless と継続バックアップの組み合わせ（未）。定期バックアップにしてある。
 - Storage の二重暗号化（`requireInfrastructureEncryption`）が Japan East で使えるか（未）。使わない設定にしてある。
 - Container Registry の Basic に、AVM が既定で送るポリシーのプロパティがそのまま通るか（未）。`provision` の結果で確かめる。
-- Key Vault はパージ保護が有効なので、削除しても90日は同じ名前を使えない。同じ環境名で作り直すときは、削除した Key Vault を回復するか、別の環境名を使う。
+- Key Vault のパージ保護は有効にしてあり、後から無効にできない。名前は環境名から決まるので、`azd down` のあとに同じ環境名で `azd provision` すると、ソフト削除中の Key Vault と衝突する。開発で作っては消す運用にするなら、`enablePurgeProtection: false` にする案がある。M0 では AVM の既定（有効）のままにしてあり、持ち主の判断を待つ。
+- Foundry のアカウントも削除後はソフト削除され、同じ名前を48時間使えない。作り直す前に `azd down --purge` を使う。
+- Application Insights の接続文字列は出力に含めていない。M1 以降は、`AZURE_APPLICATION_INSIGHTS_NAME` から Entra ID 認証で取得する。
+- 全リソースのローカル認証は無効にしたが、Container Apps の環境が Log Analytics にログを送るときだけ、AVM のモジュールがワークスペースの共有キーをテンプレートの中で使う（出力には出ない）。
 
 ## 参考
 

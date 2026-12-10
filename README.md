@@ -6,7 +6,7 @@
 
 ## 必要なもの
 
-- Azure サブスクリプション。ロールの割り当てを含むので、対象のスコープで Owner か User Access Administrator が要ります。
+- Azure サブスクリプション。リソースグループの作成とロールの割り当てを含むので、サブスクリプションの Owner が確実です。Owner を使わない場合は、リソースを作れるロール（Contributor など）に加えて、ロールの割り当てができるロール（Role Based Access Control Administrator など）が要ります。
 - Japan East の Global Standard で `gpt-6-luna` の枠（既定は容量 10）。残りは `az cognitiveservices usage list -l japaneast` で確かめられます。
 - [Azure Developer CLI（azd）](https://learn.microsoft.com/azure/developer/azure-developer-cli/install-azd)
 - [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli)（Bicep の確認に使います）
@@ -24,7 +24,10 @@ azd provision                     # リソースを作る
 azd env get-values                # エンドポイントと名前を見る
 ```
 
-作ったものを消すときは `azd down` を使います。Key Vault はパージ保護が有効なので、消したあと90日は同じ名前を使えません。同じ環境名で作り直すときは、消した Key Vault を回復するか、別の環境名を使ってください。
+作ったものを消すときは `azd down` を使います。次の2つは消したあとも名前が残るので、同じ環境名で作り直すと衝突します。
+
+- Key Vault はパージ保護が有効です。パージ保護は後から無効にできず、保存期間（既定90日）が過ぎるまで同じ名前を使えません。消した Key Vault を回復するか、別の環境名を使ってください。
+- Foundry のアカウントはソフト削除され、48時間は同じ名前を使えません。`azd down --purge` で完全に消せます。
 
 ## ローカルでの開発
 

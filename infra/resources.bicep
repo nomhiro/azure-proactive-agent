@@ -16,9 +16,7 @@ param principalType string = 'User'
 param modelSkuName string
 param modelCapacity int
 
-// ---------------------------------------------------------------------------
 // 命名: 略称 + リソーストークン。
-// ---------------------------------------------------------------------------
 var abbrs = {
   logAnalytics: 'log-'
   applicationInsights: 'appi-'
@@ -49,9 +47,7 @@ var modelName = 'gpt-6-luna'
 // gpt-6-luna の Global Standard、Japan East の提供バージョン（docs/design.md 13章）。
 var modelVersion = '2026-09-22'
 
-// ---------------------------------------------------------------------------
 // ロールの割り当て先。worker の Managed Identity と、azd を実行した人（ローカル開発用）。
-// ---------------------------------------------------------------------------
 var workerPrincipal = {
   principalId: workerIdentity.outputs.principalId
   principalType: 'ServicePrincipal'
@@ -78,9 +74,7 @@ func assignRole(principals array, role string) array =>
 // Foundry User は旧名 Azure AI User。名前の変更中なので GUID で指定する。
 var foundryUserRoleId = '53ca6127-db72-4b80-b1b0-d745d6d5456d'
 
-// ---------------------------------------------------------------------------
 // 監視
-// ---------------------------------------------------------------------------
 module logAnalytics 'br/public:avm/res/operational-insights/workspace:0.16.2' = {
   name: 'log-analytics'
   params: {
@@ -106,9 +100,7 @@ module applicationInsights 'br/public:avm/res/insights/component:0.8.0' = {
   }
 }
 
-// ---------------------------------------------------------------------------
 // worker の ID（D6: 手足の ID）
-// ---------------------------------------------------------------------------
 module workerIdentity 'br/public:avm/res/managed-identity/user-assigned-identity:0.6.0' = {
   name: 'worker-identity'
   params: {
@@ -118,9 +110,7 @@ module workerIdentity 'br/public:avm/res/managed-identity/user-assigned-identity
   }
 }
 
-// ---------------------------------------------------------------------------
 // Key Vault（外部 SaaS の秘密情報）。ソフト削除とパージ保護は AVM の既定のまま。
-// ---------------------------------------------------------------------------
 module keyVault 'br/public:avm/res/key-vault/vault:0.15.0' = {
   name: 'key-vault'
   params: {
@@ -139,9 +129,7 @@ module keyVault 'br/public:avm/res/key-vault/vault:0.15.0' = {
   }
 }
 
-// ---------------------------------------------------------------------------
 // Storage（4.5 の memory）。共有キーは無効。
-// ---------------------------------------------------------------------------
 module storage 'br/public:avm/res/storage/storage-account:0.33.4' = {
   name: 'storage'
   params: {
@@ -176,10 +164,8 @@ module storage 'br/public:avm/res/storage/storage-account:0.33.4' = {
   }
 }
 
-// ---------------------------------------------------------------------------
 // Cosmos DB（NoSQL、serverless）。データベースだけ作る。
 // コンテナーは、そのデータの形を決めるマイルストーンで、パーティションキーと一緒に作る。
-// ---------------------------------------------------------------------------
 module cosmos 'br/public:avm/res/document-db/database-account:0.21.2' = {
   name: 'cosmos'
   params: {
@@ -213,9 +199,7 @@ module cosmos 'br/public:avm/res/document-db/database-account:0.21.2' = {
   }
 }
 
-// ---------------------------------------------------------------------------
 // Service Bus（Standard）。inbox と events のキュー（4.1 / 4.3 で決めた設定）。
-// ---------------------------------------------------------------------------
 module serviceBus 'br/public:avm/res/service-bus/namespace:0.17.2' = {
   name: 'service-bus'
   params: {
@@ -246,9 +230,7 @@ module serviceBus 'br/public:avm/res/service-bus/namespace:0.17.2' = {
   }
 }
 
-// ---------------------------------------------------------------------------
 // Container Apps の環境と Container Registry（D7: worker 等を載せる先）
-// ---------------------------------------------------------------------------
 module containerRegistry 'br/public:avm/res/container-registry/registry:0.13.3' = {
   name: 'container-registry'
   params: {
@@ -287,9 +269,7 @@ module containerAppsEnvironment 'br/public:avm/res/app/managed-environment:0.17.
   }
 }
 
-// ---------------------------------------------------------------------------
 // Foundry（AIServices アカウント + プロジェクト）とモデルのデプロイ（D3 / D9）
-// ---------------------------------------------------------------------------
 module foundry 'br/public:avm/res/cognitive-services/account:0.19.3' = {
   name: 'foundry'
   params: {
@@ -348,9 +328,7 @@ resource foundryProject 'Microsoft.CognitiveServices/accounts/projects@2025-06-0
   dependsOn: [foundry]
 }
 
-// ---------------------------------------------------------------------------
 // 出力。エンドポイント、名前、Managed Identity の clientId だけ。
-// ---------------------------------------------------------------------------
 output workerIdentityName string = workerIdentity.outputs.name
 output workerIdentityClientId string = workerIdentity.outputs.clientId
 output logAnalyticsWorkspaceName string = logAnalytics.outputs.name
