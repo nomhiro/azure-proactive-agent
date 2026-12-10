@@ -40,3 +40,7 @@ az bicep lint --file infra/main.bicep
 ```
 
 CI（GitHub Actions）は上と同じ確認を行います。Azure へのデプロイは CI ではしません。
+
+## ライセンス
+
+[MIT](LICENSE)

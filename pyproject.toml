@@ -1,6 +1,7 @@
 [project]
 name = "proactive-agent"
 version = "0.1.0"
+license = "MIT"
 description = "Azure 上で動くプロアクティブ（always-on）エージェントのリファレンス実装"
 readme = "README.md"
 requires-python = ">=3.12"
