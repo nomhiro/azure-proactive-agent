@@ -33,17 +33,7 @@ jobs:
         run: uv run ruff format --check .
 
       - name: pytest
-        # テストは M1 で最初の振る舞いと一緒に書く。それまでは終了コード 5（テストが0件）を成功として扱う。
-        # 最初のテストを足したら、この読み替えを消す。
-        run: |
-          set +e
-          uv run pytest
-          code=$?
-          if [ "$code" -eq 5 ]; then
-            echo "テストが0件のため成功として扱う"
-            exit 0
-          fi
-          exit "$code"
+        run: uv run pytest
 
   bicep:
     runs-on: ubuntu-latest

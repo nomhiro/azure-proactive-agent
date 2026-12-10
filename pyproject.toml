@@ -5,14 +5,26 @@ license = "MIT"
 description = "Azure 上で動くプロアクティブ（always-on）エージェントのリファレンス実装"
 readme = "README.md"
 requires-python = ">=3.12"
-# 実行時の依存は、最初に使うマイルストーン（M1）で足す。
-dependencies = []
+dependencies = [
+    "azure-identity>=1.27.1",
+    "azure-servicebus>=7.15.0",
+    "azure-storage-blob>=12.31.1",
+    "httpx>=0.29.0",
+    "pydantic>=2.14.4",
+]
 
 [dependency-groups]
+# hosted agent のデプロイ用（scripts/deploy_agent.py）。worker のイメージには入れない。
+deploy = [
+    "azure-ai-projects>=2.11.0",
+]
 dev = [
     "pytest>=8.3",
     "ruff>=0.8",
 ]
+
+[tool.uv]
+default-groups = ["dev", "deploy"]
 
 [build-system]
 requires = ["hatchling"]
@@ -33,5 +45,5 @@ extend-exclude = ["*.md"]
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.pytest.ini_options]
-# テストは tests/ に置く。最初のテストは M1 で、最初の振る舞いと一緒に書く。
+testpaths = ["tests"]
 addopts = "-ra"
