@@ -1,0 +1,763 @@
+# 設計書: Azure 上のプロアクティブエージェント（ドラフト）
+
+状態: v0.4（2026-12-09）。決定事項 D1〜D11 がそろった。試作の結果で見直す点は10章にある。
+
+v0.2 での変更: 社内外のシステムからイベントを受け付ける汎用の Event Gateway と、エージェントを起こすかどうかを判断する Triage を、inbox の手前に追加した（4.1、4.2）。
+
+v0.3 での変更: D2〜D7 を決めた。エージェント本体を Foundry の hosted agent にし、worker と役割を分けた（4.9）。
+
+v0.4 での変更: エージェントの単位を個人からチームとプロジェクトに変えた（1章）。「購読」を「担当割り当て」に改めた。D8〜D11 を決めた。UI と試し方を11章に書いた。ユースケースを開発プロジェクトの進行管理に決め、12章に書いた（D1）。D9 は gpt-6-luna の Decisions API にした。
+
+## 1. 目的
+
+エンタープライズの業務で使うプロアクティブなエージェントを、Azure 上に構築するリファレンス実装を作り、GitHub で公開する。あわせて、ユースケースを1つ決めてブログの事例にする。
+
+ここでいうプロアクティブなエージェントとは、人が話しかけなくても、イベントや時刻をきっかけに自分で起きて仕事をし、人の判断が必要なときだけ連絡してくるエージェントを指す。
+
+### 対象: 個人ではなく、チームとプロジェクトのエージェント
+
+Claude Duet のような個人の秘書ではなく、チームやプロジェクトに1体ずつつくエージェントを作る。エンタープライズでは、仕事の多くがチームとプロジェクトの単位で動いているからである。
+
+| 項目 | 個人のエージェント | この設計（チーム・プロジェクトのエージェント） |
+|---|---|---|
+| 単位 | 1人に1体 | 1つのプロジェクトに1体。プロジェクトは複数のメンバーとロールを持つ |
+| 記憶 | その人の好みや予定 | プロジェクトの目的、メンバーとロール、決めたこと、進み具合 |
+| 知らせる先 | 本人とのチャット | プロジェクトの Teams チャネル。必要なら担当者をメンションする |
+| 話しかける人 | 本人 | チャネルのメンバーなら誰でも。ただしできることはロールで変わる |
+| 承認する人 | 本人 | ロールで決める（例：外部への連絡はプロジェクトマネージャー、作業の割り当て直しはリーダー） |
+
+エージェントのプログラムは1つで、プロジェクトごとに記憶、担当割り当て、チャネル、メンバー表を分けて持つ。以降、この設計書の「プロジェクト」はこの単位を指す。
+
+### やること
+
+- 社内システムや外部 SaaS からイベントを受け付ける汎用の口（Event Gateway）
+- 受け付けたイベントでエージェントを起こすかどうかを判断する仕組み（Triage）
+- イベントと時刻で起きるエージェントの実行基盤（inbox、timers、memory、permissions、outbox）
+- 承認が必要な操作で一度止まり、承認されたら再開する仕組み
+- Teams のプロジェクトのチャネルへの通知と承認カード
+- 運用コンソール（テスト用のイベント送信、Triage の判断と run の流れの可視化、承認）
+- Bicep と azd による再現可能なデプロイ
+- 通知の量が適切かを測る評価（eval）
+
+### やらないこと（v1）
+
+- マルチテナント SaaS としての提供
+- 汎用のエージェント開発 UI
+- 業務システムへの書き込みの自動実行（v1 は承認を挟んだうえで実行する）
+
+## 2. 設計の下敷き
+
+Anthropic の [Building always-on agents](https://claude.com/resources/articles/building-always-on-agents)（2026-11-13）の考え方をそのまま使う。要点は次のとおり。
+
+- always-on といっても、常に動いているわけではない。ほとんどの時間は眠っていて、短い **run** ごとに起きる。1回の run はイベントを受け取り、仕事をし、状態を保存して終わる。
+- エージェントの中で回る処理は普通のエージェントと同じである。違いはその周りにある5つの要素にある。
+- run の終わり方は3通りしかない。メッセージを送る、何も送らない、承認や入力を求める（deferred tool call）。
+- 通知は控えめに始め、評価を見ながら少しずつ増やす（start quiet）。
+
+記事にない要素として、inbox の手前に Event Gateway と Triage を足す。エンタープライズでは、監視、チケット、業務システム、SaaS から1日に大量のイベントが届く。そのたびにエージェントの run を起こすと、モデルの費用がかさみ、通知もうるさくなる。そこで、安い判断でふるいにかけ、エージェントが本当に考えるべきイベントだけを inbox に渡す。記事の「ハンドラーはすぐに応答し、深い検査は run の中で行う」という原則は崩さない。Triage はハンドラーの外で非同期に動く。
+
+## 3. 全体構成
+
+```mermaid
+flowchart LR
+  subgraph Sources[イベント源]
+    IN[社内システム<br/>業務アプリ・バッチ]
+    EX[外部 SaaS<br/>webhook]
+    G[Microsoft Graph<br/>変更通知]
+    EG[Event Grid<br/>Azure リソース]
+  end
+
+  subgraph Gateway[Event Gateway]
+    APIM[API Management<br/>認証・流量制限]
+    IF[Ingest Function<br/>署名検証・CloudEvents に正規化]
+    EQ[(events キュー<br/>重複検出あり)]
+    REG[(ソース登録簿)]
+  end
+
+  subgraph Triage[Triage]
+    TR[Triage worker<br/>ルール → 判断モデル]
+    SUBS[(担当割り当て<br/>どのイベントをどのプロジェクトが担当するか)]
+    PEND[(保留イベント<br/>次の run で読む)]
+    AUD[(判断ログ)]
+  end
+
+  T[Teams チャネル<br/>メンバーの依頼・承認]
+
+  subgraph Core[実行基盤 = 手足<br/>Container Apps]
+    SB[(Service Bus キュー<br/>session = プロジェクト)]
+    TS[(Timer ストア<br/>Cosmos DB)]
+    SCH[Scheduler<br/>期限の来たタイマーを投入]
+    W[Worker<br/>run の進行役・権限の関所]
+    MEM[(Memory<br/>Blob: プロジェクトごとのファイル)]
+    POL[ツール権限ポリシー]
+    OB[(Outbox<br/>Cosmos DB)]
+    DSP[Dispatcher]
+  end
+
+  subgraph AI[Microsoft Foundry = 頭脳<br/>Japan East]
+    HA[Hosted agent<br/>Agent Framework / Python<br/>Entra Agent ID]
+    CONV[(Conversation<br/>会話の記録)]
+    M[GPT 系モデル<br/>Global Standard]
+  end
+
+  subgraph Out[配信]
+    BOT[Teams ボット<br/>通知・承認カード]
+  end
+
+  IN & EX --> APIM --> IF
+  G & EG --> IF
+  IF --> REG
+  IF --> EQ --> TR
+  TR --> SUBS
+  TR -->|起こす| SB
+  TR -->|記録だけ| PEND
+  TR --> AUD
+  T -->|会話は Triage を通さない| SB
+  TS --> SCH --> SB
+  PEND -->|run の最初に読む| W
+  TR -.->|決まらないものだけ<br/>Decisions API| M
+  SB --> W
+  W <-->|Responses API<br/>関数呼び出しを返す| HA
+  HA <--> M
+  HA <--> CONV
+  W <--> MEM
+  W --> POL
+  W -->|フォローアップを設定| TS
+  W --> OB --> DSP --> BOT
+  BOT -->|通知・承認カード| T
+  CON[運用コンソール<br/>自作の Web 画面] -->|テスト用のイベント| APIM
+  CON -.->|判断・run・承認待ちを見る| AUD
+  CON -->|承認結果<br/>Entra サインイン| SB
+```
+
+## 4. 構成要素と Azure への割り当て
+
+各行の「確認」は、Microsoft Learn で確かめた度合いを表す。全文を読んだものは「済」、検索結果の抜粋だけで確かめたものは「抜粋」、まだ確かめていないものは「未」とする。
+
+### 4.1 Event Gateway（イベントの受け口）
+
+社内外のどのシステムからでも、決まった形式でイベントを送れる口を1つ用意する。
+
+| 論点 | Azure での実装案 | 確認 |
+|---|---|---|
+| 形式 | CloudEvents 1.0（JSON）に統一する。`source`、`type`、`id`、`time`、`subject`、`data` を持つ標準の封筒で、Event Grid の namespace topic もこの形式を受け付ける | 抜粋 |
+| 社内システムの認証 | API Management の前で Entra ID のトークンを検証する（`validate-azure-ad-token` ポリシー）。各システムはクライアント資格情報で自分のアプリとしてトークンを取る | 抜粋 |
+| 外部 SaaS の認証 | SaaS ごとに署名方式が違うので、Ingest Function で HMAC 署名などを検証する。署名の鍵は Key Vault に置く | 設計 |
+| 流量制限 | API Management の `rate-limit-by-key` で、送り元ごとに上限を決める。Consumption ティアにはこのポリシーがないので、Basic v2 以上を使う | 抜粋 |
+| 正規化 | Ingest Function が CloudEvents に変換し、ソース登録簿にあるスキーマで検証する。登録されていない送り元や、形式の合わないイベントはここで拒否する | 設計 |
+| 大きなペイロード | 一定の大きさを超える `data` は Blob に置き、キューには参照だけを入れる（claim check） | 設計 |
+| 受け付けたら即応答 | Ingest は検証してキューに入れたら 202 を返す。重い処理はしない | 設計 |
+| 重複 | キューのメッセージ ID を `source` と `id` から決定的に作り、Service Bus の重複検出を有効にする。重複検出の窓は既定10分、最長7日で、窓の外の重複は Triage でも除く | 抜粋 |
+
+**ソース登録簿**には、送り元ごとに次の情報を持つ。送り元 ID、担当部署、認証方式、受け付ける `type` とスキーマ、信頼度（社内か外部か）、既定のルーティング先である。新しい送り元をつなぐときは、登録簿に1行足せば済むようにする。
+
+他の候補も調べた。
+
+- **Event Grid の namespace topic**: CloudEvents を HTTP で受け、pull 配信でロック付きの受信ができる。push 配信の宛先は Event Hubs と webhook で、Service Bus へ直接は送れない。認証方式の記載がページによって異なり、SAS とアクセスキーだけとするページがある（[出典](https://learn.microsoft.com/azure/event-grid/concepts-event-grid-namespaces)、抜粋）。
+- **API Management から Service Bus へ直接送る**: `send-service-bus-message` ポリシーで、Function を挟まずにキューへ入れられる。ただし preview で、正規化や署名検証の処理を書く場所がない（[出典](https://learn.microsoft.com/azure/api-management/api-management-howto-send-service-bus)、抜粋）。
+
+v1 は API Management と Ingest Function を組み合わせる（D8）。社内向けの認証と流量制限は API Management に任せ、SaaS ごとに違う署名検証と正規化はコードで書く。
+
+### 4.2 Triage（起こすかどうかの判断）
+
+events キューから1件ずつ取り出し、エージェントを起こすかどうかを決める。判断は安い順に3段で行う。
+
+```mermaid
+flowchart TD
+  E[CloudEvent] --> D{重複?}
+  D -->|はい| X[捨てる]
+  D -->|いいえ| R[ルーティング<br/>担当割り当てから宛先を決める]
+  R -->|宛先なし| X
+  R --> RU{ルールで決まる?}
+  RU -->|必ず起こす<br/>例: Sev0 の障害| W[起こす]
+  RU -->|必ず捨てる<br/>例: 情報レベルのログ| X
+  RU -->|決まらない| L[gpt-6-luna の Decisions API<br/>確率としきい値]
+  L -->|wake| W
+  L -->|record| P[保留イベントに記録]
+  L -->|ignore| X
+  W --> SB[(inbox<br/>session = 宛先プロジェクト)]
+  P -.次の run で読む.-> SB
+```
+
+#### 3段の判断
+
+1. **重複とルーティング**: 判断の対象になるのは、どこかのプロジェクトが担当しているイベントだけである。担当割り当て（後述）を引いて宛先のプロジェクトを決め、宛先がなければ捨てる。1つのイベントが複数のプロジェクトに届くこともある。
+2. **ルール**: 決まった条件で判断できるものはモデルに聞かない。「重大度が Sev0 なら必ず起こす」「情報レベルは捨てる」「同じアラートが5分以内に続いたら1件にまとめる（アラートの嵐を抑える）」のような規則を、担当割り当てやソース登録簿に持たせる。
+3. **モデルによる判断**: ルールで決まらないものだけ、gpt-6-luna の Decisions API に判断させる（D9）。Decisions API は文章を生成せず、決まった選択肢ごとの確率を返す専用のエンドポイント（`/openai/v1/decisions`）である。入力はイベントの要約と、宛先プロジェクトの `charter.md` の要点（読み取り専用）に限る。出力は `wake`、`record`、`ignore` のそれぞれの確率と、緊急度の段階だけである。いちばん高い確率がしきい値に届かないとき、またはモデルが回答を拒否したときは `record` にする。
+
+#### 3つの行き先
+
+| 判断 | 行き先 | 使いどころ |
+|---|---|---|
+| `wake` | inbox に InboxEvent を入れる（session = 宛先プロジェクト） | すぐにエージェントが考えるべきもの |
+| `record` | 保留イベントのストアに書く。次の run（毎朝の brief や、別のイベントで起きた run）が読む | 急がないが、まとめて見れば意味があるもの |
+| `ignore` | 判断ログにだけ残す | 担当の外のもの、ノイズ |
+
+迷ったときは `record` に倒す。こうすると、見逃さずに、しかもうるさくならない。これは記事の start quiet と同じ考え方である。
+
+#### Triage とエージェントの役割の違い
+
+Triage は「起こすかどうか」だけを決める。大量のイベントを速く安くさばくのが仕事で、ツールは持たない。起きたエージェントは「何をするか、知らせるか」を決める。memory とツールを使って調べ、何も送らずに終わることもある。判断を2段に分けることで、高いモデルは考える価値のあるイベントにだけ使われる。
+
+#### 担当割り当て（どのイベントをどのプロジェクトが担当するか）
+
+届いたイベントを、どのプロジェクトのエージェントが受け持つかを決める表である。たとえば「決済システムの障害アラートは決済基盤プロジェクトが担当する」「顧客 A のチケットは導入プロジェクト A が担当する」と書く。担当割り当ては次の2通りで作られる。
+
+- **管理者の設定**: プロジェクトを作るときに、そのプロジェクトが受け持つ送り元とイベントの種類を登録する。
+- **エージェント自身**: メンバーがチャネルで「顧客 B のチケットも見ておいて」と頼むと、エージェントが `assign` ツールで担当割り当ての追加案を作る。プロジェクトのオーナーが承認したら有効になる。「この種類はもう見なくていい」と言われたら、外す案を作る。追加と削除は、そのプロジェクトの範囲に限る。
+
+#### 安全性
+
+- イベントの `data` は外から来た信頼できない内容である。Triage のモデルはツールを持たず、出力は決まった選択肢だけなので、プロンプトインジェクションを受けても起こりうるのは判断の誤りだけである。データを盗まれたり、勝手な操作をされたりすることはない。
+- Triage は memory を読むだけで、書かない。外部の内容が memory に残らないようにするためである。
+
+#### 判断の評価
+
+すべての判断を、理由と、そのとき使ったルールの版とともに判断ログに残す。あとで「起こした結果、エージェントは何か送ったか」「メンバーはその通知に反応したか」と突き合わせる。これを評価データにして、ルールと、判断モデルへの問いの立て方としきい値を調整する。
+
+#### ルールの更新
+
+ルールは一度決めて終わりではなく、更新し続ける前提で設計する。つなぐシステムは増え、運用は変わり、プロジェクトの関心も移るからである。
+
+**ルールの3つの層**
+
+上の層ほど強く、下の層は上の層を上書きできない。
+
+| 層 | 誰が決めるか | 例 | 保存先 |
+|---|---|---|---|
+| 組織の必須ルール | 管理者 | 「Sev0 とセキュリティのイベントは必ず起こす」 | Git の YAML。PR でレビューし、CI でデプロイする |
+| プロジェクトのルール | プロジェクトのオーナー | 「夜間の情報レベルの通知は朝にまとめて」 | Cosmos DB |
+| 学習から提案されたルール | エージェントが提案し、人が承認する | 「この種類のイベントは過去50件すべて ignore だったので、ルールで捨てる」 | Cosmos DB（期限つき） |
+
+組織の必須ルールを Git に置くのは、誰がいつ何を変えたかを残し、レビューと切り戻しを普段の開発と同じ手順で行うためである。
+
+**更新のきっかけ**
+
+1. **管理者の変更**: 新しいシステムをつないだとき、運用の手順が変わったときに、管理者が組織の必須ルールを変える。
+2. **メンバーの反応**: Teams の通知に「役に立った」「不要」のボタンをつける。「この種類の通知はもう要らない」と言われたら、エージェントがプロジェクトのルールの変更案を作り、オーナーが承認したら反映する。
+3. **判断ログからの昇格**: 定期ジョブ（たとえば週1回）が判断ログを集計する。判断モデルが同じ種類のイベントにいつも同じ判断をしていれば、ルールにする案を出す。モデルに聞く回数が減り、費用が下がる。案の文章は gpt-6-luna が書く。
+4. **棚卸し**: 長い間一度も当たっていないルールや、起こしてもエージェントがほとんど何も送らずに終わるルールは、廃止または修正の案を出す。
+
+**変更を安全に入れる仕組み**
+
+- **影の評価**: 新しいルールを有効にする前に、過去の判断ログのイベントを新しいルールで再生し、判断が変わるイベントの一覧を出す。
+- **静かにする変更ほど慎重に扱う**: `wake` を `ignore` に変えるような通知を減らす変更は、見逃しにつながる。そのため、影の評価で緊急度の高いイベントの判断が1件でも変わるなら、人の承認を必須にする。通知を増やす変更は、うるさくなるだけで取り返しがつくので、手続きを軽くする。
+- **版と切り戻し**: ルールの集合に版をつけ、判断ログにはそのとき使った版を残す。問題が出たら前の版に戻す。
+- **期限**: 学習から提案されたルールには期限をつけ、期限が来たら棚卸しで延長するかどうかを決める。
+
+これは pstack の原則 Encode Lessons in Structure と同じ考え方である。同じ判断を繰り返しているなら、その判断を毎回モデルに考えさせず、ルールという構造に移す。
+
+### 4.3 Event inbox
+
+| 論点 | 記事の推奨 | Azure での実装案 | 確認 |
+|---|---|---|---|
+| 受け口 | イベント源は永続的な inbox に書き込み、エージェントを直接呼ばない | inbox に書き込むのは4者だけにする。Triage（外部イベント）、Scheduler（タイマー）、Teams ボット（メンバーの依頼と承認結果）、運用コンソール（承認結果だけ）である。会話、タイマー、承認は信頼できる内部の経路なので Triage を通さない。Teams ボットと運用コンソールは、操作した人の Entra ID を確かめてから書き込む | 設計 |
+| 素早い応答 | ハンドラーはすぐに応答し、深い検査は run の中で行う | Ingest は署名検証と形式の検査だけを行い、プロンプトインジェクションの検査は run の中で行う | 設計 |
+| 1つの inbox に worker は1つ | 同時に複数の run が走らないようにする | Service Bus の **session** を使い、SessionId にプロジェクト ID を入れる。同じプロジェクトの run は同時に1つしか走らない。1つの session のロックを持てるのは一度に1つの受信者だけ | 済 |
+| まとめ処理 | 溜まったイベントは1回の run にまとめる | session を受け取ったら、その時点のメッセージをまとめて受信し、1回の run に渡す | 設計 |
+| 落ちたときの再試行 | inbox が正本なので、別の worker がやり直せる | peek-lock で受信し、run の状態を保存してから complete する。失敗が続いたものは dead-letter に回す。peek-lock では同じメッセージが再配信されうるので、処理は冪等にする | 抜粋 |
+| inbox の単位 | 最初はユーザーごとに inbox を1つ持つ | 記事のユーザーにあたる単位をプロジェクトにする。session がプロジェクトごとの inbox の役を果たす | 済 |
+
+注意点が4つある。
+
+- 同じプロジェクトの run は順番に処理されるので、長い run（朝の brief など）の途中で来たメンバーの依頼や重大なアラートは、その run が終わるまで待つ。v1 はこの遅れを受け入れ、run の長さに上限を設ける。急ぎのものを先に処理する仕組みは試作で検討する。
+- session を有効にしたキューは session ID のないメッセージを受け付けない。Basic ティアは session に対応しないので、Standard 以上を使う。
+- ロックの期間は既定で1分、最長5分である。数分かかる run ではクライアントの自動更新でロックを延ばす。SDK の自動更新は既定で5分までなので、run の上限に合わせて設定する。
+- ロックはサービスの更新や接続の切断でも失われる。失われたら別の worker が同じメッセージを受け取るので、ここでも冪等性が前提になる。
+
+出典: [Message sessions](https://learn.microsoft.com/azure/service-bus-messaging/message-sessions)、[Locks and settlement](https://learn.microsoft.com/azure/service-bus-messaging/message-transfers-locks-settlement#renew-locks)、[Prevent message loss and duplicates](https://learn.microsoft.com/azure/service-bus-messaging/service-bus-message-loss-and-duplicates)
+
+### 4.4 Timers
+
+| 種類 | 記事の定義 | Azure での実装案 | 確認 |
+|---|---|---|---|
+| Follow-up | エージェントが自分で決める期限（例：返信が来たか後で確認する） | Timer ストア（Cosmos DB）に書き込み、Scheduler が期限の来たものを inbox に入れる | 設計 |
+| Schedule | 決まった周期の仕事（例：毎朝の brief） | 同じ Timer ストアに周期とともに保存し、Scheduler が実行のたびに次回を計算する | 設計 |
+| Scheduler | 一定間隔で期限の来たタイマーを探し、inbox にイベントを入れる | Functions の Timer トリガー（1分間隔）。処理は冪等にし、同じタイマーを二重に投入しない | 未 |
+
+記事のとおり、タイマー自身は run を起動せず、必ず inbox を通す。こうすると、イベントからの起動とタイマーからの起動が同じ経路を通り、同時実行の制御を inbox だけに任せられる。
+
+他の候補も調べた。
+
+- **Service Bus の scheduled messages**: 指定時刻に enqueue できる。キャンセルには SequenceNumber を使う。ただし繰り返しには対応しない。キャンセルと有効化がほぼ同時だと、キャンセルしても届くことがある。session を有効にしたキューで使えるかは公式ドキュメントに記述がなく、試作で確かめる必要がある（[出典](https://learn.microsoft.com/azure/service-bus-messaging/message-sequencing#scheduled-messages)、済）。
+- **Foundry Routines**: cron（最短5分間隔、タイムゾーン指定が必須）、一度きりのタイマー、GitHub のイベント、Teams チャネルへの投稿を起点に、Foundry のエージェントを呼べる。分岐、人の承認、複雑な状態の管理には向かないと公式ドキュメント自身が書いている。Japan West では使えない（[出典](https://learn.microsoft.com/azure/foundry/agents/concepts/routines)、済）。
+- **Foundry の reminder ツール（preview）**: hosted agent が自分で1分から30日後のフォローアップを設定できる（[出典](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/reminder-tool)、抜粋）。
+
+自前の Timer ストアを選んだ理由は2つある（D4）。どれも inbox を経由させられること、そして特定の preview 機能に依存しないことである。これは未決事項 D4 で決める。
+
+### 4.5 Memory
+
+記事の4種類を、プロジェクトごとのファイルとして Blob Storage に置く。
+
+```text
+memory/{tenantId}/{projectId}/
+  charter.md             # プロジェクトの目的、メンバーとロール、承認者、守ること。記事の「指示」にあたる。毎回読み込む
+  index.md               # notes/ の目次。毎回読み込む
+  notes/*.md             # 決めたこと、慣習、誰が何に詳しいか、訂正から学んだこと
+  members/{userId}.md    # メンバーごとの好み（連絡してよい時間帯など）。必要なときだけ読む
+  reported.md            # チャネルにすでに伝えたこと。同じ話を二度しないため
+  progress/{taskId}.md   # タスクごとの進み具合。次の run が続きから再開する
+```
+
+`charter.md` のメンバー表と承認者は、エージェントが書き換えてよい場所ではない。プロジェクトのオーナーが変更し、エージェントは読むだけにする。
+
+- 保存するのは、後から調べ直せない情報だけにする。チケットやメールは ID とリンクだけを持つ。
+- モデルには、そのプロジェクトの範囲だけを読み書きできるメモリツールとして見せる。パスの範囲外へのアクセスはツールの層で拒否する。
+- 外部から来た内容（メール本文など）をそのまま memory に書かない。プロンプトインジェクションが次の run まで残るのを防ぐ。
+- 過去の session を見直して memory を整理する処理（記事の dreaming）は v2 以降で扱う。
+- Triage が `record` にした保留イベントは memory ではなく、別のストア（Cosmos DB）に置く。run の最初に、そのプロジェクトの未読の保留イベントを要約して渡し、読み終えたら既読にする。
+
+### 4.6 Session（会話の記録）
+
+1回の run の中のメッセージとツール呼び出しの記録である。以前の作業の続きにあたるイベント（承認の結果、メンバーの返信）は既存の session を再開し、それ以外は新しい session を始める。
+
+D2 で hosted agent を選んだので、会話の記録は Foundry の **conversation** に置く（4.9）。worker はプロジェクトとタスクごとに conversation ID を Cosmos DB に保存し、続きの run ではその ID を渡す。長くなった会話は要約で置き換えると細部が失われるので、大事なことは run の中で memory に書く。
+
+用語に注意する。この設計書の「session」は2つの意味で出てくる。Service Bus の session（プロジェクトごとの inbox）と、Foundry の session（hosted agent のサンドボックス）である。会話の記録は、どちらでもなく Foundry の conversation が持つ。
+
+### 4.7 Permissions
+
+記事で最もリスクが高いとされる部分である。人が見ていない間に、プロジェクトに与えられた権限で動くからである。
+
+| 論点 | Azure での実装案 | 確認 |
+|---|---|---|
+| 資格情報をエージェントに渡さない | 副作用のあるツールは hosted agent の中では実行しない。関数呼び出しとして worker に返させ、worker が自分の Managed Identity で実行する（4.9）。外部 SaaS の秘密情報は Key Vault に置く。書き込みに使う秘密情報は worker だけが読み、読み取り専用のものだけを hosted agent に読ませる（GitHub の例は12.4）。どちらもモデルの文脈には一切入れない | 設計 |
+| エージェントの ID | Foundry ではエージェントごとに Entra Agent ID（blueprint から作る特別なサービスプリンシパル）が作られる。ユーザーのトークンがあれば代理（OBO）で、バックグラウンドでは自分の ID で呼ぶ。モデル推論と session ストレージ以外へのアクセスは、RBAC で手動で付与する | 済 |
+| ツールごとの可否 | ツールに `allow` / `deny` / `require_approval` のポリシーを持たせる。読み取りと下書きは `allow`、送信、支払い、削除、外部への書き込みは `require_approval` にする | 設計 |
+| 承認の流れ | deferred tool call として扱う。hosted agent が承認の要るツールを呼ぶと、その関数呼び出しが worker に返る。worker はそれを実行せずに PendingToolCall として保存し、承認要求を outbox に書いて run を終える。承認カードの結果は inbox のイベントとして戻る。worker はそこでツールを実行し、結果を `function_call_output` として同じ conversation に渡して会話を再開する。待っている間 worker は他のイベントを処理できる | 抜粋 |
+| 承認者 | 承認できる人はロールで決める。どの操作をどのロールが承認するかは `charter.md` に書き、PendingToolCall に `approver_role` として持たせる。Teams ボットは承認カードを押した人の ID を受け取り、そのロールを持つ人の操作だけを inbox に入れる。運用コンソールからの承認も同じ確認を通す。コンソールは Entra ID でサインインさせ、サインインした人のロールを `charter.md` で引く。ロールの確認は inbox に書く手前の共通の処理に置き、Teams とコンソールで別々に実装しない | 設計 |
+| 承認の期限切れ | 承認要求と同時にフォローアップのタイマーを設定する。期限が来たら、催促するか取り下げるかをエージェントが判断する | 設計 |
+| プロンプトインジェクション | 外部から来た内容は run の中で検査する。Azure AI Content Safety の Prompt Shields を候補とする | 未 |
+
+承認待ちのために長く待ち続けるプロセスを作らないことが、この設計の要点である。run を終わらせて状態を保存すれば、Durable Functions のような待機の仕組みが要らなくなる。待機を Durable Functions で実装する場合は、外部イベントに必ずタイマーを並べること、イベントが少なくとも1回は届く前提で重複を除くことが必要になる（[出典](https://learn.microsoft.com/azure/durable-task/common/durable-task-human-interaction)、済）。
+
+### 4.8 Outbox
+
+| 論点 | Azure での実装案 | 確認 |
+|---|---|---|
+| 送る単位 | 途中経過は流さず、結果だけを送る | 設計 |
+| 保存と配信 | run は Cosmos DB の outbox に書くだけにする。Dispatcher（Change Feed トリガーの Function）が配信し、失敗したら再試行する | 未 |
+| 重複を防ぐ | outbox の各メッセージに冪等キー（run ID と連番）をつける。run ID は、その run が受け取ったイベント ID の集合から決定的に作る（7章） | 設計 |
+| ペース配分 | 勤務時間外は送らずに溜め、まとめて送る。`reported.md` と照らし合わせて重複を除く | 設計 |
+| Teams への送信 | プロジェクトのチャネルに投稿する。アプリがそのチームにインストールされていることが前提で、管理者が Graph やアプリのポリシーで事前に入れられる。チャネルに新しいスレッドは作れるが、新しいチャネルやグループチャットは作れない。話題ごとにスレッドを立て、その conversationId を保存して続報はスレッドに返す。個人あての連絡は、その人にアプリが入っているか、アプリが入ったチームのメンバーであるときに送れる | 済 |
+| レート制限 | アプリ単位でテナントあたり毎秒 50 件。会話あたりは毎秒 7 件、1 時間 1,800 件まで。429 などはジッター付きの指数バックオフで再試行する | 済 |
+| SDK | Bot Framework SDK はアーカイブ済みで、サポートは 2025-12-31 に終わった。Teams SDK の `app.send` か、M365 Agents SDK の proactive API を使う | 抜粋 |
+
+出典: [Send proactive messages](https://learn.microsoft.com/microsoftteams/platform/bots/how-to/conversations/send-proactive-messages)、[Rate limits](https://learn.microsoft.com/microsoftteams/platform/bots/how-to/rate-limit)、[Agents SDK proactive](https://learn.microsoft.com/microsoft-365/agents-sdk/proactive-overview)
+
+未確認の点がある。Foundry から Teams に公開したエージェントが、自分から会話を始められるかを書いた公式ドキュメントが見つからなかった。公開機能のドキュメントにあるのは、受け取ったメッセージへの返信だけである。そこで送信側は、Foundry とは別の Teams ボット（M365 Agents SDK）として作る案を基本にする。
+
+### 4.9 エージェント本体（Foundry hosted agent）
+
+D2 の決定により、エージェント本体は Foundry の hosted agent にする。記事の Managed Agents が「頭脳と手足を切り離す」と書いている構成を、Azure で組む形になる。
+
+- **頭脳（hosted agent）**: モデルとの対話のループと、読み取り専用のツールを持つ。Agent Framework（Python）で書いたコンテナを Foundry にデプロイする。
+- **手足（worker）**: inbox、timers、memory、権限の関所、outbox を持つ。Container Apps で動く。
+
+#### 確かめた事実
+
+| 事実 | 確認 |
+|---|---|
+| hosted agent は GA（`azure-ai-projects` 2.3.0 以降の GA の v1 API）。Japan East で使える | 抜粋 |
+| エージェントごとに専用のエンドポイント（`{project}/agents/{name}/endpoint/protocols/openai/responses`）がある。呼び出し元には **Foundry Agent Consumer** ロールを付け、`https://ai.azure.com/.default` のトークンで呼ぶ | 抜粋 |
+| Responses の protocol では、会話の履歴を conversation ID で Foundry が保存する。conversation を使うと、同じサンドボックスが自動で使い回される | 抜粋 |
+| 関数呼び出しは `function_call` として呼び出し元に返る。呼び出し元が実行し、`function_call_output` を同じ conversation に渡すと続きが動く | 抜粋 |
+| エージェントには専用の Entra Agent ID がつく。モデル推論と session ストレージ以外のリソースへのアクセスは、RBAC で付与する | 済 |
+| アイドル時間（既定15分、2〜240分で設定できる）を過ぎるとサンドボックスは停止し、状態は保存される。30日間使われない session は削除される | 済 |
+| 課金は session ごとに、割り当てた CPU とメモリに対して、停止するまでの時間でかかる。アイドル中も停止までは課金される。session を明示的に止めると課金も止まる | 抜粋 |
+
+出典: [Hosted agents](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agents)、[Manage hosted sessions](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-sessions)、[Function calling](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/function-calling)、[Migrate hosted agents](https://learn.microsoft.com/azure/foundry/agents/how-to/migrate-hosted-agent-preview)、[Agent Framework を hosted agent にする](https://learn.microsoft.com/azure/foundry/how-to/develop/framework-hosted-agents)
+
+#### ツールの置き場所
+
+| ツール | 実行する場所 | 実行する ID | 理由 |
+|---|---|---|---|
+| 読み取り（監視データの照会、チケットの参照など） | hosted agent の中 | Entra Agent ID（読み取りロールだけを付与） | 副作用がないので、往復を減らしてエージェントの中で完結させる |
+| memory の読み書き | worker（関数呼び出しとして返す） | worker の Managed Identity | プロジェクトの範囲に閉じる制御を worker の1か所に集める。hosted agent の ID に全プロジェクトの memory への権限を持たせない |
+| 副作用のある操作（送信、書き込み、削除） | worker（関数呼び出しとして返す） | worker の Managed Identity | 権限の関所を worker の1か所に集める。承認が要るものはここで止める |
+| timers、担当割り当て、outbox への書き込み | worker（関数呼び出しとして返す） | worker の Managed Identity | 実行基盤の状態を書き換えるので、worker が持つ |
+
+こうすると D6 も決まる。読み取りは Entra Agent ID、それ以外はすべて worker の Managed Identity で行う。
+
+#### 1回の run の進め方
+
+1. worker が inbox からイベントの束を受け取り、memory と保留イベントを読む。
+2. worker が hosted agent を呼ぶ。続きの run なら conversation ID を渡す。入力には、イベントの束、memory の要約、使えるツールの定義を入れる。
+3. hosted agent が worker 側のツールを呼ぶと、`function_call` が返る。worker は権限ポリシーを見て、`allow` なら実行して結果を返し、`require_approval` なら保存して run を終える。
+4. hosted agent が最終の応答を返したら、worker は session を止めてアイドル中の課金を切る。
+
+#### 注意点
+
+- **プロジェクトの分離**: worker は1つの Managed Identity で全プロジェクト分を呼ぶ。そのため、Foundry 側から見ると全部が同じ呼び出し元になる。どの conversation がどのプロジェクトのものかは worker が管理し、別のプロジェクトの conversation ID を渡さないことを保証する。Foundry には呼び出し元ごとに session を分離する仕組みもあるので、使えるかを試作で確かめる（[出典](https://learn.microsoft.com/azure/foundry/agents/how-to/isolate-sessions-per-user)）。
+- **承認の期限と30日**: 30日間使われない session は削除される。承認待ちが30日を超えないよう、承認の期限は最長でも数日にする。
+- **ツールのループ**: 1回の run で関数呼び出しの往復が何度も起きうるので、run あたりの往復の上限を決めておく。
+
+## 5. run の流れ
+
+承認を挟む典型的な流れを示す。
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Src as イベント源
+  participant IF as Event Gateway
+  participant TR as Triage
+  participant SB as Inbox (Service Bus)
+  participant W as Worker
+  participant HA as Hosted agent (Foundry)
+  participant MEM as Memory
+  participant OB as Outbox
+  participant U as メンバー (Teams チャネル)
+  participant TS as Timer ストア
+
+  Src->>IF: CloudEvent（HTTP）
+  IF-->>Src: 202 Accepted
+  IF->>TR: events キュー経由
+  TR->>TR: 重複・ルーティング・ルール・判断モデル
+  TR->>SB: wake と判断したら InboxEvent (session=projectId)
+  SB->>W: session のロックを取得し、溜まった分をまとめて受信
+  W->>MEM: charter / index / reported / progress を読む
+  W->>HA: イベント + memory の要約 + worker 側ツールの定義（新しい conversation）
+  HA->>HA: 読み取りツールを自分の中で実行（Entra Agent ID）
+  HA-->>W: function_call（送信 = require_approval）
+  W->>W: PendingToolCall として保存（実行しない）
+  W->>OB: ApprovalRequest（承認カード）
+  W->>TS: 承認期限のフォローアップを設定
+  W->>MEM: progress を更新
+  W->>HA: session を止める（課金を切る）
+  W->>SB: complete（run 終了）
+  OB->>U: 承認カード
+  U->>SB: 承認（Teams ボット経由。Triage は通さない）
+  SB->>W: 次の run
+  W->>W: 保留していたツールを実行（worker の Managed Identity）
+  W->>HA: function_call_output（同じ conversation）
+  HA-->>W: 最終の応答
+  W->>TS: フォローアップを取り消す
+  W->>OB: 結果の報告
+  W->>MEM: reported と progress を更新
+```
+
+## 6. 中心になるデータの形
+
+コードを書く前に決めておく型である。実装では Pydantic で表す。
+
+```python
+class GatewayEvent:          # Event Gateway が受け付けた CloudEvent
+    source: str              # 送り元。ソース登録簿の ID と一致する
+    id: str                  # 送り元が振った ID。source と組で一意
+    type: str                # "com.contoso.ticket.updated" など
+    subject: str | None      # 対象（チケット番号、リソース ID など）
+    time: datetime
+    data: dict | None        # 外部から来た内容。信頼しない
+    data_ref: str | None     # 大きいときは Blob への参照
+
+class Assignment:            # どのイベントをどのプロジェクトが担当するか
+    assignment_id: str
+    project_id: str
+    created_by: Literal["admin", "agent"]  # agent のものはオーナーの承認が要る
+    status: Literal["proposed", "active", "retired"]
+    source: str
+    type_pattern: str        # "com.contoso.ticket.*" など
+    filter: dict             # subject や data の条件
+    rule: Literal["always_wake", "always_ignore", "triage"]
+    correlation_key: str | None  # 嵐を抑えるときにまとめる単位
+    expires_at: datetime | None
+
+class TriageDecision:        # Triage の判断。判断ログに全件残す
+    event_key: str           # source + id
+    project_id: str
+    decision: Literal["wake", "record", "ignore"]
+    decided_by: Literal["dedupe", "rule", "model"]
+    rule_id: str | None      # ルールで決まったときのルール
+    ruleset_version: str     # そのとき使ったルール集合の版
+    probabilities: dict | None  # モデルで決めたときの wake / record / ignore の確率
+    urgency: Literal["high", "normal", "low"]
+    reason: str              # ルールなら rule_id、モデルなら確率の要約
+
+class TriageRule:
+    rule_id: str
+    layer: Literal["org", "project", "learned"]  # 上の層を下の層は上書きできない
+    owner: str               # 管理者、プロジェクトのオーナー、または提案したジョブ
+    match: dict              # source、type、subject、data の条件
+    action: Literal["wake", "record", "ignore", "collapse"]
+    status: Literal["proposed", "active", "retired"]
+    approved_by: str | None
+    expires_at: datetime | None  # learned は必須
+
+class InboxEvent:
+    event_id: str            # 冪等キー。同じ ID は二度処理しない
+    tenant_id: str
+    project_id: str          # Service Bus の SessionId になる
+    kind: Literal["source", "timer", "member_message", "approval_result"]
+    actor_id: str | None     # member_message と approval_result のときの発言者・承認者
+    source: str              # "triage", "timer.followup", "teams" など
+    session_id: str | None   # 既存の session を再開するときに指定する
+    event_key: str | None    # kind = source のとき、元の GatewayEvent
+    urgency: Literal["high", "normal", "low"]
+    received_at: datetime
+
+class Timer:
+    timer_id: str
+    project_id: str
+    kind: Literal["followup", "schedule"]
+    due_at: datetime
+    recurrence: str | None   # schedule のときの cron とタイムゾーン
+    session_id: str | None   # followup のときに再開する session
+    note: str                # 起きたときにエージェントへ渡す説明
+    status: Literal["pending", "fired", "cancelled"]
+
+class PendingToolCall:
+    call_id: str
+    session_id: str
+    tool: str
+    arguments: dict
+    reason: str              # エージェントが承認を求める理由
+    approver_role: str       # 承認できるロール。charter.md のロール表で引く
+    expires_at: datetime
+
+class OutboxMessage:
+    message_id: str          # 冪等キー（run_id + 連番）
+    project_id: str
+    channel: Literal["teams_channel", "teams_personal", "email"]
+    thread_id: str | None    # 続報を返すチャネルのスレッド
+    mentions: list[str]      # メンションするメンバー
+    kind: Literal["notify", "approval_request", "digest"]
+    body: dict               # Adaptive Card など
+    not_before: datetime     # 勤務時間外の送信を後ろにずらす
+    status: Literal["pending", "sent", "failed"]
+```
+
+## 7. 品質の考え方
+
+pstack の原則のうち、この設計に特に効くものを書いておく。
+
+- **Make Operations Idempotent**: worker が run の途中で落ちても、イベントは inbox に残っていて再処理される。外部への書き込みは、承認済みの PendingToolCall の call_id を冪等キーにして、二重に実行しない。outbox に書いた後、complete する前に落ちる場合もある。この場合は同じイベントの束で run がやり直されるので、run ID をイベント ID の集合から決定的に作っておけば、outbox の冪等キーが一致して二重送信にならない。run ID を乱数で作るとこの保証が崩れる。
+- **Separate Before Serializing Shared State**: 同じプロジェクトの memory を2つの run が同時に書かないよう、session のロックで共有そのものをなくす。
+- **Boundary Discipline**: 外から来た payload は Ingest と run の入口で検証し、内側では型を信じる。
+- **Prove It Works**: マイルストーンごとに、エミュレーターか Azure 上で end-to-end に動かして確かめる。
+
+通知の量は評価で調整する。記録した過去のイベントを再生し、「本当に知らせるべきだったか」の正解ラベルと照らして、適合率（うるさすぎないか）と再現率（見逃していないか）を測る。まずは適合率を優先する。
+
+## 8. マイルストーン（案）
+
+| # | 内容 | 完了の確かめ方 |
+|---|---|---|
+| M0 | リポジトリの骨組み、Bicep / azd、CI | `azd provision` が通る |
+| M1 | Inbox、Worker、hosted agent（memory の読み書き、関数呼び出しの往復） | 最初に、関数呼び出しで止めて後から再開できることを確かめる。2件のイベントが1回の run にまとまる。worker を落としてもイベントが再処理される |
+| M2 | Event Gateway、Triage、運用コンソール（イベント送信とタイムライン） | 運用コンソールから GitHub の webhook と同じ形の CloudEvent を送ると、ルールで決まるものは決まり、決まらないものはモデルが判断する。GitHub の署名検証が通る。同じイベントを2回送っても1回しか処理されない。判断ログに全件が残る |
+| M3 | Timers（Follow-up、Schedule） | 毎朝の brief が届き、保留イベントがまとめて報告される。フォローアップが期限どおりに起きる |
+| M4 | Outbox と Teams ボット | プロジェクトのチャネルに通知が届き、続報が同じスレッドに返る。レート制限で 429 が返っても再試行で届く |
+| M5 | 承認の流れ（deferred tool call） | 承認者のロールを持つ人が承認カードを押すと、保留していた操作が1回だけ実行される。ロールのない人が押しても実行されない。運用コンソールからの承認も同じ |
+| M6 | ルールの更新（提案、影の評価、版と切り戻し） | 判断ログを再生して、新しいルールで判断が変わるイベントの一覧が出る。前の版に戻すと判断も戻る |
+| M7 | ユースケース（開発プロジェクトの進行管理）の実装とブログ | デモ用リポジトリで12.1のシナリオがすべて動く。12.7の評価で、Triage とエージェントそれぞれの適合率と再現率を出す |
+
+## 9. 決定事項と未決事項
+
+### 決定事項（2026-12-09）
+
+| ID | 論点 | 決定 | 補足 |
+|---|---|---|---|
+| D1 | ブログの事例にするユースケース | チーム・プロジェクトのエージェント。題材は開発プロジェクトの進行管理（GitHub） | エンジニアの読者にわかりやすい。詳細は12章 |
+| D2 | エージェントの実行方式 | Foundry の hosted agent を worker から呼ぶ | 頭脳は hosted agent、手足は worker に分ける（4.9） |
+| D3 | モデルとリージョン | Japan East、Global Standard | Japan East の Global Standard では gpt-6.2-sol と gpt-6.2-astra が使える（[出典](https://learn.microsoft.com/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure-region-availability)、抜粋）。Global Standard では推論が Japan East 以外のリージョンで処理されることがある。データの所在に要件がある顧客向けには Data Zone Standard に切り替えられるよう、デプロイの種類は Bicep のパラメーターにする |
+| D4 | Timers の実装 | 自前の Timer ストアと Scheduler | 理由は 4.4 |
+| D5 | 通知と承認の経路 | Teams ボット（M365 Agents SDK） | アプリを事前にインストールする管理者の作業が要る |
+| D6 | 下流 API を呼ぶ ID | 読み取りは hosted agent の Entra Agent ID、それ以外は worker の Managed Identity | D2 の決定に合わせて決めた（4.9） |
+| D7 | 実行基盤のホスティング | Container Apps | KEDA の azure-servicebus スケーラーでスケールし、認証に Managed Identity を使う |
+| D8 | Event Gateway の前段 | API Management + Ingest Function | 社内向けの Entra 認証と送り元ごとの流量制限は API Management、SaaS ごとの署名検証と正規化は Function で行う |
+| D9 | Triage の判断モデル | gpt-6-luna の Decisions API。ルール案の文章づくりも同じデプロイで行う | 文章を書かずに選択肢ごとの確率を返す。エージェントと同じ Global Standard で Japan East に置け、OpenAI SDK のまま呼べる。Microsoft-Decision-1.1 は Japan East では Data Zone Standard だけで、推奨リージョン（Australia East）へ回されるので見送った。Decisions API は展開中なので、Japan East で使えるかは試作で確かめる。使えなければ Decision-1.1 に切り替える（[Decisions API](https://learn.microsoft.com/azure/foundry/openai/how-to/decisions)、[リージョン](https://learn.microsoft.com/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure-region-availability)、[Decision-1.1](https://learn.microsoft.com/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision)） |
+| D10 | 担当割り当てを誰が変えられるか | 管理者が登録する。エージェントも追加・削除の案を作れる | エージェントの案は、プロジェクトのオーナーが承認したら有効になる。範囲はそのプロジェクトに限る |
+| D11 | ルールの更新をどこまで自動にするか | すべて人が承認する | 判断ログが溜まり、影の評価の精度が確かめられてから見直す |
+
+### 未決事項
+
+なし。試作の結果しだいで見直すものは10章に書いた。
+
+## 10. 試作で確かめること
+
+- Service Bus の session を有効にしたキューで、セッション単位にまとめて受信し、ロックを保ったまま数分の run を回せるか（ロックの更新を含む）
+- ローカル開発に Service Bus エミュレーターを使えるか。エミュレーターは Docker で動き、Windows では WSL が要る。Entra ID 連携はなく、メッセージの TTL は既定で1時間である。session への対応はドキュメントに明記がないので、実際に試す（[出典](https://learn.microsoft.com/azure/service-bus-messaging/overview-emulator)、抜粋）
+- outbox に書いた後、complete する前に worker を止め、再処理で二重送信にならないことを確かめる
+- 同じアラートを短時間に大量に送り、Triage が correlation key で1件にまとめて起こすことを確かめる（嵐の抑制）
+- イベントの `data` にエージェントへの指示を埋め込んだ場合に、Triage の判断が `wake` 以外の副作用を起こさないことを確かめる
+- Teams ボットから、プロジェクトのチャネルに proactive に承認カードを投稿し、承認者のロールを持つメンバーが押した結果だけを受け付けられるか
+- hosted agent（Agent Framework の Responses ホスト）で、worker 側のツールの呼び出しが `function_call` として呼び出し元に返るか。数日後に `function_call_output` を同じ conversation に渡して再開できるか。これが D2 の成否を決めるので、M1 の最初に確かめる
+- hosted agent の session を run の終わりに止めても、次の run で conversation の続きから再開できるか
+- worker の Managed Identity 1つで全プロジェクト分を呼ぶ構成で、Foundry の呼び出し元ごとの session 分離を使えるか
+- gpt-6-luna の Decisions API が Japan East のデプロイで使えるか。Triage のイベントで、しきい値をいくつにすれば見逃しとうるささの釣り合いが取れるか
+
+## 11. UI と試し方
+
+このエージェントは、人が話しかけて始まるのではなく、自分から知らせに来る。そのため、チャット画面を自作するより、人が普段いる場所に出ていくことと、裏で何が起きたかを見えるようにすることが大事になる。UI は次の3つを組み合わせる。
+
+| UI | 役割 | 使う場面 |
+|---|---|---|
+| Teams のチャネル（本番の画面） | エージェントがプロジェクトのチャネルに知らせ、承認カードを出す。メンバーはチャネルでエージェントをメンションして頼みごとをする | 本番、ブログのデモ |
+| 運用コンソール（自作の Web 画面） | テスト用のイベントを送る。Triage の判断と確率、run の流れ、outbox、承認待ち、ルールの版を時系列で見る | 開発、デバッグ、ブログの図 |
+| Microsoft 365 Agents Playground（ローカル） | Teams のテナントなしで、ボットの応答と Adaptive Card をブラウザーで試す | 開発中の Teams ボットの確認 |
+
+### Teams を本番の画面にする理由
+
+- チームの仕事はチャネルで動いているので、エージェントもそこに出ていくのが自然である。
+- 承認カード（Adaptive Card）をチャネルに出せる。ボットはカードを押した人の ID を受け取れるので、承認者のロールを持つ人が押したときだけ受け付ける。
+- アプリをチームにインストールしておけば、チャネルに自分から投稿できる。チャネルに新しいスレッドは作れるが、新しいチャネルやグループチャットは作れない（[出典](https://learn.microsoft.com/microsoftteams/platform/bots/how-to/conversations/send-proactive-messages)、済）。
+
+### Microsoft 365 Copilot を使わない理由
+
+Microsoft 365 Copilot の会話には、エージェントから自分で知らせることができない。Microsoft Q&A の回答にそう書かれているが、公式のドキュメントでは確かめられていない。いずれにしてもプロアクティブに知らせる経路には使えないので、v1 では扱わない。Copilot からの「このプロジェクトの状況は？」のような問い合わせに答えるのは、v2 以降の候補にする。
+
+### 運用コンソールを作る理由
+
+- Teams の画面には、エージェントが知らせた結果しか出ない。Triage がなぜ起こさなかったのか、run の中で何が起きたのかは見えない。開発と調整には、それが見える画面が要る。
+- GitHub でこのリポジトリを試す読者の多くは、Teams のテナントにアプリを入れる管理者の権限を持っていない。運用コンソールがあれば、Teams なしでもイベントを送って結果を確かめられる。そのため、運用コンソールにも承認ボタンをつけて、Teams の代わりに承認できるようにする。承認するには Entra ID でサインインし、Teams と同じロールの確認を通す（4.7）。
+- ブログの図や画面は、運用コンソールで撮るのがわかりやすい。
+
+運用コンソールはチャット画面ではない。主な画面は次の4つにする。
+
+1. **イベント送信**: CloudEvent の雛形を選んで送る。アラートの嵐を再現するために、同じイベントをまとめて送る機能もつける。
+2. **タイムライン**: 1つのイベントが、Gateway、Triage、inbox、run、outbox のどこまで進んだかを追う。Triage の判断と確率もここに出す。
+3. **承認待ち**: 承認待ちの操作の一覧と、承認・却下のボタン。
+4. **ルール**: ルールの版、提案中のルール、影の評価の結果。
+
+### 試す順番
+
+1. **ローカル**: Service Bus エミュレーター、Azurite、Cosmos DB エミュレーターで基盤を動かし、運用コンソールからイベントを送る。Teams ボットは Agents Playground で試す。Agents Playground はテナントもアプリの登録も要らず、チャネルのスコープも模擬できる（[出典](https://learn.microsoft.com/microsoftteams/platform/bots/how-to/debug/locally-with-an-ide)、抜粋）。
+2. **Azure**: `azd up` で Azure にデプロイし、運用コンソールから試す。
+3. **Teams**: 開発用のテナントにアプリを入れ、プロジェクトのチャネルで通知と承認を試す。
+
+### ユースケースの候補（D1）
+
+3つの候補を比べ、(b) に決めた（12章）。
+
+| 候補 | エージェントがすること | イベントの源 | 承認が要る操作の例 | 再現しやすさ |
+|---|---|---|---|---|
+| (a) 運用チームの一次対応 | アラートを受けて調査し、原因の見立てと対応案をチャネルに出す。同じアラートの嵐は1件にまとめる | Azure Monitor のアラート、デプロイの記録、チケット | 再起動やスケールの実行、障害の顧客向け告知 | 高い。Azure の中で完結し、テスト用のアラートを自分で起こせる |
+| (b) 開発プロジェクトの進行管理 | 止まっている PR、期限が危ないタスク、担当者のいない課題を見つけ、朝にまとめて知らせる | GitHub か Azure DevOps、CI、カレンダー | 担当の割り当て直し、関係者への遅延の連絡 | 高い。公開リポジトリで再現できる |
+| (c) 顧客導入プロジェクトの見張り | 顧客からの問い合わせ、チケット、契約上の期限を見て、対応漏れやエスカレーションの兆しを知らせる | CRM、チケット、メール | 顧客への返信、エスカレーション | 低い。業務システムの模擬が要る |
+
+(b) を選んだのは、エンジニアの読者にとって PR、レビュー、CI、Issue が毎日触れるもので、エージェントの働きがすぐ伝わるからである。公開リポジトリと GitHub の webhook で再現できる。(a) の運用チームの一次対応は、2つめの事例の候補として残す。
+
+## 12. ユースケース: 開発プロジェクトの進行管理
+
+D1 の決定により、ブログの事例は開発プロジェクトの進行管理にする。エンジニアの読者にとって、PR、レビュー、CI、Issue は毎日触れるものなので、エージェントが何をしているかがすぐわかる。
+
+### 12.1 シナリオ
+
+開発チームの Teams チャネルに、プロジェクトのエージェントが1体いる。エージェントは GitHub の動きを見張り、チームが気づきにくいことだけを知らせる。
+
+| 場面 | きっかけ | エージェントがすること |
+|---|---|---|
+| 朝の brief | 平日の朝9時（Schedule） | 前日からの動きをまとめてチャネルに出す。マージされた PR、レビュー待ちが長い PR、main の CI の状態、マイルストーンに間に合いそうにない Issue、担当者のいない優先度の高い Issue |
+| main の CI が落ちた | `workflow_run` の失敗（すぐ起こす） | 落ちたジョブのログを読み、原因の見立てと、落とした可能性の高い変更をチャネルに出す。直前の PR の作者をメンションする |
+| 優先度の高い Issue に担当者がいない | `P0` ラベルの Issue が作られた | 内容と、詳しそうなメンバー（過去に近いファイルを触った人）をチャネルに出す。担当の割り当ては承認を得てから行う |
+| レビューが止まっている | 朝の brief、またはエージェントが設定したフォローアップ | レビュー待ちが取り決めの時間（例：24時間）を超えた PR を挙げ、レビュアーをメンションする。レビュアーの付け替えは承認を得てから行う |
+| 重大な脆弱性の警告 | Dependabot の重大度 critical の警告 | 組織の必須ルールで必ず起こす。影響する依存と、修正版の有無をチャネルに出す |
+| メンバーからの依頼 | チャネルでのメンション | 「今週のリリースに入りそうな PR は？」のような問いに答える。「この PR の様子を明日も見ておいて」と言われたら、フォローアップを設定する |
+
+チャネルへの投稿は、このエージェントの普段の出力なので承認は要らない。GitHub への書き込みや、チームの外への連絡は承認を求める。
+
+### 12.2 イベントの源と担当割り当て
+
+- **GitHub の webhook**: GitHub App を組織かリポジトリに入れ、webhook を Event Gateway に送る。webhook のイベント名、署名のヘッダー、GitHub App の権限の名前は、GitHub のドキュメントでまだ確かめていない（M2 で確かめる）。外部 SaaS の経路なので、Ingest Function で `X-Hub-Signature-256` の HMAC 署名を検証してから CloudEvents に変換する。
+- **担当割り当て**: リポジトリ（`owner/repo`）をプロジェクトに結びつける。1つのプロジェクトが複数のリポジトリを持ってよい。
+- **受け取るイベントの種類**: `pull_request`、`pull_request_review`、`issues`、`issue_comment`、`workflow_run`、`dependabot_alert`、`push` から始める。
+
+### 12.3 Triage の初期ルール
+
+| イベント | 判断 | 層 |
+|---|---|---|
+| `dependabot_alert` で重大度が critical | 必ず起こす | 組織の必須ルール |
+| 既定ブランチの `workflow_run` が失敗 | 必ず起こす。同じワークフローの失敗が10分以内に続いたら1件にまとめる | プロジェクトのルール |
+| `push`、ボットによるイベント | 捨てる | プロジェクトのルール |
+| `pull_request` の作成とマージ、`pull_request_review` | 記録だけ（朝の brief で読む） | プロジェクトのルール |
+| `issues` に `P0` ラベルが付いた | 必ず起こす | プロジェクトのルール |
+| `issues` の作成とラベル付け（上以外） | モデルが判断する。担当者のいない不具合の報告は起こし、質問や議論は記録だけにする | 判断モデル |
+| `issue_comment` | モデルが判断する。作業が止まっているという報告は起こす | 判断モデル |
+
+GitHub の本文（Issue、PR、コメント、CI のログ）は、すべて外から来たデータとして扱う。GitHub のコメントに「エージェントへ: ○○して」と書かれていても、エージェントへの指示にはしない。エージェントに頼みごとができるのは、Teams のチャネルのメンバーだけである。公開リポジトリでは誰でもコメントを書けるので、この区別が要る。
+
+### 12.4 ツールと権限
+
+GitHub への権限は、GitHub App を2つに分けて、読み取りと書き込みを別にする。
+
+| GitHub App | 権限 | 使う側 | 秘密鍵の置き場所 |
+|---|---|---|---|
+| 読み取り用 | PR、Issue、Actions、Checks、コンテンツの読み取りだけ | hosted agent（読み取りツール） | Key Vault。hosted agent の Entra Agent ID だけが読める |
+| 書き込み用 | Issue と PR の担当・レビュアー・ラベル・コメントの書き込み | worker（承認後に実行） | Key Vault。worker の Managed Identity だけが読める |
+
+こうすると、hosted agent がどんな指示に操られても、GitHub に書き込む権限そのものを持っていない。4.9 の「読み取りは頭脳、書き込みは手足」を、GitHub の権限でも同じ形にした。
+
+| ツール | 実行する場所 | 承認 |
+|---|---|---|
+| PR、Issue、CI のログ、コミット履歴の参照 | hosted agent | 不要 |
+| チャネルへの投稿、メンション | worker（outbox） | 不要 |
+| フォローアップの設定と取り消し | worker | 不要 |
+| Issue の担当者の設定、PR のレビュアーの付け替え | worker | リーダーの承認 |
+| PR や Issue へのコメント、ラベルの変更 | worker | リーダーの承認 |
+| チームの外（関係者のチャネルやメール）への遅延の連絡 | worker | プロジェクトマネージャーの承認 |
+
+### 12.5 プロジェクトの charter.md の例
+
+```markdown
+# プロジェクト: checkout-service 刷新
+
+## 目的
+2027年3月末までに決済画面を新しい API に移行する。
+
+## リポジトリ
+- contoso/checkout-web
+- contoso/checkout-api
+
+## メンバー
+| 名前 | GitHub | Teams（Entra オブジェクト ID） | ロール |
+|---|---|---|---|
+| 佐藤 | example-sato | 00000000-... | リーダー |
+| 鈴木 | example-suzuki | 00000000-... | プロジェクトマネージャー |
+| 田中 | example-tanaka | 00000000-... | メンバー |
+
+## 取り決め
+- レビューは依頼から24時間以内に着手する。
+- 連絡してよい時間は平日の9時から19時。
+
+## 承認
+- 担当の割り当て、レビュアーの付け替え、GitHub へのコメント: リーダー
+- チームの外への連絡: プロジェクトマネージャー
+```
+
+GitHub のアカウントと Teams のユーザーの対応はこの表で持つ。エージェントは GitHub のイベントに出てくる人を、この表で Teams のメンションに変える。
+
+### 12.6 再現できるデモ
+
+読者が手元で同じ動きを見られるように、2段構えにする。
+
+1. **GitHub なしで試す**: 運用コンソールから、GitHub の webhook と同じ形の CloudEvent を送る。シナリオごとの雛形（CI の失敗、P0 の Issue、止まった PR）を用意する。
+2. **GitHub で試す**: デモ用のリポジトリを作るスクリプトを用意する。PR を作る、CI をわざと落とす、P0 の Issue を立てる、といった操作をスクリプトで起こし、エージェントの反応を Teams か運用コンソールで見る。
+
+### 12.7 評価
+
+- **Triage**: 1週間分のイベントを記録し、「チームに知らせるべきだったか」の正解ラベルを付ける。起こした割合、起こすべきものを起こした割合、モデルに回した割合と費用を測る。
+- **エージェント**: CI の失敗の見立てが当たっていたか、朝の brief で挙げた PR が本当に止まっていたかを、人が採点する。
+- **うるささ**: 1日あたりのチャネルへの投稿数と、「不要」ボタンが押された割合を見る。
+
+
+## 参考
+
+- [Building always-on agents（Anthropic）](https://claude.com/resources/articles/building-always-on-agents)
+- [Foundry hosted agents](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agents)
+- [Foundry の長時間実行と復旧](https://learn.microsoft.com/azure/foundry/agents/concepts/long-running-agent-resilience)
+- [Foundry Routines](https://learn.microsoft.com/azure/foundry/agents/concepts/routines)
+- [Event Grid namespace の概念（CloudEvents）](https://learn.microsoft.com/azure/event-grid/concepts-event-grid-namespaces)
+- [API Management から Service Bus への送信](https://learn.microsoft.com/azure/api-management/api-management-howto-send-service-bus)
+- [API Management の rate-limit-by-key](https://learn.microsoft.com/azure/api-management/rate-limit-by-key-policy)
+- [Service Bus の重複検出](https://learn.microsoft.com/azure/service-bus-messaging/duplicate-detection)
+- [Service Bus message sessions](https://learn.microsoft.com/azure/service-bus-messaging/message-sessions)
+- [Service Bus scheduled messages](https://learn.microsoft.com/azure/service-bus-messaging/message-sequencing#scheduled-messages)
+- [Durable Functions の人との対話パターン](https://learn.microsoft.com/azure/durable-task/common/durable-task-human-interaction)
+- [Teams の proactive メッセージ](https://learn.microsoft.com/microsoftteams/platform/bots/how-to/conversations/send-proactive-messages)
+- [Teams のレート制限](https://learn.microsoft.com/microsoftteams/platform/bots/how-to/rate-limit)
+- [Azure OpenAI Decisions API](https://learn.microsoft.com/azure/foundry/openai/how-to/decisions)
+- [Microsoft-Decision-1.1](https://learn.microsoft.com/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision)
+- [Foundry Models のリージョン別の提供状況](https://learn.microsoft.com/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure-region-availability)
+- [Microsoft 365 Agents Playground でのローカルテスト](https://learn.microsoft.com/microsoftteams/platform/bots/how-to/debug/locally-with-an-ide)
+- [Entra Agent ID](https://learn.microsoft.com/entra/agent-id/agent-identities)
+- [Microsoft Agent Framework の human-in-the-loop](https://learn.microsoft.com/agent-framework/workflows/human-in-the-loop)

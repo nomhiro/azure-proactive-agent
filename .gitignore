@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# 環境ごとの設定と秘密情報
+.env
+.env.*
+.azure/
+.claude/settings.local.json
+
+# エディターと OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
