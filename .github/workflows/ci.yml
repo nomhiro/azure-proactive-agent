@@ -1,0 +1,57 @@
+name: CI
+
+# Azure へのデプロイは CI でしない（OIDC の設定が要り、M0 の完了条件ではない）。
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - name: 依存を入れる
+        run: uv sync --locked
+
+      - name: ruff check
+        run: uv run ruff check .
+
+      - name: ruff format --check
+        run: uv run ruff format --check .
+
+      - name: pytest
+        # テストは M1 で最初の振る舞いと一緒に書く。それまでは終了コード 5（テストが0件）を成功として扱う。
+        # 最初のテストを足したら、この読み替えを消す。
+        run: |
+          set +e
+          uv run pytest
+          code=$?
+          if [ "$code" -eq 5 ]; then
+            echo "テストが0件のため成功として扱う"
+            exit 0
+          fi
+          exit "$code"
+
+  bicep:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Bicep をビルドする
+        run: az bicep build --file infra/main.bicep --stdout > /dev/null
+
+      - name: Bicep の lint
+        run: az bicep lint --file infra/main.bicep
