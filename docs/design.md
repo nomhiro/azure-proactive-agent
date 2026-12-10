@@ -363,12 +363,15 @@ D2 の決定により、エージェント本体は Foundry の hosted agent に
 | hosted agent は GA（`azure-ai-projects` 2.3.0 以降の GA の v1 API）。Japan East で使える | 抜粋 |
 | エージェントごとに専用のエンドポイント（`{project}/agents/{name}/endpoint/protocols/openai/responses`）がある。呼び出し元には **Foundry Agent Consumer** ロールを付け、`https://ai.azure.com/.default` のトークンで呼ぶ | 抜粋 |
 | Responses の protocol では、会話の履歴を conversation ID で Foundry が保存する。conversation を使うと、同じサンドボックスが自動で使い回される | 抜粋 |
-| 関数呼び出しは `function_call` として呼び出し元に返る。呼び出し元が実行し、`function_call_output` を同じ conversation に渡すと続きが動く | 抜粋 |
+| 関数呼び出しは `function_call` として呼び出し元に返る。呼び出し元が実行し、`function_call_output` を同じ conversation に渡すと続きが動く | 済（2026-12-10 に Japan East で実測。M1 の試作） |
+| worker 側のツールは、agent のコードに実装なしの関数ツール（Agent Framework の `FunctionTool`、`func` なし）として宣言する。呼び出しのたびにリクエストの `tools` で渡したツールは、モデルには見えるが、ホストがコンテナの中で実行しようとして「関数がない」というエラーになり、呼び出し元には返らない | 済（実測） |
+| コンテナの中で実行するツールと混ぜると、1つの応答の中に、組になった `function_call` と `function_call_output`（中で実行したもの）と、組のない `function_call`（worker に返すもの）が並ぶ。応答の `status` は `completed` のままなので、worker は組のない `function_call` の有無で保留を判定する | 済（実測） |
+| session を `:stop` で止めて約13分おいても、同じ conversation に `function_call_output` を渡すと同じ `agent_session_id` で再開した。session の `expires_at` は最後のアクセスから30日で、アクセスのたびに延びる。日単位の再開はまだ確かめていない | 済（分単位を実測） |
 | エージェントには専用の Entra Agent ID がつく。モデル推論と session ストレージ以外のリソースへのアクセスは、RBAC で付与する | 済 |
 | アイドル時間（既定15分、2〜240分で設定できる）を過ぎるとサンドボックスは停止し、状態は保存される。30日間使われない session は削除される | 済 |
 | 課金は session ごとに、割り当てた CPU とメモリに対して、停止するまでの時間でかかる。アイドル中も停止までは課金される。session を明示的に止めると課金も止まる | 抜粋 |
 
-出典: [Hosted agents](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agents)、[Manage hosted sessions](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-sessions)、[Function calling](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/function-calling)、[Migrate hosted agents](https://learn.microsoft.com/azure/foundry/agents/how-to/migrate-hosted-agent-preview)、[Agent Framework を hosted agent にする](https://learn.microsoft.com/azure/foundry/how-to/develop/framework-hosted-agents)
+出典: [Hosted agents](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agents)、[Manage hosted sessions](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-sessions)、[Function calling](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/function-calling)、[Migrate hosted agents](https://learn.microsoft.com/azure/foundry/agents/how-to/migrate-hosted-agent-preview)、[Agent Framework を hosted agent にする](https://learn.microsoft.com/azure/foundry/how-to/develop/framework-hosted-agents)、[コードから hosted agent をデプロイ](https://learn.microsoft.com/azure/foundry/agents/how-to/deploy-hosted-agent-code)、[hosted agent の権限](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agent-permissions)
 
 #### ツールの置き場所
 
@@ -384,8 +387,8 @@ D2 の決定により、エージェント本体は Foundry の hosted agent に
 #### 1回の run の進め方
 
 1. worker が inbox からイベントの束を受け取り、memory と保留イベントを読む。
-2. worker が hosted agent を呼ぶ。続きの run なら conversation ID を渡す。入力には、イベントの束、memory の要約、使えるツールの定義を入れる。
-3. hosted agent が worker 側のツールを呼ぶと、`function_call` が返る。worker は権限ポリシーを見て、`allow` なら実行して結果を返し、`require_approval` なら保存して run を終える。
+2. worker が hosted agent を呼ぶ。続きの run なら conversation ID を渡す。入力には、イベントの束と memory の要約を入れる。worker 側のツールの定義は agent の version に固定してあるので、入力には入れない。ツールの集合を変えるときは、新しい version をデプロイする。
+3. hosted agent が worker 側のツールを呼ぶと、組のない `function_call` が返る。worker は権限ポリシーを見て、`allow` なら実行して結果を返し、`require_approval` なら保存して run を終える。
 4. hosted agent が最終の応答を返したら、worker は session を止めてアイドル中の課金を切る。
 
 #### 注意点
@@ -419,7 +422,7 @@ sequenceDiagram
   TR->>SB: wake と判断したら InboxEvent (session=projectId)
   SB->>W: session のロックを取得し、溜まった分をまとめて受信
   W->>MEM: charter / index / reported / progress を読む
-  W->>HA: イベント + memory の要約 + worker 側ツールの定義（新しい conversation）
+  W->>HA: イベント + memory の要約（新しい conversation）
   HA->>HA: 読み取りツールを自分の中で実行（Entra Agent ID）
   HA-->>W: function_call（送信 = require_approval）
   W->>W: PendingToolCall として保存（実行しない）
@@ -583,8 +586,9 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 - 同じアラートを短時間に大量に送り、Triage が correlation key で1件にまとめて起こすことを確かめる（嵐の抑制）
 - イベントの `data` にエージェントへの指示を埋め込んだ場合に、Triage の判断が `wake` 以外の副作用を起こさないことを確かめる
 - Teams ボットから、プロジェクトのチャネルに proactive に承認カードを投稿し、承認者のロールを持つメンバーが押した結果だけを受け付けられるか
-- hosted agent（Agent Framework の Responses ホスト）で、worker 側のツールの呼び出しが `function_call` として呼び出し元に返るか。数日後に `function_call_output` を同じ conversation に渡して再開できるか。これが D2 の成否を決めるので、M1 の最初に確かめる
-- hosted agent の session を run の終わりに止めても、次の run で conversation の続きから再開できるか
+- 済（2026-12-10）: hosted agent で、worker 側のツールの呼び出しが `function_call` として呼び出し元に返り、session を止めて約13分後に `function_call_output` を渡して再開できた。D2 は維持する。ただし、ツールの定義は呼び出しのたびに渡せず、agent の version に固定する（4.9）
+- 数日後に `function_call_output` を渡して再開できるか（分単位までしか確かめていない）
+- Foundry Agent Consumer ロールだけで、hosted agent の呼び出しと session の `:stop` ができるか。デプロイに Foundry Project Manager が要るか（試作は Owner で実行した）
 - worker の Managed Identity 1つで全プロジェクト分を呼ぶ構成で、Foundry の呼び出し元ごとの session 分離を使えるか
 - gpt-6-luna の Decisions API が Japan East のデプロイで使えるか。Triage のイベントで、しきい値をいくつにすれば見逃しとうるささの釣り合いが取れるか
 
