@@ -162,6 +162,8 @@ flowchart LR
 
 v1 は API Management と Ingest Function を組み合わせる（D8）。社内向けの認証と流量制限は API Management に任せ、SaaS ごとに違う署名検証と正規化はコードで書く。
 
+**M2 の実装（15章）。** M2 は API Management を使わず、Ingest を Container Apps（外部 HTTPS）で動かして GitHub の webhook を直接受ける（ユーザーの決定、2026-12-11。D8 の注記）。社内システムの Entra ID 認証と送り元ごとの流量制限は、API Management を入れるまで M2 にはない。受け付ける `type` はソース登録簿（`config/sources.yaml`）に持つ。本文の上限は 200,000 バイトで、CloudEvent にした JSON が 250,000 バイトを超えるものも拒否する（Service Bus Standard のメッセージは、プロパティを含めて 256 KB まで。[出典](https://learn.microsoft.com/azure/service-bus-messaging/service-bus-quotas#messaging-quotas)、済）。claim check（Blob への退避）は M2 では使わず、上限を超えるものは 413 で拒否する。重複の扱いは次のとおり。窓（10分）の内側の重複は Service Bus が捨てる（送信側には成功が返る）ので、Ingest も Triage も見ない。窓の外の重複は Triage の判断ログが `dedupe` の判断として残す。Ingest は Cosmos DB に書かない。
+
 ### 4.2 Triage（起こすかどうかの判断）
 
 events キューから1件ずつ取り出し、エージェントを起こすかどうかを決める。判断は安い順に3段で行う。
@@ -188,6 +190,8 @@ flowchart TD
 1. **重複とルーティング**: 判断の対象になるのは、どこかのプロジェクトが担当しているイベントだけである。担当割り当て（後述）を引いて宛先のプロジェクトを決め、宛先がなければ捨てる。1つのイベントが複数のプロジェクトに届くこともある。
 2. **ルール**: 決まった条件で判断できるものはモデルに聞かない。「重大度が Sev0 なら必ず起こす」「情報レベルは捨てる」「同じアラートが5分以内に続いたら1件にまとめる（アラートの嵐を抑える）」のような規則を、担当割り当てやソース登録簿に持たせる。
 3. **モデルによる判断**: ルールで決まらないものだけ、gpt-6-luna の Decisions API に判断させる（D9）。Decisions API は文章を生成せず、決まった選択肢ごとの確率を返す専用のエンドポイント（`/openai/v1/decisions`）である。入力はイベントの要約と、宛先プロジェクトの `charter.md` の要点（読み取り専用）に限る。出力は `wake`、`record`、`ignore` のそれぞれの確率と、緊急度の段階だけである。いちばん高い確率がしきい値に届かないとき、またはモデルが回答を拒否したときは `record` にする。
+
+**M2 の実装（15章）。** 判断は `decided`（判断を判断ログに保存した）と `delivered`（inbox への送信、または保留への書き込みが済んだ）の2つの状態を通る。判断を先に保存するので、そのあいだで落ちても、再配信されたメッセージは保存した判断で配信からやり直し、モデルは呼び直さない。重複は、判断ログの `id`（`event_key:project_id`）で見つける。同じ id の判断が `delivered` で、events のメッセージの sequence number が同じなら再配信なので何も足さない。sequence number が違えば、窓の外で届き直した同じイベントなので、`decided_by: dedupe` の判断を別の id（末尾に `:dup:<sequence number>`）で足して配信しない。窓の内側の重複は Service Bus が捨てるので、判断ログには残らない。ルールは `config/rules.yaml`（Git の YAML）に置き、版はその正規化した内容の SHA-256 の先頭12桁である。
 
 #### 3つの行き先
 
@@ -534,6 +538,8 @@ class OutboxMessage:
     status: Literal["pending", "sent", "failed"]
 ```
 
+M2 で作った型は、上のスケッチから次の点が違う（15.2）。`GatewayEvent` は CloudEvents 1.0 の必須項目 `specversion` を持つ。`TriageDecision` は `id`、`tenant_id`、`status`（`decided`、`delivered`）、`sequence_number`、`confidence`、`event_type`、`subject`、`received_at`、`decided_at` を持ち、`probabilities` はモデルが返した値そのままの辞書（`wake`、`record`、`ignore` の確率）である。`Assignment` は GitHub の repo 単位の `repos` を持つ（M2 は管理者が登録した有効なものだけ）。`TriageRule` の `match` は、`type` のパターンと、`data` のドット区切りパスへの条件（`equals`、`one_of`、`contains`、`endswith`、`same_as`、`exists`）で、`action` に `triage`（モデルに回す）がある。
+
 ## 7. 品質の考え方
 
 pstack の原則のうち、この設計に特に効くものを書いておく。
@@ -551,7 +557,7 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 |---|---|---|
 | M0 | リポジトリの骨組み、Bicep / azd、CI | `azd provision` が通る |
 | M1（済。14章） | Inbox、Worker、hosted agent（memory の読み書き、関数呼び出しの往復） | 最初に、関数呼び出しで止めて後から再開できることを確かめる。2件のイベントが1回の run にまとまる。worker を落としてもイベントが再処理される |
-| M2 | Event Gateway、Triage、運用コンソール（イベント送信とタイムライン） | 運用コンソールから GitHub の webhook と同じ形の CloudEvent を送ると、ルールで決まるものは決まり、決まらないものはモデルが判断する。GitHub の署名検証が通る。同じイベントを2回送っても1回しか処理されない。判断ログに全件が残る |
+| M2（済。15章） | Event Gateway、Triage、運用コンソール（イベント送信とタイムライン） | 運用コンソールから GitHub の webhook と同じ形の CloudEvent を送ると、ルールで決まるものは決まり、決まらないものはモデルが判断する。GitHub の署名検証が通る。同じイベントを2回送っても1回しか処理されない。判断ログに全件が残る |
 | M3 | Timers（Follow-up、Schedule） | 毎朝の brief が届き、保留イベントがまとめて報告される。フォローアップが期限どおりに起きる |
 | M4 | Outbox と Teams ボット | プロジェクトのチャネルに通知が届き、続報が同じスレッドに返る。レート制限で 429 が返っても再試行で届く |
 | M5 | 承認の流れ（deferred tool call） | 承認者のロールを持つ人が承認カードを押すと、保留していた操作が1回だけ実行される。ロールのない人が押しても実行されない。運用コンソールからの承認も同じ |
@@ -571,7 +577,7 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 | D5 | 通知と承認の経路 | Teams ボット（M365 Agents SDK） | アプリを事前にインストールする管理者の作業が要る |
 | D6 | 下流 API を呼ぶ ID | 読み取りは hosted agent の Entra Agent ID、それ以外は worker の Managed Identity | D2 の決定に合わせて決めた（4.9） |
 | D7 | 実行基盤のホスティング | Container Apps | KEDA の azure-servicebus スケーラーでスケールし、認証に Managed Identity を使う |
-| D8 | Event Gateway の前段 | API Management + Ingest Function | 社内向けの Entra 認証と送り元ごとの流量制限は API Management、SaaS ごとの署名検証と正規化は Function で行う |
+| D8 | Event Gateway の前段 | API Management + Ingest Function | 社内向けの Entra 認証と送り元ごとの流量制限は API Management、SaaS ごとの署名検証と正規化は Function で行う。**注記（2026-12-11、ユーザーの決定）: M2 では API Management を後回しにし、Ingest は Azure Functions ではなく Container Apps（worker と同じイメージと環境）で動かして GitHub の webhook を直接受ける。API Management を前に置くのは、社内システムをつなぐとき** |
 | D9 | Triage の判断モデル | gpt-6-luna の Decisions API。ルール案の文章づくりも同じデプロイで行う | 文章を書かずに選択肢ごとの確率を返す。エージェントと同じ Global Standard で Japan East に置け、OpenAI SDK のまま呼べる。Microsoft-Decision-1.1 は Japan East では Data Zone Standard だけで、推奨リージョン（Australia East）へ回されるので見送った。Decisions API は展開中なので、Japan East で使えるかは試作で確かめる。使えなければ Decision-1.1 に切り替える（[Decisions API](https://learn.microsoft.com/azure/foundry/openai/how-to/decisions)、[リージョン](https://learn.microsoft.com/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure-region-availability)、[Decision-1.1](https://learn.microsoft.com/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision)） |
 | D10 | 担当割り当てを誰が変えられるか | 管理者が登録する。エージェントも追加・削除の案を作れる | エージェントの案は、プロジェクトのオーナーが承認したら有効になる。範囲はそのプロジェクトに限る |
 | D11 | ルールの更新をどこまで自動にするか | すべて人が承認する | 判断ログが溜まり、影の評価の精度が確かめられてから見直す |
@@ -666,7 +672,7 @@ D1 の決定により、ブログの事例は開発プロジェクトの進行�
 
 ### 12.2 イベントの源と担当割り当て
 
-- **GitHub の webhook**: GitHub App を組織かリポジトリに入れ、webhook を Event Gateway に送る。webhook のイベント名、署名のヘッダー、GitHub App の権限の名前は、GitHub のドキュメントでまだ確かめていない（M2 で確かめる）。外部 SaaS の経路なので、Ingest Function で `X-Hub-Signature-256` の HMAC 署名を検証してから CloudEvents に変換する。
+- **GitHub の webhook**: GitHub App を組織かリポジトリに入れ、webhook を Event Gateway に送る。webhook のイベント名と署名のヘッダーは、M2 で GitHub のドキュメントに照らして確かめた（15.7）。GitHub App の権限の名前は、まだ確かめていない。外部 SaaS の経路なので、Ingest で `X-Hub-Signature-256` の HMAC 署名を検証してから CloudEvents に変換する（M2 は Container Apps の Ingest。D8 の注記）。
 - **担当割り当て**: リポジトリ（`owner/repo`）をプロジェクトに結びつける。1つのプロジェクトが複数のリポジトリを持ってよい。
 - **受け取るイベントの種類**: `pull_request`、`pull_request_review`、`issues`、`issue_comment`、`workflow_run`、`dependabot_alert`、`push` から始める。
 
@@ -681,6 +687,8 @@ D1 の決定により、ブログの事例は開発プロジェクトの進行�
 | `issues` に `P0` ラベルが付いた | 必ず起こす | プロジェクトのルール |
 | `issues` の作成とラベル付け（上以外） | モデルが判断する。担当者のいない不具合の報告は起こし、質問や議論は記録だけにする | 判断モデル |
 | `issue_comment` | モデルが判断する。作業が止まっているという報告は起こす | 判断モデル |
+
+M2 の実装（`config/rules.yaml`、15章）は、この表のうち、同じワークフローの失敗を10分で1件にまとめるルール以外を入れた（まとめるには状態が要るので、M3 の Timers と一緒に作る）。`pull_request` はマージ（`pull_request.merged` が true）と作成を記録だけにしている。
 
 GitHub の本文（Issue、PR、コメント、CI のログ）は、すべて外から来たデータとして扱う。GitHub のコメントに「エージェントへ: ○○して」と書かれていても、エージェントへの指示にはしない。エージェントに頼みごとができるのは、Teams のチャネルのメンバーだけである。公開リポジトリでは誰でもコメントを書けるので、この区別が要る。
 
@@ -769,6 +777,8 @@ M0 の完了条件は `azd provision` が通ることである（8章）。後�
 | Container App（M1） | worker。ingress なし、最小0、最大3、0.25 vCPU、0.5 GiB。KEDA の `azure-servicebus` ルールで inbox の長さを見て起きる（14.3） | D7。手足の実行 |
 
 デプロイの種類と容量は `modelSkuName` と `modelCapacity` のパラメーターで変えられる。D3 のとおり、データの所在に要件があるときは `DataZoneStandard` に切り替える。
+
+**M2 での変更（15章）。** Ingest と Triage の Container App（`ca-ingest-*`、`ca-triage-*`）、それぞれの Managed Identity（`id-ingest-*`、`id-triage-*`）、Cosmos DB のコンテナー `decisions`（`/event_key`）、`pending`（`/project_id`）、`runs`（`/project_id`）を足した。inbox は重複検出つき（1時間）に作り直した。Ingest は Key Vault の Secrets User と events の Data Sender、Triage は events の Data Receiver、inbox の Data Sender、memory コンテナーの Storage Blob Data Reader、Cosmos DB のデータのロール、Foundry User を持つ。開発者の ID には Key Vault の Secrets Officer（共有秘密の作成）と Secrets User（運用コンソール）を付けた。Ingest は外部の HTTPS で公開し、最小 0 で眠らせる。眠ったあとの最初のリクエストが遅い（15.4）。
 
 ### 13.2 ロールの割り当て
 
@@ -999,6 +1009,136 @@ Blob の更新時刻は `notes/pr21-review.md` が 13:18:10、`notes/checkout-we
 | Container Registry から Managed Identity でイメージを引く | [ACR の認証スコープ](https://learn.microsoft.com/azure/container-registry/container-registry-disable-authentication-as-arm) | 抜粋、動作は 済（実測） |
 
 AVM は `avm/res/app/container-app` の 0.23.1 を使った（MCR のタグ一覧で確かめた）。
+
+## 15. M2 の実装
+
+M2 では、GitHub の webhook と同じ形のイベントを、署名の検証、CloudEvent への変換、events キュー、Triage（ルール、モデルの順）を通して、起こすもの（wake）は M1 の inbox、worker、hosted agent の run まで流した。運用コンソールはローカルで動かし、イベントを送ってタイムラインを見る。Timers、Outbox、権限の関所は M2 に入れていない。
+
+### 15.1 作ったもの
+
+| 場所 | 役割 |
+|---|---|
+| `src/proactive_agent/gateway.py` | GatewayEvent（CloudEvents 1.0）、ソース登録簿、GitHub の署名検証と変換（`ingest_github`）、要約（`summarize`） |
+| `src/proactive_agent/ingest_app.py` | Ingest の FastAPI アプリ。`POST /github`、`GET /healthz`。鍵は Key Vault（TTL つきのキャッシュ）。events への送信は `MessageId = event_key` |
+| `src/proactive_agent/rules.py`、`registry.py` | ルールの型と評価（組織、プロジェクトの順、最初に当たったもの）、`config/` の読み込みと検証、ルール集合の版 |
+| `src/proactive_agent/triage.py` | 判断の状態遷移（`decided`、`delivered`）、重複の判定、モデルの結果の扱い |
+| `src/proactive_agent/decisions_client.py` | Decisions API のクライアント（選択の質問とスコアの質問、429 と 5xx は3回まで再試行） |
+| `src/proactive_agent/triage_worker.py` | events を1件ずつ受けて判断し、complete、abandon、dead-letter に振り分ける受信ループ。起動時に呼び出し元の ID をログに出す |
+| `src/proactive_agent/store.py` | Cosmos DB の `decisions`、`pending`、`runs`。worker の run の記録 |
+| `src/proactive_agent/console/` | 運用コンソール（ローカル）。9つの雛形の送信、再送、署名を壊した送信、判断と run のタイムライン |
+| `src/proactive_agent/__main__.py` | 環境変数 `PROACTIVE_ROLE`（`worker`、`ingest`、`triage`）で動かすものを選ぶ。3つのアプリは同じイメージ |
+| `config/sources.yaml`、`assignments.yaml`、`rules.yaml` | 送り元の登録、リポジトリとプロジェクトの対応、判断のルール（Git で版を持つ） |
+| `scripts/set_webhook_secret.py`、`scripts/verify_m2.py`、`scripts/probe_decisions.py` | 共有秘密の作成（値は出力しない）、通しの確認、Decisions API の確認 |
+| `infra/` | `id-ingest`、`id-triage`、Ingest と Triage の Container App、Cosmos DB の3コンテナー、inbox の重複検出、ロール |
+
+### 15.2 データの形（作ったとおり）
+
+6章の型から変えたところを書く。
+
+| 項目 | 内容 |
+|---|---|
+| GatewayEvent | CloudEvents 1.0 の必須項目 `specversion: "1.0"` を持つ。`source`（`github`）、`id`（`X-GitHub-Delivery`）、`type`（`com.github.<イベント名>.<action>`）、`subject`（`owner/repo#番号`）、`time`、`data`（GitHub のペイロード）。未知の項目は拒否する |
+| event_key | `sha256(source + "\n" + id)` の先頭32桁。events の `MessageId`、判断ログのパーティションキー |
+| events のメッセージ | `content_type: application/cloudevents+json`、`MessageId = event_key`。キューは重複検出あり（10分、既定）、セッションなし |
+| TriageDecision | `id = {event_key}:{project_id}`。`status`（`decided`、`delivered`）、`decision`（`wake`、`record`、`ignore`）、`decided_by`（`rule`、`model`、`dedupe`）、`rule_id`、`ruleset_version`、`probabilities`（モデルが返した値そのまま）、`confidence`、`sequence_number`（events のメッセージの sequence number）。パーティションキーは `/event_key` |
+| 重複の扱い | 同じ `id` の判断が `delivered` で、sequence number も同じなら再配信（何も足さない）。sequence number が違えば窓の外で届き直したイベントなので、`id = {event_key}:{project_id}:dup:{sequence_number}`、`decided_by: dedupe` の判断を足し、配信しない |
+| 担当がないイベント | `project_id = "(none)"`、`decided_by: rule`、`rule_id: routing:no-assignment`、`ignore` として判断ログに残す |
+| inbox のメッセージ | `MessageId = sha256(event_key + project_id)` の先頭32桁、`SessionId = project_id`。キュー `inbox` は重複検出あり（1時間）に作り直した。本文の `text` は要約と判断の理由 |
+| 保留（record） | Cosmos DB の `pending`（パーティションキー `/project_id`）に upsert する。M3 の Timers が読む |
+| run の記録 | Cosmos DB の `runs`（`/project_id`）。worker が `started`、`completed`、`failed` を書く。記録の失敗は警告だけで、run は止めない |
+| ルール | `match`（`type` のパターンと、`data` のドット区切りパスへの条件）と `action`（`wake`、`record`、`ignore`、`triage`）。`triage` はモデルに回す。組織のルールを先に、プロジェクトのルールをあとに評価し、最初に当たったものを使う。版は正規化した YAML の SHA-256 の先頭12桁 |
+| モデルの判断 | 選択の質問（`wake`、`record`、`ignore`）の確率の最大値が 0.6 未満、または拒否のときは `record` にする |
+| 環境変数 | Ingest は `AZURE_CLIENT_ID`、`AZURE_SERVICEBUS_ENDPOINT`、`AZURE_KEY_VAULT_ENDPOINT`、`PORT`、`PROACTIVE_ROLE`。Triage は `AZURE_CLIENT_ID`、`AZURE_SERVICEBUS_ENDPOINT`、`AZURE_COSMOS_ENDPOINT`、`AZURE_COSMOS_DATABASE_NAME`、`AZURE_STORAGE_BLOB_ENDPOINT`、`AZURE_MEMORY_CONTAINER_NAME`、`AZURE_FOUNDRY_OPENAI_ENDPOINT`、`AZURE_FOUNDRY_MODEL_DEPLOYMENT_NAME`、`PROACTIVE_ROLE`。worker は M1 の変数に `AZURE_COSMOS_ENDPOINT`、`AZURE_COSMOS_DATABASE_NAME` を足した |
+
+Ingest の検査は次の順で行う。空の秘密は設定の誤り（例外）。本文が 200,000 バイトを超えれば 413、署名が合わなければ 401、ヘッダーの形が違えば 400、JSON でなければ 400、`ping` は 200 で何もしない、`X-GitHub-Event` と `action` の組が登録簿にないものは 422、`repository.full_name` がなければ 400、CloudEvent にした JSON が 250,000 バイトを超えれば 413。鍵が読めないとき、events への送信に失敗したときは 503 で、GitHub の再配信に任せる（秘密が読めないときに署名を検証せず通すことはしない）。
+
+### 15.3 動かし方
+
+前提は 13 章の `azd provision` と、14 章の hosted agent、memory の用意が済んでいること。
+
+1. `azd provision`: Ingest と Triage の Container App、Cosmos DB のコンテナー、`id-ingest`、`id-triage`、ロールができる。inbox は重複検出の設定を変えられないので、空であることを確かめて削除してから作り直す（15.5）。最初の provision では、Ingest と Triage は仮のイメージ（80 番で待ち受ける）で作られる。
+2. `uv run python scripts/set_webhook_secret.py`: 共有秘密を Key Vault の `github-webhook-secret` に作る。値は出力しない。`--rotate` で作り直す。
+3. `azd deploy`: worker、ingest、triage の3つ。同じ Dockerfile から、サービスごとにイメージが作られる。
+4. **もう一度 `azd provision`。** `azd deploy` はイメージだけを差し替えて、Ingest の ingress のポートは 80 のままである。2回目の provision が、イメージが Container Registry のものになったことを見て、ポートを 8080 にする。これを飛ばすと、Ingest は 80 番を向いたまま、`/github` に仮のイメージの HTML を返す（M2 の確認で起きた。`e2e-0-aborted-batch-placeholder-port.txt`）。
+5. `uv run python -m proactive_agent.console`: 運用コンソール（`http://127.0.0.1:8765`）。`az login` の ID が Key Vault の Secrets User と Cosmos DB のデータのロールを持つ必要がある（`azd provision` が付ける）。`AZURE_INGEST_URL` は `azd env get-values` から読む。
+6. `uv run python scripts/verify_m2.py batch --state <パス>` ほか: 通しの確認。窓の外の重複は、`batch` から12分以上あけて `late` で送る。
+
+Ingest の Container App は、最小 0、最大 2、HTTP の同時リクエスト20で増やす。Triage は最小 0、最大 3、ポーリング15秒で、`azure-servicebus` のスケールルール（`queueName: events`、`messageCount: 1`）は `id-triage` で認証する。
+
+### 15.4 確かめたこと
+
+2026-12-11、Japan East の `rg-proagent-m0` で実測した。時刻は UTC。ログと応答は実行した場所の `m2-evidence` に保存した（このリポジトリには入れていない）。
+
+**ルールで決まるものと、モデルが決めるもの（完了条件1）。** 運用コンソールの雛形9つを Ingest の公開 URL に送った（`e2e-1-batch.txt`）。判断ログは次のとおりだった（`e2e-3-report.txt`）。ルール集合の版は `c09abaf077b4`。
+
+| 雛形 | 判断 | 決めたもの |
+|---|---|---|
+| ci-failed（既定ブランチの CI の失敗） | wake | ルール `ci-default-branch-failed` |
+| p0-issue | wake | ルール `issue-p0-opened` |
+| dependabot-critical | wake | 組織のルール `org-dependabot-critical` |
+| pr-opened | record | ルール `record-pr-opened` |
+| push | ignore | ルール `ignore-push` |
+| bot-issue | ignore | ルール `ignore-bot-sender-type` |
+| untriaged-bug | wake | モデル（`model-issues`）。確率 wake 0.84、record 0.13、ignore 0.03、confidence 0.76 |
+| issue-comment | wake | モデル（`model-issue-comment`）。確率 0.85、0.12、0.03、confidence 0.77 |
+| other-repo（担当のないリポジトリ） | ignore | ルーティング `routing:no-assignment` |
+
+ルールで決まった6つは `probabilities` が空で、モデルを呼んでいない。モデルを呼んだのは2つだけである。モデルの確率は呼び出しごとに変わる（`scripts/probe_decisions.py` の複数回の呼び出しで確かめた）ので、同じイベントを別のときに送ると、数値は変わりうる。
+
+**署名（完了条件2）。** 正しい署名のイベントは 202 で通った。署名を壊して送ったものは 401（`{"error":"署名が合わない"}`）で、Ingest のログに `WARNING ... status=401` が出て、events には入らなかった。GitHub の公式のテストベクトル（秘密 `It's a Secret to Everybody`、本文 `Hello, World!`）は `tests/test_gateway.py` で通る。
+
+**同じイベントを2回送る（完了条件3）。** 窓の内側（10分以内）では、`ci-failed` と `untriaged-bug` を `/api/resend` で再送した。どちらも Ingest は 202 を返し（Ingest のログに同じ `delivery` の 202 が2回。`ingest-console-la.txt`）、判断ログのドキュメントは1つ、inbox のメッセージは1つ（worker が受信した `message_id` は5件で、重複なし。`worker-console-la.txt`）、run は1回だった。Service Bus が2回目を捨てたので、Triage には届かない。
+
+窓の外では、`batch` の 12 分 31 秒後（750 秒後）に、`ci-failed`、`untriaged-bug`、`pr-opened` を同じ `delivery` のまま再送した（`e2e-4-late.txt`）。3つとも Ingest は 202 を返し、events は窓の外なので別のメッセージとして受け付けた。Triage は既存の判断（`delivered`、`sequence_number` が違う）を見つけて、`decided_by: dedupe` の判断を別の id で足した（`c78df265...:checkout-demo:dup:12`、`2d3e22b7...:checkout-demo:dup:13`、`91e2e66...:checkout-demo:dup:14`。いずれも `ignore`、`delivered`）。元の判断は変わらず、run は1件のまま、inbox は空のままだった（`e2e-5-report-after-late.txt`）。worker が受信したメッセージも5件のままである（`worker-console-la3.txt`）。Triage のログにも `decision=ignore by=dedupe` の行が出ている（`triage-console-la3.txt`）。モデルは呼び直していない（`untriaged-bug` の `dup:13` に `probabilities` がない）。events の `sequence_number` は、判断の 1 から 9 のあとが 12、13、14 で、10 と 11 が判断ログにない。窓の内側で捨てられた2つの再送が使った番号とみられるが、確かめていない。
+
+**判断ログ（完了条件4）。** 満たしたのは、Triage に届いたすべてのイベントについてである。9つの判断がすべて `delivered`（`sequence_number` 1 から 9）で残り、窓の外の重複は `dedupe` の判断として残った（上の 12 分後の再送）。**満たしていないのは、窓の内側で捨てられた重複である。** Service Bus が Triage に渡す前に捨てるので、判断ログに行がない。証拠は Ingest のログの 202 が2回あることと、判断、inbox のメッセージ、run が1つずつであることだけで、「捨てた」という記録そのものはない（15.6）。
+
+**起こしたものが run になった。** wake の5つ（ci-failed、p0-issue、dependabot-critical、モデルが決めた untriaged-bug と issue-comment）は同じプロジェクトの session に入り、worker の1回の run にまとまった（worker のログに `5 件を1回の run にまとめる`、異なる5つの `message_id`、`run 48c9a790d303b329: 完了 round_trips=4`、`5 件を complete した`。`runs` に1件、`completed`、memory ツール13回）。再送した2つ（ci-failed、untriaged-bug）の `message_id` は1回ずつしか受信されていない（`worker-console-la.txt`）。タイムラインは `event_key` で判断と run をつなげる。
+
+**Triage の Managed Identity（追加の確認）。** `id-triage` のプリンシパル ID は `2a8c4c4b-d5ea-4a00-bd58-d19d0e9d921b`。Triage のログに、起動時のトークンの claim として `oid=2a8c4c4b-d5ea-4a00-bd58-d19d0e9d921b appid=da60a118-507b-4630-aabf-9a248f27e07a idtyp=app aud=https://cognitiveservices.azure.com` が出た（`triage-console-1.txt`）。`oid` が `id-triage` と一致し、`az login` の ID ではない。そのうえで、モデルの判断（上の2件）がこの Triage から出ている。`id-triage` の役割は、events の Data Receiver（キュー）、inbox の Data Sender（キュー）、memory コンテナーの Storage Blob Data Reader、Container Registry の AcrPull、Foundry User（アカウント）、Cosmos DB の Built-in Data Contributor（アカウント単位。`unit3-cosmos-roles.json`）。
+
+**スケール。** Triage は events のメッセージで 0 から起き、3 replica まで増えた（`az containerapp replica list`）。キュー単位の Data Receiver で KEDA の `azure-servicebus` スケールルールが動いた。
+
+**コールドスタート。** 眠っている Ingest への最初のリクエスト（`GET /healthz`）は 23.1 秒かかった。GitHub が webhook の応答に与える時間は 10 秒（15.7）なので、最小 0 のままでは、眠っているあとの最初の webhook がタイムアウトになりうる。窓の外の再送では、10分以上アイドルだった Ingest への最初の POST が 24.4 秒かかり（コンソールで測った。残りの POST は 1.05 秒。署名の計算と Key Vault からの秘密の取得を含む）、こちらのほうが `healthz` の測定より、イメージの変更の直後でなく、純粋に眠りからの起動だけを含む。GitHub は失敗した配信を自動では再配信しない（15.7）ので、眠ったあとの最初の webhook は、10 秒でタイムアウトとして記録され、手動で再配信するまで失われる（接続を切られたときに、Ingest が events への送信を終えるかは確かめていない）。対策は、Ingest の `minReplicas` を 1 にすること（常時1つの replica の料金がかかる）である。M2 では、料金を優先して 0 のままにした。
+
+### 15.5 設計から変えたところ
+
+- **inbox を作り直した。** 重複検出はキューの作成時にだけ設定できる（Service Bus の仕様。15.7）。inbox は空（active 0、dead-letter 0）で、worker は 0 replica だったので、削除して重複検出つき（1時間）で作り直した。`azd provision --preview` で、削除は inbox だけであることを確かめてから実行した。
+- **Ingest の targetPort は、イメージで切り替える。** 初回の provision は仮のイメージ（80 番）を載せるので、そのときだけ 80、Container Registry のイメージのときは 8080 にした。条件は `contains(ingestImage, '.azurecr.io')`。この切り替えがあるため、deploy のあとにもう一度 provision が要る（15.3）。
+- **API Management は後回し、Ingest は Container Apps。** ユーザーの決定（2026-12-11）。D8 に注記した。
+- **GatewayEvent に `specversion` を足した。** CloudEvents 1.0 の必須項目。
+- **TriageDecision に `sequence_number` を足した。** 再配信と窓の外の重複を見分けるため（15.2）。
+- **担当のないイベントも判断ログに残す。** `(none)` と `routing:no-assignment` で。判断ログに穴をあけない。
+- **3つのアプリは1つのイメージ。** `PROACTIVE_ROLE` で選ぶ。ビルドは3回走るが、コードの食い違いが出ない。
+- **Triage の Cosmos DB のロールはアカウント単位。** Cosmos DB のデータのロールは、コンテナー単位にもできる。M2 では `decisions`、`pending` だけを書くが、アカウント単位にした。コンテナー単位への絞り込みは M3 以降。
+- **Triage の Foundry のロールは Foundry User（アカウント単位）。** Decisions API を呼ぶのに必要な最小のロールは確かめていない（15.6）。
+- **Ingest のイベントの大きさの上限。** 本文 200,000 バイト、CloudEvent にした JSON 250,000 バイト。Service Bus Standard のメッセージは 256 KB までで、プロパティを含む（15.7）。claim check は M2 では使わない。
+
+### 15.6 まだ確かめていないこと
+
+- **窓の内側の重複の判断ログ。** Service Bus が捨てるので、Triage にも Cosmos DB にも痕跡が残らない。証拠は、Ingest のログの202（2回）と、判断ログ、inbox、run が1つずつであること。完了条件4の「重複を含むすべての判断」は、窓の内側で捨てられた重複については満たしていない。記録したいときは、events キューの `duplicate` の数がないので、Ingest にカウンターか Cosmos DB への書き込みを足す（M2 では入れなかった）。
+- **inbox の重複検出がセッションつきのキューで効くこと。** 設定は入っている（`requiresDuplicateDetection: true`、1時間）。inbox への二重送信を意図的に起こしての確認はしていない（Triage が落ちて再配信される場面は、単体テストの偽物で確かめた。Azure では落としていない）。
+- **Triage の判断のあとの再配信（`decided` で止まる場面）の実機での確認。**
+- **Foundry の最小のロール。** Foundry User で Decisions API を呼べることは確かめたが、より狭いロールで足りるかは確かめていない。
+- **GitHub の本物の webhook。** コンソールが送るのは、GitHub と同じ形に署名したものである。GitHub の本物の配信（`ping` を含む）は、リポジトリに webhook を登録していないので試していない。
+- **GitHub のペイロードのパス。** 15.7 の表の最後の行を見る（確認が済んでいない）。
+- **同じ配信の再配信で `X-GitHub-Delivery` が変わらないこと。** GitHub のドキュメントに明記されていなかった（15.7）。変わるなら、Ingest の `id` による重複の除去は GitHub の再配信を捕まえられない。
+- **Ingest のスケールアウト。** 負荷をかけての確認はしていない。
+
+### 15.7 出典
+
+| 確かめたこと | 出典 | 済 / 抜粋 |
+|---|---|---|
+| 署名のヘッダー `X-Hub-Signature-256`、値は `sha256=` で始まる、HMAC の16進、定数時間の比較、公式のテストベクトル | [Validating webhook deliveries](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) | 済（テストベクトルは `tests/test_gateway.py` で通る） |
+| webhook の受け手は10秒以内に 2XX で応答する。例は 202 | [Handling webhook deliveries](https://docs.github.com/en/webhooks/using-webhooks/handling-webhook-deliveries) | 抜粋 |
+| 失敗した配信を GitHub は自動では再配信しない（手動、または script） | [Handling failed webhook deliveries](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries) | 抜粋 |
+| `X-GitHub-Delivery`（イベントを識別する GUID）、`X-GitHub-Event`、`X-Hub-Signature-256`（secret があるときだけ付く）、ペイロードの上限は 25 MB | [Webhook events and payloads](https://docs.github.com/en/webhooks/webhook-events-and-payloads) | 抜粋（ページの前半だけ読んだ）。**再配信で GUID が変わらないことは、上の2つのページに書かれていない（未確認）** |
+| ルールが読むペイロードのパス（`workflow_run.conclusion`、`workflow_run.head_branch`、`repository.default_branch`、`label.name`、`issue.labels.name`、`sender.type`、`sender.login`、`pull_request.merged`、`alert.security_advisory.severity`）。参照先は [Webhook events and payloads](https://docs.github.com/en/webhooks/webhook-events-and-payloads) | 該当のイベントの節を読んでいない | **未確認**（雛形のペイロードは、記憶に基づいて書いた。本物の配信で `rule_id` が当たるかを、GitHub に webhook を登録して確かめる） |
+| 重複検出は `MessageId` で行い、窓の内側の重複は成功として受け付けてから捨てる。窓は既定10分、20秒から7日。パーティションを使わないときは `MessageId` だけで一意を決める | [Duplicate detection](https://learn.microsoft.com/azure/service-bus-messaging/duplicate-detection) | 済 |
+| 重複検出の有効化はキューの作成時にだけできる（あとから有効にも無効にもできない）。窓の大きさはあとから変えられる | [Enable duplicate detection](https://learn.microsoft.com/azure/service-bus-messaging/enable-duplicate-detection) | 済 |
+| Standard のメッセージの大きさは 256 KB まで（プロパティを含む） | [Service Bus のクォータ](https://learn.microsoft.com/azure/service-bus-messaging/service-bus-quotas) | 済 |
+| Decisions API の呼び方（選択とスコアの質問、確率と拒否） | [Decisions API](https://learn.microsoft.com/azure/foundry/openai/how-to/decisions) | 済（実測。エンドポイントは `<アカウント>.openai.azure.com`、`gpt-6-luna`） |
+| Container Apps のスケールルールを Managed Identity で認証する | [Managed identity のスケールルール](https://learn.microsoft.com/azure/container-apps/managed-identity#scale-rules) | 14.7 のとおり。events のキュー単位の Data Receiver で動くことは 済（実測） |
 
 ## 参考
 

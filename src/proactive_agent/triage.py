@@ -139,10 +139,7 @@ def triage_one(event: GatewayEvent, sequence_number: int, deps: TriageDeps) -> l
     届いた同じイベント（窓の外の重複）は、dedupe の判断を別の id で足して、配信しない。
     """
     targets = route(event, deps.config.assignments)
-    results: list[TriageDecision] = []
-    for assignment in targets or [None]:
-        results.append(_triage_for(event, sequence_number, assignment, deps))
-    return results
+    return [_triage_for(event, sequence_number, a, deps) for a in targets or [None]]
 
 
 def _triage_for(

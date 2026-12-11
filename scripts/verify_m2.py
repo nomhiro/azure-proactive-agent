@@ -26,11 +26,8 @@ from proactive_agent.gateway import event_key_for
 
 IN_WINDOW_RESEND = ("ci-failed", "untriaged-bug")  # 窓の内側で再送するもの
 LATE_RESEND = ("ci-failed", "untriaged-bug", "pr-opened")  # 窓の外で再送するもの
-WAKE_RUN_SAMPLES = (
-    "ci-failed",
-    "p0-issue",
-    "dependabot-critical",
-)  # ルールで起こす（run まで見る）
+# ルールで起こす（run まで見る）
+WAKE_RUN_SAMPLES = ("ci-failed", "p0-issue", "dependabot-critical")
 
 
 def api(client: httpx.Client, method: str, path: str, **kwargs) -> dict | list:
@@ -69,6 +66,11 @@ def cmd_batch(client: httpx.Client, args) -> None:
         state["sends"].append(again)
         print(f"窓の内側で再送 {key}: {again['status']} delivery={again['delivery_id']}")
     save(args.state, state)
+    bad = [
+        x for x in state["sends"] if x["status"] != (401 if x.get("kind") == "tampered" else 202)
+    ]
+    if bad:
+        sys.exit(f"期待と違う応答がある: {[(x['sample'], x['status']) for x in bad]}")
 
 
 def timeline_by_key(client: httpx.Client) -> dict[str, dict]:
@@ -125,9 +127,8 @@ def cmd_late(client: httpx.Client, args) -> None:
     for sample in LATE_RESEND:
         t0 = time.monotonic()
         result = api(client, "POST", "/api/resend", json={"delivery_id": state["samples"][sample]})
-        result["seconds"] = round(
-            time.monotonic() - t0, 2
-        )  # 最初の1回は Ingest のコールドスタートを含みうる
+        # 最初の1回は Ingest のコールドスタートを含みうる
+        result["seconds"] = round(time.monotonic() - t0, 2)
         state["late"]["sends"].append(result)
         print(
             f"窓の外で再送 {sample}: {result['status']} {result['seconds']}s "
@@ -143,6 +144,9 @@ def cmd_late(client: httpx.Client, args) -> None:
             for s in LATE_RESEND
         )
 
+    bad = [x for x in state["late"]["sends"] if x["status"] != 202]
+    if bad:
+        sys.exit(f"窓の外の再送が 202 でない: {[x['status'] for x in bad]}")
     rows = wait_until(client, done, args.timeout_minutes, "dedupe の判断")
     save(args.state, state)
     print("dedupe の判断が出た")

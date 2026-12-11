@@ -27,9 +27,8 @@ DELIVERY_HEADER = "x-github-delivery"
 # そのまま入る。Standard のメッセージは、プロパティを含めて 256 KB まで。包みの分を引いて決める。
 # これを超えるものは claim check（Blob への退避）が要る。M2 では拒否する。
 MAX_BODY_BYTES = 200_000
-MAX_MESSAGE_BYTES = (
-    250_000  # CloudEvent にしたあとの JSON の上限（256 KB = 262,144 から余白を引いた）
-)
+# CloudEvent にしたあとの JSON の上限（256 KB = 262,144 から余白を引いた）。
+MAX_MESSAGE_BYTES = 250_000
 
 _NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DELIVERY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -105,8 +104,7 @@ def verify_signature(secret: bytes, raw_body: bytes, header: str | None) -> bool
     """`sha256=<hex>` を、生の本文から計算した値と定数時間で比べる。"""
     if not header or not header.startswith("sha256="):
         return False
-    expected = "sha256=" + hmac.new(secret, raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected.encode(), header.encode())
+    return hmac.compare_digest(sign(secret, raw_body).encode(), header.encode())
 
 
 def sign(secret: bytes, raw_body: bytes) -> str:

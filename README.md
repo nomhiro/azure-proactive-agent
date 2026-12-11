@@ -2,7 +2,7 @@
 
 エンタープライズの業務で使う、プロアクティブ（always-on）なエージェントを Azure 上に構築するリファレンス実装です。人が話しかけなくても、イベントや時刻をきっかけに自分で起きて仕事をし、人の判断が必要なときだけ知らせてきます。設計は Anthropic の「Building always-on agents」の5要素（inbox、timers、memory、permissions、outbox）を下敷きにしており、言語は Python、モデルは Microsoft Foundry の GPT 系を使います。設計の全体は [docs/design.md](docs/design.md) にあります。
 
-現在は M1 まで進んでいます。inbox（Service Bus の session）からイベントを受け取る worker（Container Apps）と、memory を読み書きする hosted agent（Foundry）が動きます。次の項目は M2（Event Gateway と Triage）です。
+現在は M2 まで進んでいます。GitHub の webhook を受けて署名を検証する Ingest（Container Apps）、ルールとモデル（Foundry の Decisions API）でイベントの行き先を決める Triage、イベントを送って判断を見る運用コンソール（ローカル）を足しました。判断された起こすイベントは、M1 の inbox、worker、hosted agent の run にそのまま流れます。次は M3（Timers）です。
 
 ## 必要なもの
 
@@ -57,6 +57,26 @@ uv run python scripts/run_once.py --text "PR #12 が止まっている"   # Serv
 ```
 
 自分の Entra ID で動かすには、Service Bus、Storage、Foundry のデータプレーンのロール（`azd provision` が付けます）が要ります。
+
+## イベントを受けて判断する（M2）
+
+上の `azd provision` と M1 の手順（hosted agent のデプロイ、memory の用意）のあとに行います。構成と確かめた結果は [docs/design.md の15章](docs/design.md) にあります。
+
+```bash
+# 1. 3つのアプリ（worker、ingest、triage）を Container Apps にデプロイする。同じイメージを使い、環境変数 PROACTIVE_ROLE で役割を分ける
+azd deploy
+azd provision   # もう一度。deploy はイメージだけを差し替えるので、Ingest の ingress のポートを 80 から 8080 に直すために要る
+
+# 2. GitHub の webhook の共有秘密を Key Vault に作る（値は表示しない。ローテーションは --rotate）
+uv run python scripts/set_webhook_secret.py
+
+# 3. 運用コンソールをローカルで動かす（az login の ID で Key Vault と Cosmos DB を読む。http://127.0.0.1:8765）
+uv run python -m proactive_agent.console
+```
+
+コンソールの画面で雛形のイベントを選んで送ると、Key Vault の秘密で署名して Ingest の公開 URL に POST します。署名を壊して送る、同じイベントをもう一度送る、もできます。送ったイベントが、ルールで決まったか、モデルが決めたか、重複として捨てられたかは、同じ画面のタイムラインに出ます（判断と、起こした場合の run が `event_key` でつながります）。判断のルールは `config/rules.yaml`、受け付ける送り元は `config/sources.yaml`、リポジトリとプロジェクトの対応は `config/assignments.yaml` にあります。
+
+通しの確認は、コンソールを動かしたまま `uv run python scripts/verify_m2.py batch --state <JSON のパス>` で行います（`wait`、`late`、`report` が続きます。窓の外の重複は 12 分以上あけて `late` で送ります）。
 
 ## ローカルでの開発
 
