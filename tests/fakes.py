@@ -10,6 +10,7 @@ from proactive_agent.console.samples import BY_KEY
 from proactive_agent.events import InboxEvent
 from proactive_agent.gateway import GatewayEvent
 from proactive_agent.registry import Config, load_config
+from proactive_agent.store import RunRecord
 from proactive_agent.triage import (
     Decision,
     ModelVerdict,
@@ -175,3 +176,20 @@ def github_event(
     action = payload.get("action")
     event_type = f"com.github.{sample.event_name}" + (f".{action}" if action else "")
     return GatewayEvent(source="github", id=delivery_id, type=event_type, time=NOW, data=payload)
+
+
+class FakeRuns:
+    """run の記録の履歴。同じ id は最後の状態が残る（Cosmos DB の upsert と同じ）。"""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.history: list[RunRecord] = []
+        self.fail = fail
+
+    def record(self, run: RunRecord) -> None:
+        if self.fail:
+            raise RuntimeError("Cosmos DB に書けない")
+        self.history.append(run)
+
+    @property
+    def statuses(self) -> list[str]:
+        return [r.status for r in self.history]

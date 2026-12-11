@@ -16,6 +16,8 @@ param principalType string = 'User'
 param modelSkuName string
 param modelCapacity int
 param workerImage string
+param ingestImage string
+param triageImage string
 
 // 命名: 略称 + リソーストークン。
 var abbrs = {
@@ -29,11 +31,15 @@ var abbrs = {
   containerRegistry: 'cr'
   containerAppsEnvironment: 'cae-'
   containerApp: 'ca-worker-'
+  ingestApp: 'ca-ingest-'
+  triageApp: 'ca-triage-'
   foundryAccount: 'aif-'
   foundryProject: 'proj-'
 }
 
 var workerIdentityName = '${abbrs.managedIdentity}${resourceToken}'
+var ingestIdentityName = '${abbrs.managedIdentity}ingest-${resourceToken}'
+var triageIdentityName = '${abbrs.managedIdentity}triage-${resourceToken}'
 var keyVaultName = '${abbrs.keyVault}${resourceToken}'
 var storageAccountName = '${abbrs.storageAccount}${resourceToken}'
 var cosmosAccountName = '${abbrs.cosmosAccount}${resourceToken}'
@@ -42,6 +48,8 @@ var containerRegistryName = '${abbrs.containerRegistry}${resourceToken}'
 var foundryAccountName = '${abbrs.foundryAccount}${resourceToken}'
 var foundryProjectName = '${abbrs.foundryProject}${resourceToken}'
 var workerAppName = '${abbrs.containerApp}${resourceToken}'
+var ingestAppName = '${abbrs.ingestApp}${resourceToken}'
+var triageAppName = '${abbrs.triageApp}${resourceToken}'
 
 // 固定の名前。後のマイルストーンのコードがこの名前を前提にする。
 var memoryContainerName = 'memory'
@@ -53,6 +61,16 @@ var modelVersion = '2026-09-22'
 // ロールの割り当て先。worker の Managed Identity と、azd を実行した人（ローカル開発用）。
 var workerPrincipal = {
   principalId: workerIdentity.outputs.principalId
+  principalType: 'ServicePrincipal'
+}
+// M2。Ingest（署名を検証して events に入れる）と Triage（events を読んで inbox に入れる）は別の ID にする。
+// どちらも、自分の仕事に要る権限だけを、リソースのスコープで受ける。
+var ingestPrincipal = {
+  principalId: ingestIdentity.outputs.principalId
+  principalType: 'ServicePrincipal'
+}
+var triagePrincipal = {
+  principalId: triageIdentity.outputs.principalId
   principalType: 'ServicePrincipal'
 }
 var developerPrincipals = empty(principalId)
@@ -115,6 +133,25 @@ module workerIdentity 'br/public:avm/res/managed-identity/user-assigned-identity
   }
 }
 
+// Ingest と Triage の ID（M2）。
+module ingestIdentity 'br/public:avm/res/managed-identity/user-assigned-identity:0.6.0' = {
+  name: 'ingest-identity'
+  params: {
+    name: ingestIdentityName
+    location: location
+    tags: tags
+  }
+}
+
+module triageIdentity 'br/public:avm/res/managed-identity/user-assigned-identity:0.6.0' = {
+  name: 'triage-identity'
+  params: {
+    name: triageIdentityName
+    location: location
+    tags: tags
+  }
+}
+
 // Key Vault（外部 SaaS の秘密情報）。ソフト削除は AVM の既定のまま。
 // パージ保護は無効にする。有効にすると後から無効にできず、azd down のあと保存期間が過ぎるまで同じ環境名で作り直せない。
 // 本番で使うときは true にする（docs/design.md 13章）。
@@ -133,7 +170,12 @@ module keyVault 'br/public:avm/res/key-vault/vault:0.15.0' = {
     enableVaultForDiskEncryption: false
     // M0 はネットワーク分離をしない。Entra ID の認証と RBAC で守る。
     publicNetworkAccess: 'Enabled'
-    roleAssignments: assignRole(dataPlanePrincipals, 'Key Vault Secrets User')
+    // Ingest は webhook の署名の鍵を読む。鍵を書く（scripts/set_webhook_secret.py）のは azd を実行した人。
+    roleAssignments: concat(
+      assignRole(dataPlanePrincipals, 'Key Vault Secrets User'),
+      assignRole([ingestPrincipal], 'Key Vault Secrets User'),
+      assignRole(developerPrincipals, 'Key Vault Secrets Officer')
+    )
   }
 }
 
@@ -165,6 +207,8 @@ module storage 'br/public:avm/res/storage/storage-account:0.33.4' = {
       containers: [
         {
           name: memoryContainerName
+          // Triage は memory を読むだけで、書かない（設計書 4.2）。コンテナーのスコープの Reader だけを付ける。
+          roleAssignments: assignRole([triagePrincipal], 'Storage Blob Data Reader')
         }
       ]
     }
@@ -197,10 +241,30 @@ module cosmos 'br/public:avm/res/document-db/database-account:0.21.2' = {
     sqlDatabases: [
       {
         name: cosmosDatabaseName
+        // serverless なので throughput は指定しない。パーティションキーは docs/design.md 15章。
+        containers: [
+          {
+            // Triage の判断ログ。1つのイベントの判断（重複で捨てたものを含む）を同じパーティションに置く。
+            name: 'decisions'
+            paths: ['/event_key']
+          }
+          {
+            // record の保留イベント（M3 の brief が読む）。
+            name: 'pending'
+            paths: ['/project_id']
+          }
+          {
+            // worker の run の記録。
+            name: 'runs'
+            paths: ['/project_id']
+          }
+        ]
       }
     ]
     // Cosmos DB のデータプレーンのロールは ARM の RBAC ではなく、アカウント内の SQL ロール。
-    sqlRoleAssignments: map(dataPlanePrincipals, p => {
+    // Triage には decisions と pending への書き込みが要る。コンテナーのスコープに狭めると SDK の
+    // メタデータの読み出しが通らないおそれがあるので、アカウントのスコープにした（15章）。
+    sqlRoleAssignments: map(concat(dataPlanePrincipals, [triagePrincipal]), p => {
       roleDefinitionId: 'Cosmos DB Built-in Data Contributor'
       principalId: p.principalId
     })
@@ -226,12 +290,24 @@ module serviceBus 'br/public:avm/res/service-bus/namespace:0.17.2' = {
         // session = プロジェクト ID。同じプロジェクトの run が同時に1つしか走らないようにする。
         name: 'inbox'
         requiresSession: true
+        // Triage が決めた event_id（event_key とプロジェクトから決まる）を MessageId にして、二重の送信を弾く。
+        // 重複検出は作成時にしか有効にできない（M2 で、空の inbox を消して作り直した）。
+        // 窓は1時間。Triage の再配信はロックの期限切れで数分後に来うるので、その間を覆う。
+        requiresDuplicateDetection: true
+        duplicateDetectionHistoryTimeWindow: 'PT1H'
+        // inbox に書くのは Triage（M2）だけ。読むのは worker（Data Owner）。
+        roleAssignments: assignRole([triagePrincipal], 'Azure Service Bus Data Sender')
       }
       {
         // source と id から決めたメッセージ ID で重複検出する。窓は 10 分（既定と同じ値を明示）。
         name: 'events'
         requiresDuplicateDetection: true
         duplicateDetectionHistoryTimeWindow: 'PT10M'
+        // Ingest が送り、Triage が受ける。キューのスコープに絞る。
+        roleAssignments: concat(
+          assignRole([ingestPrincipal], 'Azure Service Bus Data Sender'),
+          assignRole([triagePrincipal], 'Azure Service Bus Data Receiver')
+        )
       }
     ]
     roleAssignments: assignRole(dataPlanePrincipals, 'Azure Service Bus Data Owner')
@@ -251,7 +327,7 @@ module containerRegistry 'br/public:avm/res/container-registry/registry:0.13.3' 
     publicNetworkAccess: 'Enabled'
     networkRuleSetDefaultAction: 'Allow'
     // イメージを引くのは worker の ID だけ。
-    roleAssignments: assignRole([workerPrincipal], 'AcrPull')
+    roleAssignments: assignRole([workerPrincipal, ingestPrincipal, triagePrincipal], 'AcrPull')
   }
 }
 
@@ -319,7 +395,11 @@ module foundry 'br/public:avm/res/cognitive-services/account:0.19.3' = {
     ]
     // Foundry User は開発者（azd を実行した人）だけ。worker は呼ぶだけなので、
     // プロジェクトのスコープの Foundry Agent Consumer を付ける（下の workerAgentConsumer）。
-    roleAssignments: assignRole(developerPrincipals, foundryUserRoleId)
+    // Triage は Decisions API を呼ぶので、Foundry User をアカウントのスコープで付ける（15章）。
+    roleAssignments: concat(
+      assignRole(developerPrincipals, foundryUserRoleId),
+      assignRole([triagePrincipal], foundryUserRoleId)
+    )
   }
 }
 
@@ -399,6 +479,9 @@ module workerApp 'br/public:avm/res/app/container-app:0.23.1' = {
             name: 'AZURE_FOUNDRY_PROJECT_ENDPOINT'
             value: 'https://${foundryAccountName}.services.ai.azure.com/api/projects/${foundryProjectName}'
           }
+          // run の記録（Cosmos DB の runs）
+          { name: 'AZURE_COSMOS_ENDPOINT', value: cosmos.outputs.endpoint }
+          { name: 'AZURE_COSMOS_DATABASE_NAME', value: cosmosDatabaseName }
         ]
       }
     ]
@@ -428,6 +511,137 @@ module workerApp 'br/public:avm/res/app/container-app:0.23.1' = {
   dependsOn: [workerAgentConsumer]
 }
 
+// Ingest（M2）。GitHub の webhook を外部の HTTPS で受け、署名を検証して events に入れる。
+// 3つのアプリは同じイメージで、PROACTIVE_ROLE で動かすものを選ぶ（src/proactive_agent/__main__.py）。
+// 初回の provision は仮のイメージ（80 番で待ち受ける）を載せるので、そのときだけ targetPort を 80 にする。
+// そうしないと、仮のイメージが 8080 に応答せず、リビジョンが起動できずに provision が失敗する。
+var ingestOnPlaceholderImage = !contains(ingestImage, '.azurecr.io')
+
+module ingestApp 'br/public:avm/res/app/container-app:0.23.1' = {
+  name: 'ingest-app'
+  params: {
+    name: ingestAppName
+    location: location
+    tags: union(tags, { 'azd-service-name': 'ingest' })
+    environmentResourceId: containerAppsEnvironment.outputs.resourceId
+    workloadProfileName: 'Consumption'
+    activeRevisionsMode: 'Single'
+    // GitHub が直接呼ぶので外部に公開する。守りは HMAC の署名（API Management は M2 では使わない。D8）。
+    ingressExternal: true
+    ingressTargetPort: ingestOnPlaceholderImage ? 80 : 8080
+    ingressTransport: 'http'
+    ingressAllowInsecure: false
+    managedIdentities: {
+      userAssignedResourceIds: [ingestIdentity.outputs.resourceId]
+    }
+    registries: [
+      {
+        server: containerRegistry.outputs.loginServer
+        identity: ingestIdentity.outputs.resourceId
+      }
+    ]
+    containers: [
+      {
+        name: 'ingest'
+        image: ingestImage
+        resources: {
+          cpu: json('0.25')
+          memory: '0.5Gi'
+        }
+        env: [
+          { name: 'PROACTIVE_ROLE', value: 'ingest' }
+          { name: 'PORT', value: '8080' }
+          { name: 'AZURE_CLIENT_ID', value: ingestIdentity.outputs.clientId }
+          { name: 'AZURE_SERVICEBUS_ENDPOINT', value: serviceBus.outputs.serviceBusEndpoint }
+          { name: 'AZURE_KEY_VAULT_ENDPOINT', value: keyVault.outputs.uri }
+        ]
+      }
+    ]
+    scaleSettings: {
+      // 眠っている間は課金されない。最初のリクエストは起動を待つ（コールドスタート。15章で計測した）。
+      minReplicas: 0
+      maxReplicas: 2
+      rules: [
+        {
+          name: 'http'
+          http: {
+            metadata: {
+              concurrentRequests: '20'
+            }
+          }
+        }
+      ]
+    }
+  }
+}
+
+// Triage（M2）。events の長さで 0 から起き、判断して inbox か保留に届ける。インバウンドの通信は受けない。
+module triageApp 'br/public:avm/res/app/container-app:0.23.1' = {
+  name: 'triage-app'
+  params: {
+    name: triageAppName
+    location: location
+    tags: union(tags, { 'azd-service-name': 'triage' })
+    environmentResourceId: containerAppsEnvironment.outputs.resourceId
+    workloadProfileName: 'Consumption'
+    disableIngress: true
+    activeRevisionsMode: 'Single'
+    managedIdentities: {
+      userAssignedResourceIds: [triageIdentity.outputs.resourceId]
+    }
+    registries: [
+      {
+        server: containerRegistry.outputs.loginServer
+        identity: triageIdentity.outputs.resourceId
+      }
+    ]
+    containers: [
+      {
+        name: 'triage'
+        image: triageImage
+        resources: {
+          cpu: json('0.25')
+          memory: '0.5Gi'
+        }
+        env: [
+          { name: 'PROACTIVE_ROLE', value: 'triage' }
+          { name: 'AZURE_CLIENT_ID', value: triageIdentity.outputs.clientId }
+          { name: 'AZURE_SERVICEBUS_ENDPOINT', value: serviceBus.outputs.serviceBusEndpoint }
+          { name: 'AZURE_STORAGE_BLOB_ENDPOINT', value: storage.outputs.primaryBlobEndpoint }
+          { name: 'AZURE_MEMORY_CONTAINER_NAME', value: memoryContainerName }
+          { name: 'AZURE_COSMOS_ENDPOINT', value: cosmos.outputs.endpoint }
+          { name: 'AZURE_COSMOS_DATABASE_NAME', value: cosmosDatabaseName }
+          // Decisions API は <アカウント>.openai.azure.com で受ける（2026-12-11 に Japan East で確かめた）。
+          { name: 'AZURE_FOUNDRY_OPENAI_ENDPOINT', value: 'https://${foundryAccountName}.openai.azure.com' }
+          { name: 'AZURE_FOUNDRY_MODEL_DEPLOYMENT_NAME', value: modelName }
+        ]
+      }
+    ]
+    scaleSettings: {
+      minReplicas: 0
+      maxReplicas: 3
+      pollingInterval: 15
+      rules: [
+        {
+          name: 'events-messages'
+          custom: {
+            type: 'azure-servicebus'
+            metadata: {
+              queueName: 'events'
+              namespace: serviceBusNamespaceName
+              messageCount: '1'
+            }
+            // KEDA が Triage の Managed Identity で events の長さを読む。
+            identity: triageIdentity.outputs.resourceId
+          }
+        }
+      ]
+    }
+  }
+  // モデルのデプロイと Foundry User の付与（アカウントのモジュール）を待つ。名前でしか参照していないので明示する。
+  dependsOn: [foundry]
+}
+
 // 出力。エンドポイント、名前、Managed Identity の clientId だけ。
 output workerIdentityName string = workerIdentity.outputs.name
 output workerIdentityClientId string = workerIdentity.outputs.clientId
@@ -447,6 +661,12 @@ output containerRegistryName string = containerRegistry.outputs.name
 output containerRegistryEndpoint string = containerRegistry.outputs.loginServer
 output containerAppsEnvironmentName string = containerAppsEnvironment.outputs.name
 output workerAppName string = workerApp.outputs.name
+output ingestIdentityName string = ingestIdentity.outputs.name
+output triageIdentityName string = triageIdentity.outputs.name
+output ingestAppName string = ingestApp.outputs.name
+output ingestUrl string = 'https://${ingestApp.outputs.fqdn}'
+output triageAppName string = triageApp.outputs.name
+output foundryOpenAiEndpoint string = 'https://${foundryAccountName}.openai.azure.com'
 output foundryAccountName string = foundry.outputs.name
 output foundryEndpoint string = foundry.outputs.endpoint
 output foundryProjectName string = foundryProject.name

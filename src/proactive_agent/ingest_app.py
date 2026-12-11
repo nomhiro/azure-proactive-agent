@@ -1,0 +1,159 @@
+"""Ingest。GitHub の webhook を受け、署名を検証して CloudEvent にし、events キューに入れる。
+
+検証してキューに入れたら 202 を返す。重い処理はしない（設計書 4.1）。GitHub は 10 秒以内の 2xx を
+求める（M2 の 15.7）。Cosmos DB には書かない。重複は events キューの重複検出（MessageId =
+event_key）が弾き、窓の外のものは Triage が判断ログで捨てる。
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from threading import Lock
+from typing import Protocol
+
+import uvicorn
+from azure.identity import DefaultAzureCredential
+from azure.keyvault.secrets import SecretClient
+from azure.servicebus import ServiceBusClient, ServiceBusMessage
+from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
+
+from proactive_agent.config import EVENTS_QUEUE, IngestSettings, configure_logging
+from proactive_agent.gateway import (
+    GITHUB_SOURCE,
+    MAX_BODY_BYTES,
+    Accepted,
+    GatewayEvent,
+    Ignored,
+    SourceRegistry,
+    ingest_github,
+)
+from proactive_agent.registry import config_dir_from_env, load_config
+
+log = logging.getLogger(__name__)
+
+SECRET_CACHE_SECONDS = 300
+
+
+class SecretUnavailable(Exception):
+    """署名の鍵を読めない、または空。鍵がないときは何も受け付けない（fail closed）。"""
+
+
+class EventSender(Protocol):
+    def send(self, event: GatewayEvent) -> None: ...
+
+
+class KeyVaultSecret:
+    """Key Vault の secret を一定時間だけ覚える。失敗や空の値は覚えない。"""
+
+    def __init__(self, client: SecretClient, name: str, ttl_seconds: float = SECRET_CACHE_SECONDS):
+        self._client = client
+        self._name = name
+        self._ttl = ttl_seconds
+        self._cached: tuple[float, bytes] | None = None
+        self._lock = Lock()
+
+    def __call__(self) -> bytes:
+        with self._lock:
+            now = time.monotonic()
+            if self._cached and now - self._cached[0] < self._ttl:
+                return self._cached[1]
+            try:
+                value = self._client.get_secret(self._name).value
+            except Exception as e:
+                raise SecretUnavailable(f"{self._name} を読めない: {type(e).__name__}") from e
+            if not value:
+                raise SecretUnavailable(f"{self._name} が空")
+            self._cached = (now, value.encode())
+            return self._cached[1]
+
+
+class ServiceBusEventSender:
+    """events キューに送る。MessageId は event_key で、Service Bus の重複検出が使う。"""
+
+    def __init__(self, client: ServiceBusClient) -> None:
+        self._client = client
+
+    def send(self, event: GatewayEvent) -> None:
+        message = ServiceBusMessage(
+            event.model_dump_json(exclude_none=True),
+            message_id=event.event_key,
+            content_type="application/cloudevents+json",
+        )
+        with self._client.get_queue_sender(EVENTS_QUEUE) as sender:
+            sender.send_messages(message)
+
+
+def create_app(
+    registry: SourceRegistry,
+    secret: Callable[[], bytes],
+    sender: EventSender,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> FastAPI:
+    app = FastAPI(title="proactive-agent ingest", docs_url=None, redoc_url=None, openapi_url=None)
+
+    def process(headers: dict[str, str], raw_body: bytes) -> JSONResponse:
+        try:
+            key = secret()
+        except SecretUnavailable as e:
+            log.error("署名の鍵がないので受け付けない: %s", e)
+            return JSONResponse({"error": "署名の鍵を読めない"}, status_code=503)
+
+        delivery = headers.get("x-github-delivery", "-")
+        result = ingest_github(headers, raw_body, key, registry, clock())
+        if isinstance(result, Ignored):
+            log.info("無視 delivery=%s reason=%s", delivery, result.reason)
+            return JSONResponse({"status": "ignored", "reason": result.reason})
+        if not isinstance(result, Accepted):
+            log.warning(
+                "拒否 delivery=%s status=%d reason=%s", delivery, result.status, result.reason
+            )
+            return JSONResponse({"error": result.reason}, status_code=result.status)
+
+        event = result.event
+        try:
+            sender.send(event)
+        except Exception:
+            log.exception(
+                "events に送れなかった delivery=%s event_key=%s", delivery, event.event_key
+            )
+            return JSONResponse({"error": "キューに入れられない"}, status_code=503)
+        log.info("受付 delivery=%s event_key=%s type=%s", delivery, event.event_key, event.type)
+        return JSONResponse({"status": "accepted", "event_key": event.event_key}, status_code=202)
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.post("/github")
+    async def github(request: Request) -> JSONResponse:
+        declared = request.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+            return JSONResponse({"error": "本文が大きすぎる"}, status_code=413)
+        raw_body = await request.body()
+        return await run_in_threadpool(process, dict(request.headers), raw_body)
+
+    return app
+
+
+def main() -> None:
+    configure_logging()
+    settings = IngestSettings.from_env()
+    config = load_config(config_dir_from_env())
+    credential = DefaultAzureCredential()  # Container Apps では AZURE_CLIENT_ID の Managed Identity
+    secret = KeyVaultSecret(
+        SecretClient(settings.key_vault_endpoint, credential),
+        config.sources.sources[GITHUB_SOURCE].secret_name,
+    )
+    client = ServiceBusClient(settings.servicebus_fqdn, credential)
+    app = create_app(config.sources, secret, ServiceBusEventSender(client))
+    log.info("ingest 開始 port=%d queue=%s", settings.port, EVENTS_QUEUE)
+    uvicorn.run(app, host="0.0.0.0", port=settings.port, log_config=None)
+
+
+if __name__ == "__main__":
+    main()

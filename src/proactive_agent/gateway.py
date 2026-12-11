@@ -27,6 +27,9 @@ DELIVERY_HEADER = "x-github-delivery"
 # そのまま入る。Standard のメッセージは、プロパティを含めて 256 KB まで。包みの分を引いて決める。
 # これを超えるものは claim check（Blob への退避）が要る。M2 では拒否する。
 MAX_BODY_BYTES = 200_000
+MAX_MESSAGE_BYTES = (
+    250_000  # CloudEvent にしたあとの JSON の上限（256 KB = 262,144 から余白を引いた）
+)
 
 _NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DELIVERY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -151,16 +154,17 @@ def ingest_github(
     repo = github_repo(payload)
     if repo is None:
         return Rejected(400, "repository.full_name がない")
-    return Accepted(
-        GatewayEvent(
-            source=GITHUB_SOURCE,
-            id=delivery_id,
-            type=event_type,
-            subject=_subject(event_name, repo, payload),
-            time=now,
-            data=payload,
-        )
+    event = GatewayEvent(
+        source=GITHUB_SOURCE,
+        id=delivery_id,
+        type=event_type,
+        subject=_subject(event_name, repo, payload),
+        time=now,
+        data=payload,
     )
+    if len(event.model_dump_json(exclude_none=True).encode()) > MAX_MESSAGE_BYTES:
+        return Rejected(413, f"CloudEvent が {MAX_MESSAGE_BYTES} バイトを超える")
+    return Accepted(event)
 
 
 def github_repo(payload: Mapping[str, Any]) -> str | None:

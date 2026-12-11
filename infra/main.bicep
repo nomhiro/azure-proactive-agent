@@ -27,6 +27,12 @@ param modelCapacity int = 10
 @description('worker のイメージ。初回の provision は、azd deploy がイメージを押すまでの仮のイメージを使う。azd deploy のあとは azd が SERVICE_WORKER_IMAGE_NAME に入れるので、再度 provision してもイメージは戻らない。')
 param workerImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
 
+@description('ingest のイメージ。worker と同じ扱い（azd deploy のあとは SERVICE_INGEST_IMAGE_NAME に入る）。')
+param ingestImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+
+@description('triage のイメージ。worker と同じ扱い（SERVICE_TRIAGE_IMAGE_NAME）。')
+param triageImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+
 // 同じサブスクリプションで別のテンプレートが同じ環境名を使っても衝突しないよう、
 // リソースグループ名とトークンにこのリポジトリの名前を入れる。
 // 衝突すると、azd は既存のリソースグループのリソースを上書きする。
@@ -61,6 +67,8 @@ module resources 'resources.bicep' = {
     modelSkuName: modelSkuName
     modelCapacity: modelCapacity
     workerImage: workerImage
+    ingestImage: ingestImage
+    triageImage: triageImage
   }
 }
 
@@ -87,6 +95,12 @@ output AZURE_CONTAINER_REGISTRY_NAME string = resources.outputs.containerRegistr
 output AZURE_CONTAINER_REGISTRY_ENDPOINT string = resources.outputs.containerRegistryEndpoint
 output AZURE_CONTAINER_APPS_ENVIRONMENT_NAME string = resources.outputs.containerAppsEnvironmentName
 output AZURE_WORKER_APP_NAME string = resources.outputs.workerAppName
+output AZURE_INGEST_IDENTITY_NAME string = resources.outputs.ingestIdentityName
+output AZURE_TRIAGE_IDENTITY_NAME string = resources.outputs.triageIdentityName
+output AZURE_INGEST_APP_NAME string = resources.outputs.ingestAppName
+output AZURE_INGEST_URL string = resources.outputs.ingestUrl
+output AZURE_TRIAGE_APP_NAME string = resources.outputs.triageAppName
+output AZURE_FOUNDRY_OPENAI_ENDPOINT string = resources.outputs.foundryOpenAiEndpoint
 output AZURE_FOUNDRY_ACCOUNT_NAME string = resources.outputs.foundryAccountName
 output AZURE_FOUNDRY_ENDPOINT string = resources.outputs.foundryEndpoint
 output AZURE_FOUNDRY_PROJECT_NAME string = resources.outputs.foundryProjectName

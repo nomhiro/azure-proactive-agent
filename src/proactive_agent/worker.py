@@ -18,6 +18,8 @@ import signal
 import sys
 import time
 from collections.abc import Sequence
+from datetime import UTC, datetime
+from typing import Literal, Protocol
 
 from azure.identity import DefaultAzureCredential
 from azure.servicebus import (
@@ -32,10 +34,17 @@ from azure.storage.blob import BlobServiceClient
 from pydantic import ValidationError
 
 from proactive_agent.agent_client import HostedAgentClient
-from proactive_agent.config import INBOX_QUEUE, Settings, configure_logging, load_azd_env
-from proactive_agent.events import InboxEvent
+from proactive_agent.config import (
+    INBOX_QUEUE,
+    CosmosSettings,
+    Settings,
+    configure_logging,
+    load_azd_env,
+)
+from proactive_agent.events import InboxEvent, run_id_for
 from proactive_agent.memory import BlobStore, MemoryStore
 from proactive_agent.run import AgentPort, InvalidBatch, RunLimitExceeded, run_batch
+from proactive_agent.store import Containers, RunRecord
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +52,10 @@ SESSION_WAIT_SECONDS = 30  # 空いている session を待つ時間
 DRAIN_WAIT_SECONDS = 2  # 受信が空になったと見なすまでの待ち
 MAX_MESSAGES_PER_RUN = 100
 FAILURE_BACKOFF_SECONDS = 10
+
+
+class RunLog(Protocol):
+    def record(self, run: RunRecord) -> None: ...
 
 
 class PoisonMessage(Exception):
@@ -77,6 +90,7 @@ def serve_one_session(
     client: ServiceBusClient,
     store: MemoryStore,
     agent: AgentPort,
+    runs: RunLog,
     *,
     run_max_seconds: float,
 ) -> None:
@@ -93,7 +107,7 @@ def serve_one_session(
             session_id = receiver.session.session_id
             messages = drain(receiver)
             if messages:
-                _handle(receiver, session_id, messages, store, agent)
+                _handle(receiver, session_id, messages, store, agent, runs)
     except OperationTimeoutError:
         pass  # 空いている session がない
     finally:
@@ -106,6 +120,7 @@ def _handle(
     messages: Sequence[ServiceBusReceivedMessage],
     store: MemoryStore,
     agent: AgentPort,
+    runs: RunLog,
 ) -> None:
     for m in messages:
         log.info(
@@ -131,36 +146,69 @@ def _handle(
         len(events),
         [e.event_id for e in events],
     )
+    run = RunRecord(
+        id=run_id_for(events),
+        project_id=session_id,
+        tenant_id=events[0].tenant_id,
+        event_ids=sorted({e.event_id for e in events}),
+        event_keys=sorted({e.event_key for e in events if e.event_key}),
+        status="started",
+        started_at=datetime.now(UTC),
+    )
+    _record(runs, run)
     try:
         result = run_batch(events, store, agent)
     except (RunLimitExceeded, InvalidBatch) as e:
+        _record(runs, _finished(run, "failed", error=f"{type(e).__name__}: {e}"))
         # 同じ入力でやり直しても直らない。
         log.error("session %s: run を打ち切って dead-letter にする: %s", session_id, e)
         for m, _ in good:
             receiver.dead_letter_message(m, reason=type(e).__name__, error_description=str(e))
         return
-    except Exception:
+    except Exception as e:
+        _record(runs, _finished(run, "failed", error=f"{type(e).__name__}: {e}"))
         log.exception("session %s: run が失敗した。abandon して再配信に任せる", session_id)
         for m, _ in good:
             receiver.abandon_message(m)
         time.sleep(FAILURE_BACKOFF_SECONDS)
         return
 
+    _record(
+        runs,
+        _finished(
+            run, "completed", round_trips=result.round_trips, tool_names=list(result.tool_names)
+        ),
+    )
     for m, _ in good:
         receiver.complete_message(m)
     log.info("session %s: run %s の %d 件を complete した", session_id, result.run_id, len(good))
+
+
+def _finished(
+    run: RunRecord, status: Literal["completed", "failed"], **fields: object
+) -> RunRecord:
+    return run.model_copy(update={"status": status, "finished_at": datetime.now(UTC), **fields})
+
+
+def _record(runs: RunLog, run: RunRecord) -> None:
+    """run の記録は診断のためで、書けなくても run は止めない。"""
+    try:
+        runs.record(run)
+    except Exception:
+        log.warning("run %s の記録（%s）を書けなかった", run.id, run.status, exc_info=True)
 
 
 def serve_forever(
     client: ServiceBusClient,
     store: MemoryStore,
     agent: AgentPort,
+    runs: RunLog,
     *,
     run_max_seconds: float,
 ) -> None:
     while True:
         try:
-            serve_one_session(client, store, agent, run_max_seconds=run_max_seconds)
+            serve_one_session(client, store, agent, runs, run_max_seconds=run_max_seconds)
         except ServiceBusError:
             log.exception("Service Bus のエラー。待ってやり直す")
             time.sleep(FAILURE_BACKOFF_SECONDS)
@@ -193,10 +241,11 @@ def main() -> None:
         )
     )
     agent = HostedAgentClient(settings.foundry_project_endpoint, settings.agent_name, credential)
+    runs = Containers(CosmosSettings.from_env(), credential).runs
     run_max_seconds = float(os.environ.get("WORKER_RUN_MAX_SECONDS", "900"))
     log.info("worker 開始 namespace=%s queue=%s", settings.servicebus_fqdn, INBOX_QUEUE)
     with ServiceBusClient(settings.servicebus_fqdn, credential) as client:
-        serve_forever(client, store, agent, run_max_seconds=run_max_seconds)
+        serve_forever(client, store, agent, runs, run_max_seconds=run_max_seconds)
 
 
 if __name__ == "__main__":

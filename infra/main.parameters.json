@@ -16,6 +16,12 @@
     },
     "workerImage": {
       "value": "${SERVICE_WORKER_IMAGE_NAME=mcr.microsoft.com/azuredocs/containerapps-helloworld:latest}"
+    },
+    "ingestImage": {
+      "value": "${SERVICE_INGEST_IMAGE_NAME=mcr.microsoft.com/azuredocs/containerapps-helloworld:latest}"
+    },
+    "triageImage": {
+      "value": "${SERVICE_TRIAGE_IMAGE_NAME=mcr.microsoft.com/azuredocs/containerapps-helloworld:latest}"
     }
   }
 }

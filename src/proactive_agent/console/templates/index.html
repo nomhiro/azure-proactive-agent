@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>運用コンソール</title>
+<style>
+  body { font-family: system-ui, "Yu Gothic UI", sans-serif; margin: 1.5rem; color: #1b1b1b; }
+  h1 { font-size: 1.3rem; } h2 { font-size: 1.05rem; margin-top: 2rem; }
+  table { border-collapse: collapse; width: 100%; font-size: .88rem; }
+  th, td { border-bottom: 1px solid #ddd; padding: .35rem .5rem; text-align: left; vertical-align: top; }
+  th { background: #f3f3f3; }
+  code { font-size: .82rem; }
+  .tag { display: inline-block; padding: 0 .4rem; border-radius: .6rem; font-size: .8rem; }
+  .wake { background: #ffe0b2; } .record { background: #cfe8fc; } .ignore { background: #e0e0e0; }
+  .dedupe { background: #f8d7da; } .ok { color: #1a7f37; } .ng { color: #b3261e; }
+  form { display: inline; } button { cursor: pointer; }
+  .muted { color: #666; }
+</style>
+</head>
+<body>
+<h1>運用コンソール</h1>
+<p class="muted">送り先: <code>{{ ingest_url }}/github</code>（GitHub の webhook と同じ形で、署名して送る）</p>
+
+<h2>イベントを送る</h2>
+<table>
+  <tr><th>雛形</th><th>期待</th><th></th></tr>
+  {% for s in samples %}
+  <tr>
+    <td>{{ s.title }}<br><code>{{ s.event_name }} / {{ s.repo }}</code></td>
+    <td>{{ s.expected }}</td>
+    <td>
+      <form method="post" action="/send"><input type="hidden" name="sample" value="{{ s.key }}"><button>送る</button></form>
+      <form method="post" action="/send"><input type="hidden" name="sample" value="{{ s.key }}"><input type="hidden" name="tamper" value="1"><button>署名を壊して送る</button></form>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+
+<h2>このコンソールが送ったもの</h2>
+<table>
+  <tr><th>時刻（UTC）</th><th>X-GitHub-Delivery</th><th>雛形</th><th>種別</th><th>結果</th><th></th></tr>
+  {% for s in sent %}
+  <tr>
+    <td>{{ s.sent_at.strftime("%H:%M:%S") }}</td>
+    <td><code>{{ s.delivery_id }}</code></td>
+    <td>{{ s.title }}</td>
+    <td>{{ {"send": "送信", "resend": "同じものを再送", "tampered": "署名を壊した"}[s.kind] }}</td>
+    <td class="{{ 'ok' if s.status < 300 else 'ng' }}">{{ s.status }} <code>{{ s.response }}</code></td>
+    <td>{% if s.kind != "tampered" %}<form method="post" action="/resend"><input type="hidden" name="delivery_id" value="{{ s.delivery_id }}"><button>同じものをもう一度送る</button></form>{% endif %}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="6" class="muted">まだ送っていない</td></tr>
+  {% endfor %}
+</table>
+
+<h2>タイムライン（判断ログ）</h2>
+<p class="muted"><a href="/">更新</a>。events に入ってから判断までは数秒から数分（Triage が 0 から起きる時間を含む）。</p>
+<table>
+  <tr><th>イベント</th><th>判断（古い順）</th><th>run</th></tr>
+  {% for r in rows %}
+  <tr>
+    <td><code>{{ r.event_key[:8] }}</code><br>{{ r.event_type }}<br>{{ r.subject or "" }}</td>
+    <td>
+      {% for d in r.decisions %}
+      <div>
+        <span class="tag {{ 'dedupe' if d.decided_by == 'dedupe' else d.decision }}">{{ d.decision }}</span>
+        {{ d.decided_by }}{% if d.rule_id %} / <code>{{ d.rule_id }}</code>{% endif %}
+        / {{ d.project_id }} / {{ d.urgency }} / {{ d.status }} / seq {{ d.sequence_number }}
+        {% if d.probabilities %}<br><span class="muted">確率 {{ d.probabilities }} 確信度 {{ d.confidence }}</span>{% endif %}
+        <br><span class="muted">{{ d.reason }}</span>
+      </div>
+      {% endfor %}
+    </td>
+    <td>
+      {% for run in r.runs %}
+      <div><code>{{ run.id[:8] }}</code> {{ run.status }}{% if run.round_trips is not none %} / 往復 {{ run.round_trips }}{% endif %}{% if run.error %}<br>{{ run.error }}{% endif %}</div>
+      {% else %}-{% endfor %}
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="3" class="muted">判断はまだない</td></tr>
+  {% endfor %}
+</table>
+</body>
+</html>

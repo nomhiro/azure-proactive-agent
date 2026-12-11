@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from fakes import InMemoryStore, ScriptedAgent, make_event
+from fakes import FakeRuns, InMemoryStore, ScriptedAgent, make_event
 from proactive_agent import worker
 from proactive_agent.turns import Final, NeedsTools, ToolCall
 from proactive_agent.worker import PoisonMessage, parse_event
@@ -59,9 +59,11 @@ def no_backoff(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(worker.time, "sleep", lambda _: None)
 
 
-def handle(messages: list[FakeMessage], agent: ScriptedAgent) -> FakeReceiver:
+def handle(
+    messages: list[FakeMessage], agent: ScriptedAgent, runs: FakeRuns | None = None
+) -> FakeReceiver:
     receiver = FakeReceiver()
-    worker._handle(receiver, "demo", messages, InMemoryStore(), agent)
+    worker._handle(receiver, "demo", messages, InMemoryStore(), agent, runs or FakeRuns())
     return receiver
 
 
@@ -98,3 +100,31 @@ def test_unreadable_message_is_dead_lettered_and_the_rest_still_run():
 def test_message_for_another_project_is_dead_lettered():
     receiver = handle([message_for("e1", project="other")], ScriptedAgent([]))
     assert receiver.settled == {"e1": "dead-letter:PoisonMessage"}
+
+
+def test_run_is_recorded_as_started_then_completed_with_its_event_keys():
+    runs = FakeRuns()
+    event = make_event("e1", text="t").model_copy(update={"event_key": "key-1"})
+    message = FakeMessage("e1", [event.model_dump_json().encode()])
+    handle([message], ScriptedAgent([Final("ok", None)]), runs)
+
+    assert runs.statuses == ["started", "completed"]
+    done = runs.history[-1]
+    assert (done.project_id, done.event_ids, done.event_keys) == ("demo", ["e1"], ["key-1"])
+    assert done.round_trips == 0 and done.finished_at is not None
+
+
+def test_failed_run_is_recorded_as_failed_with_the_error():
+    class Failing(ScriptedAgent):
+        def respond(self, conversation_id, input):
+            raise RuntimeError("agent down")
+
+    runs = FakeRuns()
+    handle([message_for("e1")], Failing([]), runs)
+    assert runs.statuses == ["started", "failed"]
+    assert "agent down" in runs.history[-1].error
+
+
+def test_run_still_completes_when_the_record_cannot_be_written():
+    receiver = handle([message_for("e1")], ScriptedAgent([Final("ok", None)]), FakeRuns(fail=True))
+    assert receiver.settled == {"e1": "complete"}

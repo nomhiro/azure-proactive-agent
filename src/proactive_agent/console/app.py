@@ -1,0 +1,217 @@
+"""運用コンソール（ローカル専用、設計書 11章）。
+
+イベント送信と、判断のタイムライン。ブラウザーから操作する画面（HTML）と、同じ操作の JSON の
+口（/api）を持つ。送るときは Key Vault の秘密で署名して、Ingest の公開 URL に POST する。
+これは GitHub が webhook を送るのと同じ経路で、Ingest の署名検証を実際に通る。
+
+Entra ID のサインインと Azure へのデプロイは M2 に入れていない。127.0.0.1 だけで待ち受け、
+操作する人の az login の権限で Key Vault と Cosmos DB を読む。
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Protocol
+from urllib.parse import urlparse
+
+from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.templating import Jinja2Templates
+
+from proactive_agent.console.samples import BY_KEY, SAMPLES
+from proactive_agent.console.timeline import TimelineRow, TimelineSource, build_timeline
+from proactive_agent.gateway import sign
+
+TEMPLATES = Path(__file__).parent / "templates"
+
+
+class Poster(Protocol):
+    def post(self, url: str, body: bytes, headers: dict[str, str]) -> tuple[int, str]: ...
+
+
+@dataclass
+class Sent:
+    """送ったもの。同じものをもう一度送るために、本文を覚えておく。"""
+
+    delivery_id: str
+    sample_key: str
+    title: str
+    kind: str  # send / resend / tampered
+    body: bytes
+    event_name: str
+    status: int
+    response: str
+    sent_at: datetime
+
+
+def broken(signature: str) -> str:
+    """署名の最後の1文字を変える。"""
+    last = signature[-1]
+    return signature[:-1] + ("0" if last != "0" else "1")
+
+
+class Console:
+    """送信の状態（このプロセスが送ったもの）と、その操作。"""
+
+    def __init__(
+        self,
+        ingest_url: str,
+        secret: Callable[[], bytes],
+        poster: Poster,
+        timeline: TimelineSource,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self.ingest_url = ingest_url.rstrip("/")
+        self._secret = secret
+        self._poster = poster
+        self.timeline = timeline
+        self._clock = clock
+        self.sent: list[Sent] = []
+
+    def send(self, sample_key: str, *, tamper: bool = False) -> Sent:
+        sample = BY_KEY[sample_key]
+        body = json.dumps(sample.build(sample.repo), ensure_ascii=False).encode()
+        return self._post(
+            uuid.uuid4().hex[:16],
+            sample.key,
+            sample.title,
+            sample.event_name,
+            body,
+            "tampered" if tamper else "send",
+            tamper,
+        )
+
+    def resend(self, delivery_id: str) -> Sent:
+        """同じ X-GitHub-Delivery と同じ本文を、もう一度送る（GitHub の redelivery と同じ）。"""
+        original = next((s for s in self.sent if s.delivery_id == delivery_id), None)
+        if original is None:
+            raise KeyError(delivery_id)
+        return self._post(
+            delivery_id,
+            original.sample_key,
+            original.title,
+            original.event_name,
+            original.body,
+            "resend",
+            False,
+        )
+
+    def _post(
+        self,
+        delivery_id: str,
+        sample_key: str,
+        title: str,
+        event_name: str,
+        body: bytes,
+        kind: str,
+        tamper: bool,
+    ) -> Sent:
+        signature = sign(self._secret(), body)
+        headers = {
+            "Content-Type": "application/json",
+            "X-GitHub-Event": event_name,
+            "X-GitHub-Delivery": delivery_id,
+            "X-Hub-Signature-256": broken(signature) if tamper else signature,
+            "User-Agent": "GitHub-Hookshot/ops-console",
+        }
+        status, response = self._poster.post(f"{self.ingest_url}/github", body, headers)
+        record = Sent(
+            delivery_id, sample_key, title, kind, body, event_name, status, response, self._clock()
+        )
+        self.sent.append(record)
+        return record
+
+    def rows(self, limit: int = 30) -> list[TimelineRow]:
+        return build_timeline(self.timeline, limit)
+
+
+def _public(s: Sent) -> dict[str, object]:
+    return {
+        "delivery_id": s.delivery_id,
+        "sample": s.sample_key,
+        "kind": s.kind,
+        "status": s.status,
+        "response": s.response,
+    }
+
+
+def create_app(console: Console) -> FastAPI:
+    app = FastAPI(title="proactive-agent ops console", docs_url=None, redoc_url=None)
+    templates = Jinja2Templates(directory=str(TEMPLATES))
+
+    @app.middleware("http")
+    async def same_origin_only(request: Request, call_next):
+        # ブラウザーの別のページから、この画面の POST を呼ばれないようにする。
+        origin = request.headers.get("origin")
+        if (
+            request.method == "POST"
+            and origin
+            and urlparse(origin).netloc != request.headers.get("host")
+        ):
+            return JSONResponse({"error": "別のオリジンからの POST は受けない"}, status_code=403)
+        return await call_next(request)
+
+    @app.get("/")
+    def index(request: Request):
+        return templates.TemplateResponse(
+            request,
+            "index.html",
+            {
+                "samples": SAMPLES,
+                "sent": list(reversed(console.sent)),
+                "rows": console.rows(),
+                "ingest_url": console.ingest_url,
+            },
+        )
+
+    @app.post("/send")
+    def send_form(sample: str = Form(...), tamper: str = Form("")):
+        _known(sample)
+        console.send(sample, tamper=bool(tamper))
+        return RedirectResponse("/", status_code=303)
+
+    @app.post("/resend")
+    def resend_form(delivery_id: str = Form(...)):
+        _resend(delivery_id)
+        return RedirectResponse("/", status_code=303)
+
+    @app.post("/api/send")
+    def api_send(payload: dict):
+        _known(payload.get("sample", ""))
+        return _public(console.send(payload["sample"], tamper=bool(payload.get("tamper"))))
+
+    @app.post("/api/resend")
+    def api_resend(payload: dict):
+        return _public(_resend(payload.get("delivery_id", "")))
+
+    @app.get("/api/timeline")
+    def api_timeline(limit: int = 30):
+        return [
+            {
+                "event_key": r.event_key,
+                "type": r.event_type,
+                "subject": r.subject,
+                "decisions": [d.model_dump(mode="json") for d in r.decisions],
+                "runs": [run.model_dump(mode="json") for run in r.runs],
+            }
+            for r in console.rows(limit)
+        ]
+
+    def _known(sample: str) -> None:
+        if sample not in BY_KEY:
+            raise HTTPException(404, f"雛形 {sample!r} はない")
+
+    def _resend(delivery_id: str) -> Sent:
+        try:
+            return console.resend(delivery_id)
+        except KeyError:
+            raise HTTPException(
+                404, f"{delivery_id} は、このコンソールが送ったものではない"
+            ) from None
+
+    return app
