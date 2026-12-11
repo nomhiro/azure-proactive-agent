@@ -21,6 +21,7 @@ from proactive_agent.gateway import GITHUB_SOURCE
 from proactive_agent.ingest_app import KeyVaultSecret
 from proactive_agent.registry import config_dir_from_env, load_config
 from proactive_agent.store import Containers, RunRecord
+from proactive_agent.timers import Timer
 from proactive_agent.triage import TriageDecision
 
 
@@ -43,6 +44,12 @@ class CosmosTimeline:
 
     def runs_for(self, event_keys: Sequence[str]) -> list[RunRecord]:
         return self._containers.runs.for_event_keys(event_keys) if event_keys else []
+
+    def all_timers(self) -> list[Timer]:
+        return self._containers.timers.all()
+
+    def recent_runs(self, limit: int) -> list[RunRecord]:
+        return self._containers.runs.recent(limit)
 
 
 def main() -> None:

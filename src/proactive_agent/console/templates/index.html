@@ -16,6 +16,7 @@
   .dedupe { background: #f8d7da; } .ok { color: #1a7f37; } .ng { color: #b3261e; }
   form { display: inline; } button { cursor: pointer; }
   .muted { color: #666; }
+  pre.final { white-space: pre-wrap; margin: .3rem 0 0; font: inherit; font-size: .82rem; background: #f7f7f7; padding: .4rem; }
 </style>
 </head>
 <body>
@@ -80,6 +81,40 @@
   </tr>
   {% else %}
   <tr><td colspan="3" class="muted">判断はまだない</td></tr>
+  {% endfor %}
+</table>
+
+<h2>タイマー</h2>
+<p class="muted">schedule は config/schedules.yaml、followup はエージェントが設定したもの。次の回は Service Bus の予約メッセージで、起きたらストアと照らして run になる。</p>
+<table>
+  <tr><th>timer</th><th>種類</th><th>状態</th><th>次の回（UTC）</th><th>最後に起きた回（UTC）</th><th>note</th></tr>
+  {% for t in timers %}
+  <tr>
+    <td><code>{{ t.id }}</code><br>{{ t.project_id }}</td>
+    <td>{{ t.kind }}{% if t.cron %}<br><code>{{ t.cron }}</code> {{ t.timezone }}{% endif %}{% if t.include_pending %}<br>brief{% endif %}</td>
+    <td>{{ t.status }}</td>
+    <td>{{ t.armed_due_at.strftime("%Y-%m-%d %H:%M") if t.armed_due_at else "-" }}</td>
+    <td>{{ t.fired_due_at.strftime("%Y-%m-%d %H:%M") if t.fired_due_at else "-" }}{% if t.fired_at and t.fired_due_at %}<br><span class="muted">worker が受けたのは予定の {{ ((t.fired_at - t.fired_due_at).total_seconds())|round(1) }} 秒後</span>{% endif %}</td>
+    <td>{{ t.note }}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="6" class="muted">タイマーはまだない</td></tr>
+  {% endfor %}
+</table>
+
+<h2>最近の run（最終応答つき）</h2>
+<table>
+  <tr><th>開始（UTC）</th><th>run</th><th>状態</th><th>イベント</th><th>最終応答</th></tr>
+  {% for run in runs %}
+  <tr>
+    <td>{{ run.started_at.strftime("%m-%d %H:%M:%S") }}</td>
+    <td><code>{{ run.id[:8] }}</code><br>{{ run.project_id }}</td>
+    <td>{{ run.status }}{% if run.round_trips is not none %} / 往復 {{ run.round_trips }}{% endif %}{% if run.error %}<br>{{ run.error }}{% endif %}</td>
+    <td>{% for id in run.event_ids %}<code>{{ id[:24] }}</code><br>{% endfor %}{% if run.pending_event_ids %}<span class="muted">保留 {{ run.pending_event_ids|length }} 件</span>{% endif %}</td>
+    <td>{% if run.final_text %}<pre class="final">{{ run.final_text }}</pre>{% else %}-{% endif %}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="5" class="muted">run はまだない</td></tr>
   {% endfor %}
 </table>
 </body>

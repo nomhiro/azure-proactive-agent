@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Protocol
 
 from proactive_agent.store import RunRecord
+from proactive_agent.timers import Timer
 from proactive_agent.triage import TriageDecision
 
 
@@ -15,6 +16,10 @@ class TimelineSource(Protocol):
     def recent_decisions(self, limit: int) -> list[TriageDecision]: ...
 
     def runs_for(self, event_keys: Sequence[str]) -> list[RunRecord]: ...
+
+    def all_timers(self) -> list[Timer]: ...
+
+    def recent_runs(self, limit: int) -> list[RunRecord]: ...
 
 
 @dataclass

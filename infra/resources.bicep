@@ -249,13 +249,18 @@ module cosmos 'br/public:avm/res/document-db/database-account:0.21.2' = {
             paths: ['/event_key']
           }
           {
-            // record の保留イベント（M3 の brief が読む）。
+            // record の保留イベント。worker の brief が読んで既読にする（M3）。
             name: 'pending'
             paths: ['/project_id']
           }
           {
             // worker の run の記録。
             name: 'runs'
+            paths: ['/project_id']
+          }
+          {
+            // Timers（M3）。フォローアップと schedule。起きる回の正本はここで、Service Bus の予約は時計。
+            name: 'timers'
             paths: ['/project_id']
           }
         ]
@@ -479,7 +484,7 @@ module workerApp 'br/public:avm/res/app/container-app:0.23.1' = {
             name: 'AZURE_FOUNDRY_PROJECT_ENDPOINT'
             value: 'https://${foundryAccountName}.services.ai.azure.com/api/projects/${foundryProjectName}'
           }
-          // run の記録（Cosmos DB の runs）
+          // run の記録（runs）と Timers（timers）、brief が読む保留イベント（pending）
           { name: 'AZURE_COSMOS_ENDPOINT', value: cosmos.outputs.endpoint }
           { name: 'AZURE_COSMOS_DATABASE_NAME', value: cosmosDatabaseName }
         ]

@@ -10,6 +10,7 @@ from proactive_agent.console.samples import SAMPLES
 from proactive_agent.console.timeline import build_timeline
 from proactive_agent.gateway import Accepted, Rejected, ingest_github
 from proactive_agent.store import RunRecord
+from proactive_agent.timers import Timer
 from proactive_agent.triage import TriageDecision
 
 SECRET = b"console-test-secret"
@@ -32,14 +33,20 @@ class FakePoster:
 
 
 class FakeTimeline:
-    def __init__(self, decisions=(), runs=()) -> None:
-        self.decisions, self.runs = list(decisions), list(runs)
+    def __init__(self, decisions=(), runs=(), timers=()) -> None:
+        self.decisions, self.runs, self.timers = list(decisions), list(runs), list(timers)
 
     def recent_decisions(self, limit):
         return self.decisions[:limit]
 
     def runs_for(self, event_keys):
         return [r for r in self.runs if set(r.event_keys) & set(event_keys)]
+
+    def all_timers(self):
+        return list(self.timers)
+
+    def recent_runs(self, limit):
+        return sorted(self.runs, key=lambda r: r.started_at, reverse=True)[:limit]
 
 
 def decision(event_key="k1", *, id=None, at=NOW, by="rule", seq=1, **kw) -> TriageDecision:
@@ -147,3 +154,42 @@ def test_timeline_page_renders_decisions_probabilities_and_escapes_external_text
     page = client.get("/").text
     assert "0.9" in page and "model" in page
     assert "<script>alert(1)</script>" not in page
+
+
+def test_page_lists_timers_next_first_and_shows_the_final_text_of_runs_escaped():
+    soon = Timer(
+        id="sched-morning-brief",
+        tenant_id="contoso",
+        project_id="checkout-demo",
+        kind="schedule",
+        note="朝の brief",
+        cron="0 9 * * 1-5",
+        timezone="Asia/Tokyo",
+        include_pending=True,
+        armed_due_at=NOW + timedelta(hours=1),
+        created_by="config",
+        created_at=NOW,
+    )
+    later = soon.model_copy(
+        update={"id": "fu-later", "kind": "followup", "armed_due_at": NOW + timedelta(days=2)}
+    )
+    done = soon.model_copy(update={"id": "fu-done", "kind": "followup", "status": "done"})
+    run = RunRecord(
+        id="run1",
+        project_id="checkout-demo",
+        tenant_id="contoso",
+        event_ids=["sched-morning-brief:abcd"],
+        event_keys=[],
+        status="completed",
+        started_at=NOW,
+        final_text="PR が2件。<script>alert(1)</script>",
+        pending_event_ids=["p1", "p2"],
+    )
+    client, console, _ = make(FakeTimeline(runs=[run], timers=[done, later, soon]))
+
+    assert [t.id for t in console.timers()] == ["sched-morning-brief", "fu-later", "fu-done"]
+    page = client.get("/").text
+    assert "sched-morning-brief" in page and "PR が2件。" in page and "保留 2 件" in page
+    assert "<script>alert(1)</script>" not in page
+    assert [t["id"] for t in client.get("/api/timers").json()][0] == "sched-morning-brief"
+    assert client.get("/api/runs").json()[0]["final_text"].startswith("PR が2件")

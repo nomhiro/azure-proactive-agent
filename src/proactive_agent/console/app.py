@@ -26,6 +26,8 @@ from fastapi.templating import Jinja2Templates
 from proactive_agent.console.samples import BY_KEY, SAMPLES
 from proactive_agent.console.timeline import TimelineRow, TimelineSource, build_timeline
 from proactive_agent.gateway import sign
+from proactive_agent.store import RunRecord
+from proactive_agent.timers import Timer
 
 TEMPLATES = Path(__file__).parent / "templates"
 
@@ -129,6 +131,19 @@ class Console:
     def rows(self, limit: int = 30) -> list[TimelineRow]:
         return build_timeline(self.timeline, limit)
 
+    def timers(self) -> list[Timer]:
+        """active を次に起きる順に、そのあとに終わったものを新しい順に。"""
+        found = self.timeline.all_timers()
+        active = sorted(
+            (t for t in found if t.status == "active"),
+            key=lambda t: (t.armed_due_at is None, t.armed_due_at),
+        )
+        rest = sorted((t for t in found if t.status != "active"), key=lambda t: t.created_at)
+        return active + rest[::-1]
+
+    def recent_runs(self, limit: int = 15) -> list[RunRecord]:
+        return self.timeline.recent_runs(limit)
+
 
 def _public(s: Sent) -> dict[str, object]:
     return {
@@ -165,6 +180,8 @@ def create_app(console: Console) -> FastAPI:
                 "samples": SAMPLES,
                 "sent": list(reversed(console.sent)),
                 "rows": console.rows(),
+                "timers": console.timers(),
+                "runs": console.recent_runs(),
                 "ingest_url": console.ingest_url,
             },
         )
@@ -201,6 +218,14 @@ def create_app(console: Console) -> FastAPI:
             }
             for r in console.rows(limit)
         ]
+
+    @app.get("/api/timers")
+    def api_timers():
+        return [t.model_dump(mode="json") for t in console.timers()]
+
+    @app.get("/api/runs")
+    def api_runs(limit: int = 15):
+        return [r.model_dump(mode="json") for r in console.recent_runs(limit)]
 
     def _known(sample: str) -> None:
         if sample not in BY_KEY:
