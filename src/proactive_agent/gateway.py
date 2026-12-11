@@ -52,7 +52,11 @@ class GatewayEvent(BaseModel):
     @property
     def event_key(self) -> str:
         """source と id から決まる。Service Bus の MessageId と、判断ログのキーになる。"""
-        return hashlib.sha256(f"{self.source}\n{self.id}".encode()).hexdigest()[:32]
+        return event_key_for(self.source, self.id)
+
+
+def event_key_for(source: str, event_id: str) -> str:
+    return hashlib.sha256(f"{source}\n{event_id}".encode()).hexdigest()[:32]
 
 
 class SourceDef(BaseModel):

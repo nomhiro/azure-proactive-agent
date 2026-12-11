@@ -8,6 +8,8 @@ Triage は memory を読むだけで、書かない（Blob には Storage Blob D
 from __future__ import annotations
 
 import argparse
+import base64
+import json
 import logging
 import signal
 import sys
@@ -26,7 +28,7 @@ from proactive_agent.config import (
     configure_logging,
     load_azd_env,
 )
-from proactive_agent.decisions_client import DecisionsClient
+from proactive_agent.decisions_client import TOKEN_SCOPE, DecisionsClient
 from proactive_agent.events import InboxEvent
 from proactive_agent.gateway import GatewayEvent
 from proactive_agent.memory import BlobStore, Memory, MemoryScope
@@ -117,6 +119,20 @@ class ServiceBusInboxSender:
             sender.send_messages(message)
 
 
+def log_token_identity(credential: DefaultAzureCredential, scope: str) -> None:
+    """どの ID で呼んでいるかを、トークンの claim（oid、appid）でログに残す。値は秘密ではない。"""
+    token = credential.get_token(scope).token
+    payload = token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    log.info(
+        "トークンの ID oid=%s appid=%s idtyp=%s aud=%s",
+        claims.get("oid"),
+        claims.get("appid"),
+        claims.get("idtyp"),
+        claims.get("aud"),
+    )
+
+
 def _exit_on_sigterm(signum: int, frame: object) -> None:
     sys.exit(128 + signum)
 
@@ -155,6 +171,7 @@ def main() -> None:
             ),
             charter=charter,
         )
+        log_token_identity(credential, TOKEN_SCOPE)
         log.info(
             "triage 開始 queue=%s ruleset=%s model=%s",
             EVENTS_QUEUE,

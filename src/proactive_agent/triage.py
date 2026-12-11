@@ -290,6 +290,14 @@ def _duplicate_of(
 def _deliver(doc: TriageDecision, event: GatewayEvent, deps: TriageDeps) -> None:
     event_id = inbox_event_id(doc.event_key, doc.project_id)
     summary = summarize(event)
+    if doc.decision != "ignore":
+        log.info(
+            "配信 %s event_key=%s project=%s event_id=%s",
+            doc.decision,
+            doc.event_key,
+            doc.project_id,
+            event_id,
+        )
     if doc.decision == "wake":
         deps.inbox.send(
             InboxEvent(
