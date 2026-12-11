@@ -355,3 +355,13 @@ def test_sync_leaves_agent_followups_alone():
     followup = set_followup(h)
     h.service.sync([])
     assert h.store.get("demo", followup.id).status == "active"
+
+
+def test_cancel_of_a_followup_that_already_fired_is_refused_and_it_still_becomes_done():
+    h = make_timer_harness()
+    timer = h.service.set_followup("t", "demo", NOW + timedelta(hours=1), "確認")
+    admitted = h.service.admit(h.scheduler.arrive())
+    with pytest.raises(TimerError, match="すでに起きている"):
+        h.service.cancel_followup("demo", timer.id)
+    h.service.complete([admitted])
+    assert h.store.only().status == "done"

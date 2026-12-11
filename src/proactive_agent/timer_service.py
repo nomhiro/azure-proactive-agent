@@ -133,6 +133,11 @@ class TimerService:
             raise TimerError(f"フォローアップ {timer_id} はない")
         if timer.status != "active":
             raise TimerError(f"フォローアップ {timer_id} はすでに {timer.status}")
+        if timer.fired_token is not None:
+            # 起きた回の run の中で自分を取り消すと、done のはずが cancelled になる。
+            raise TimerError(
+                f"フォローアップ {timer_id} はすでに起きている（この run の終わりに閉じる）"
+            )
         before, after = self._update(project_id, timer_id, _cancelled)
         self._cancel_quietly(before.armed_sequence_number)
         return after
