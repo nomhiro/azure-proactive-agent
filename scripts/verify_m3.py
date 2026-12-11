@@ -270,6 +270,9 @@ def cmd_brief(env: Env, args: argparse.Namespace) -> None:
 
     directory = temp_schedules_dir(args.cron)
     say(f"仮の schedule（cron {args.cron}）を足して sync する")
+    # 仮の schedule の id は毎回同じ。前の実行の run を数えないよう、
+    # sync の後に始まった run だけを見る。
+    synced_at = datetime.now(UTC)
     env.sync(directory)
     timer_id = f"sched-{TEMP_SCHEDULE_ID}"
     timer = env.timer(timer_id)
@@ -277,7 +280,11 @@ def cmd_brief(env: Env, args: argparse.Namespace) -> None:
     say(f"worker の replica 数（予定中）: {env.worker_replicas()}")
 
     def two_completed() -> list[RunRecord] | None:
-        done = [r for r in env.runs_of(timer_id) if r.status == "completed"]
+        done = [
+            r
+            for r in env.runs_of(timer_id)
+            if r.status == "completed" and r.started_at >= synced_at
+        ]
         return done if len(done) >= 2 else None
 
     runs = wait_for(two_completed, "続けて2回の brief", args.timeout_minutes)

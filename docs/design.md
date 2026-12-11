@@ -1221,6 +1221,8 @@ A の run の中で、エージェントが起きたフォローアップ自身�
 
 **予定の間は worker が 0 replica のまま、期限に起きる。** worker が 0 replica になるのを待ってから、フォローアップ D（約6分後）を予約した（`16-verify-scale.txt`）。予約の間、20 秒おきに `az containerapp replica list` を見た。期限までの15回の観測はすべて 0 replica だった（11:33:15 から 11:38:53）。期限は 11:39:05.96 で、worker が 1 replica になったのは 11:39:41 の観測だった。run `2c147d4f4d445711` は 11:39:32 に始まり（期限の 26.2 秒後、0 からの起動を含む）、11:39:50 に `completed` した。timer は `done`。予定のメッセージは、期限まで KEDA の数に入らず、期限に active になって worker を起こした。
 
+**リードの再確認（2026-12-11）。** `verify_m3.py` の `followup` と `brief` をリードがやり直した（`lead-followup.txt`、`lead-brief-2.txt`）。フォローアップ A は期限 11:48:29 に対して worker が 11:48:31.40 に受け（2.4 秒後）、run `838e239adb5ef180` が `completed`、timer は `done`。B（ツールで取り消し）と C（ストアだけ取り消し）は run にならず、C の予約は届いて捨てられた。brief は、仮の schedule の1回目（予定 11:57:00）の run `faadb3ab3d272a17` が予定の 24.8 秒後に始まり、未読の 6 件（今回送った 3 件と、前の実行の 3 件）を報告して既読にした。2回目（12:00:00）の run `dde6d20bab0af29f` は 3.4 秒後に始まり、保留は 0 件だった。1回目の再実行は、仮の schedule の id が毎回同じため、前の実行の run を数えて予定時刻を待たずに NG を出した。script を「sync の後に始まった run だけを見る」に直した。確認のあと、inbox の予約は本物の brief（2026-12-14 00:00 UTC）の 1 件だけで、dead-letter は 0 件だった。
+
 **テスト。** `uv run pytest` は 271 件が通る（偽の Service Bus と偽の Cosmos DB で、`reconcile` の全分岐、arm の順序と失敗、etag の衝突、取り消しの競合、sync の冪等、brief の既読、ツール、worker の失敗の振り分けを確かめる）。
 
 ### 16.5 設計から変えたところ
