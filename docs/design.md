@@ -14,6 +14,8 @@ v0.6 での変更: M1 の実装と、Azure で確かめた結果を14章に書�
 
 v0.7 での変更（2026-12-12）: M4 の通知と承認の経路を、Teams ボットから専用のチャットアプリに変えた（D5）。Outbox の配信は Change Feed ではなく Service Bus のキューにした（4.8）。M4 の実装と確かめた結果を17章に書いた。
 
+v0.8 での変更（2026-12-12）: M4 の単位 b として、メンバーが使うチャットアプリを作った（17章）。Container Apps 組み込みの認証（Entra ID、クライアントシークレットなし）でサインインし、書き込みは inbox の `member_message` になる。本番の画面はこのチャットアプリで、Teams は `ChannelAdapter` の裏に後から足す（11章）。
+
 ## 1. 目的
 
 エンタープライズの業務で使うプロアクティブなエージェントを、Azure 上に構築するリファレンス実装を作り、GitHub で公開する。あわせて、ユースケースを1つ決めてブログの事例にする。
@@ -87,7 +89,7 @@ flowchart LR
     AUD[(判断ログ)]
   end
 
-  C[チャットアプリ<br/>メンバーの依頼・承認<br/>M4 の単位 b]
+  C[チャットアプリ<br/>メンバーの依頼・承認<br/>M4。17章]
 
   subgraph Core[実行基盤 = 手足<br/>Container Apps]
     SB[(Service Bus キュー<br/>session = プロジェクト<br/>予約メッセージが時計)]
@@ -570,7 +572,7 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 | M1（済。14章） | Inbox、Worker、hosted agent（memory の読み書き、関数呼び出しの往復） | 最初に、関数呼び出しで止めて後から再開できることを確かめる。2件のイベントが1回の run にまとまる。worker を落としてもイベントが再処理される |
 | M2（済。15章） | Event Gateway、Triage、運用コンソール（イベント送信とタイムライン） | 運用コンソールから GitHub の webhook と同じ形の CloudEvent を送ると、ルールで決まるものは決まり、決まらないものはモデルが判断する。GitHub の署名検証が通る。同じイベントを2回送っても1回しか処理されない。判断ログに全件が残る |
 | M3（済。16章） | Timers（Follow-up、Schedule） | 毎朝の brief が届き、保留イベントがまとめて報告される。フォローアップが期限どおりに起きる |
-| M4（済。17章。ユーザーの決定 2026-12-12 で、Teams ボットから専用のチャットアプリに変えた。9章 D5） | Outbox、Dispatcher、チャットの保存先（`chat`）。単位 a。チャットアプリは単位 b | (1) プロジェクトのチャットのチャネルに、エージェントの通知が届く。(2) 同じ話題の続報は、同じスレッドに返る（エージェントが同じ `thread_key` を選ぶかはモデルしだい。17.4）。(3) メンバーがスレッドに書くと、エージェントが同じスレッドに返事する。(4) 配信が一時的に失敗しても（429 相当を N 回注入）、配信の途中で dispatcher が落ちても（配信の直後、`sent` を書く前）、再試行で 1 回だけ届く。429 は外から来ないので、障害を注入して確かめる。受領証により、再配信されたバッチでも同じ通知を 2 回出さないことも、この条件の一部として単体テストで確かめた |
+| M4（済。17章。ユーザーの決定 2026-12-12 で、Teams ボットから専用のチャットアプリに変えた。9章 D5） | Outbox、Dispatcher、チャットの保存先（`chat`）、メンバーが使うチャットアプリ。単位 a と単位 b | (1) プロジェクトのチャットのチャネルに、エージェントの通知が届く。(2) 同じ話題の続報は、同じスレッドに返る（エージェントが同じ `thread_key` を選ぶかはモデルしだい。17.4）。(3) メンバーがスレッドに書くと、エージェントが同じスレッドに返事する。(4) 配信が一時的に失敗しても（429 相当を N 回注入）、配信の途中で dispatcher が落ちても（配信の直後、`sent` を書く前）、再試行で 1 回だけ届く。429 は外から来ないので、障害を注入して確かめる。受領証により、再配信されたバッチでも同じ通知を 2 回出さないことも、この条件の一部として単体テストで確かめた |
 | M5 | 承認の流れ（deferred tool call） | 承認者のロールを持つ人が承認カードを押すと、保留していた操作が1回だけ実行される。ロールのない人が押しても実行されない。運用コンソールからの承認も同じ |
 | M6 | ルールの更新（提案、影の評価、版と切り戻し） | 判断ログを再生して、新しいルールで判断が変わるイベントの一覧が出る。前の版に戻すと判断も戻る |
 | M7 | ユースケース（開発プロジェクトの進行管理）の実装とブログ | デモ用リポジトリで12.1のシナリオがすべて動く。12.7の評価で、Triage とエージェントそれぞれの適合率と再現率を出す |
@@ -617,13 +619,13 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 
 | UI | 役割 | 使う場面 |
 |---|---|---|
-| 専用のチャットアプリ（本番の画面。M4 の単位 b で作る） | エージェントがプロジェクトのスレッドに知らせる。メンバーはスレッドに書いて頼みごとをする。承認の出し方は M5 で決める。Teams は ChannelAdapter の裏に足せる | 本番、ブログのデモ |
+| 専用のチャットアプリ（本番の画面。M4 の単位 b で作った。17章） | エージェントがプロジェクトのスレッドに知らせる。メンバーはスレッドに書いて頼みごとをする。承認の出し方は M5 で決める。Teams は ChannelAdapter の裏に足せる | 本番、ブログのデモ |
 | 運用コンソール（自作の Web 画面） | テスト用のイベントを送る。Triage の判断と確率、run の流れ、outbox、承認待ち、ルールの版を時系列で見る | 開発、デバッグ、ブログの図 |
 | Microsoft 365 Agents Playground（ローカル） | Teams のテナントなしで、ボットの応答と Adaptive Card をブラウザーで試す | 開発中の Teams ボットの確認 |
 
 ### Teams を本番の画面にする理由（2026-12-12 に変更）
 
-**注記（2026-12-12、ユーザーの決定）: 本番の画面は、Teams ではなく専用のチャットアプリにした（9章 D5）。** 以下は、Teams を本番の画面にすると考えていたときの理由で、Teams のアダプターを後から足すときの前提として残す。単位 b で、チャットアプリを作る。
+**注記（2026-12-12、ユーザーの決定）: 本番の画面は、Teams ではなく専用のチャットアプリにした（9章 D5）。** 以下は、Teams を本番の画面にすると考えていたときの理由で、Teams のアダプターを後から足すときの前提として残す。単位 b で、チャットアプリを作った（17章）。サインインは Container Apps 組み込みの認証（Easy Auth）で、このディレクトリでサインインできる人なら全プロジェクトを読み書きできる。ロールは M5。
 
 - チームの仕事はチャネルで動いているので、エージェントもそこに出ていくのが自然である。
 - 承認カード（Adaptive Card）をチャネルに出せる。ボットはカードを押した人の ID を受け取れるので、承認者のロールを持つ人が押したときだけ受け付ける。
@@ -788,6 +790,7 @@ M0 の完了条件は `azd provision` が通ることである（8章）。後�
 | Container Apps 環境 | workload profiles（Consumption）、ログは送信先を Azure Monitor にして、診断設定で Log Analytics に送る | worker 等を載せる先（D7） |
 | Foundry | AIServices アカウント（キー認証無効、プロジェクト管理あり）とプロジェクト。モデル `gpt-6-luna`（GlobalStandard、容量10）をデプロイ | D3 と D9 |
 | Container App（M1） | worker。ingress なし、最小0、最大3、0.25 vCPU、0.5 GiB。KEDA の `azure-servicebus` ルールで inbox の長さを見て起きる（14.3） | D7。手足の実行 |
+| Container App（M4 単位 b） | chat。外部に公開（HTTPS のみ）、最小0、最大2、0.25 vCPU、0.5 GiB、専用の Managed Identity（`id-chat-*`）。Container Apps 組み込みの認証（Entra ID、クライアントシークレットなし）を要求する（17.2）。http のスケールルール（同時 20 リクエスト）で 0 から起きる | チャットアプリ。メンバーの画面と API |
 
 デプロイの種類と容量は `modelSkuName` と `modelCapacity` のパラメーターで変えられる。D3 のとおり、データの所在に要件があるときは `DataZoneStandard` に切り替える。
 
@@ -806,7 +809,9 @@ worker の Managed Identity と、`azd` を実行した人（`principalId`。ロ
 | Foundry（`azd` を実行した人） | Foundry User（`53ca6127-db72-4b80-b1b0-d745d6d5456d`） | 旧名 Azure AI User。名前の変更中なので GUID で指定する。`Cognitive Services OpenAI User` と `Azure AI Developer` は Foundry の用途に使わない |
 | Foundry のプロジェクト（worker） | Foundry Agent Consumer（`eed3b665-ab3a-47b6-8f48-c9382fb1dad6`） | worker は hosted agent を呼ぶだけなので、Foundry User は付けない（M1 で変えた。14.5）。エージェント単位のスコープは Bicep で書けないので、プロジェクトのスコープにした |
 | Application Insights | Monitoring Metrics Publisher | キーでの送信を止めたので、送る側に付ける |
-| Container Registry | AcrPull | worker のみ |
+| Container Registry | AcrPull | worker、ingest、triage、dispatcher、chat（それぞれ自分の ID） |
+| Cosmos DB（chat の ID。M4 単位 b） | Cosmos DB Built-in Data Contributor | アカウントのスコープ（ほかの ID と同じ。15章）。使うのは `chat` だけ |
+| Service Bus の `inbox` キュー（chat の ID。M4 単位 b） | Azure Service Bus Data Sender | キューのスコープ。chat は inbox に送るだけで、受けない |
 
 ### 13.3 資格情報
 
@@ -1284,7 +1289,7 @@ A の run の中で、エージェントが起きたフォローアップ自身�
 
 ## 17. M4 の実装
 
-M4 では、エージェントの投稿を outbox に溜めて配信する Dispatcher と、配信先のチャットの保存先（Cosmos DB の `chat`）を作った。投稿はプロジェクトのスレッド（`thread_key`）に付き、メンバーの書き込みは `member_message` として inbox に入り、エージェントが同じスレッドに返事をする。メンバーが使う専用のチャットアプリ（Entra ID でサインインする Web 画面）は別の単位（b）が作る。ここでは、そのアプリが読む `chat` コンテナーまでを作り、運用コンソールの簡易な表示と `scripts/verify_m4.py` で確かめた。Teams ボットは作らない（ユーザーの決定、2026-12-12。9章 D5）。Teams は、あとで `ChannelAdapter` の裏に足せる形にした。承認の流れ（M5）は含めない。
+M4 では、エージェントの投稿を outbox に溜めて配信する Dispatcher と、配信先のチャットの保存先（Cosmos DB の `chat`）を作った。投稿はプロジェクトのスレッド（`thread_key`）に付き、メンバーの書き込みは `member_message` として inbox に入り、エージェントが同じスレッドに返事をする。メンバーが使う専用のチャットアプリ（Entra ID でサインインする Web 画面）は単位（b）で、17.8 に書く。17.1 から 17.7 は単位（a）で、そのアプリが読む `chat` コンテナーまでを作り、運用コンソールの簡易な表示と `scripts/verify_m4.py` で確かめた。Teams ボットは作らない（ユーザーの決定、2026-12-12。9章 D5）。Teams は、あとで `ChannelAdapter` の裏に足せる形にした。承認の流れ（M5）は含めない。
 
 ### 17.1 作ったもの
 
@@ -1373,7 +1378,7 @@ Ingest と Triage を通る経路（`checkout-demo` に「main の CI が失敗�
 - **レート制限（429）の実機。**注入した一時的な失敗で再試行の動きは確かめたが、本物のチャネルが返す 429 と `Retry-After` は試していない。
 - **dispatcher の同時実行。**最大 2 レプリカにしているが、2 つが同じ `project_id` のセッションを取り合う状況（session は 1 つの受け手が持つ）は、1 つのレプリカでしか動かしていない。
 - **勤務時間外の送信の遅延、`reported.md` との重複排除（4.8 のペース配分）。**M4 に入れていない。
-- **`member_message` を送る側の認証。**単位（b）。ここでは検証スクリプトが inbox に直接送った。
+- **`member_message` を送る側の認証。**単位（b）で作った（17.8）。単位（a）の確認では、検証スクリプトが inbox に直接送った。
 - **0 からの起動の遅れのばらつき。**run の終わりから届くまで 19 秒の 1 回の実測だけ。
 - **`az containerapp update` のあとに古いリビジョンのレプリカが数分生き続けること。**障害の注入の最初の試行（`15a-fault-transient-invalid-old-replica.txt`）では、環境変数を付けた直後に配信が古いレプリカ（障害なし）に取られ、`attempts=1` で終わった。確認では古いリビジョンを `az containerapp revision deactivate` で止めてから行った。本番には関係しない。
 
@@ -1387,6 +1392,102 @@ Ingest と Triage を通る経路（`checkout-demo` に「main の CI が失敗�
 | メッセージの冪等な処理は `message-id` で重複を見分ける | [Message transfers, locks, and settlement](https://learn.microsoft.com/azure/service-bus-messaging/message-transfers-locks-settlement#settling-receive-operations) | 済 |
 | session つきのキューで、abandon したメッセージは最大配信回数まで同じ受け手に戻る | [Message sessions](https://learn.microsoft.com/azure/service-bus-messaging/message-sessions#maximum-delivery-count-in-sessions) | 済 |
 | Teams のレート制限、プロアクティブなメッセージ（将来の Teams アダプターの前提） | 4.8 の出典 | 4.8 のまま |
+
+### 17.8 チャットアプリ（単位 b）
+
+メンバーが使う Web 画面を作った。Entra ID でサインインし、プロジェクトのチャネル（スレッドとメッセージ。エージェントの投稿を含む）を読み、新しいスレッドを始め、返信する。書き込みは `member_message` として inbox に入り、エージェントが同じスレッドに返事する。サインインは Container Apps 組み込みの認証（Easy Auth）に任せ、アプリはサインインした人の ID を、プラットフォームが付ける見出しからだけ読む。M4 の認可は「このディレクトリでサインインできる人なら、全プロジェクトを読み書きできる」だけで、ロール（承認できる人）は M5 で決める。
+
+#### 17.8.1 作ったもの
+
+| 場所 | 役割 |
+|---|---|
+| `src/proactive_agent/chat_app/app.py` | FastAPI のアプリ。サインインした人（`Member`）を `X-MS-CLIENT-PRINCIPAL` の `oid` と `name` から作る。`ChatService`（書き込みの手順）、画面（プロジェクト一覧、チャネル、新しいスレッド、返信）、JSON の口、同じオリジンの確認、CSP |
+| `src/proactive_agent/chat_app/server.py` | 起動（`PROACTIVE_ROLE=chat`）。プロジェクトの一覧は、worker と同じ `config/` の担当割り当てと周期の仕事から作る |
+| `src/proactive_agent/chat_app/templates/`、`static/` | Jinja のテンプレート（自動エスケープ）と、CSS と JS（外部の JS フレームワークなし。数秒ごとに JSON を取り直して、足りないメッセージだけ足す。本文は `textContent` で入れる） |
+| `src/proactive_agent/inbox_scheduler.py`、`chat.py` | `ServiceBusInboxSender`（`MessageId` = `event_id`、`SessionId` = `project_id`）。`CosmosChatStore.get_message` |
+| `config/schedules.yaml` | 確認用の `verify-m4` を、周期のないプロジェクトとして足した |
+| `scripts/setup_chat_auth.py` | Entra のアプリ登録を作る、または整える（冪等。シークレットは作らない）。client ID を azd env の `AZURE_CHAT_CLIENT_ID` に入れる |
+| `infra/resources.bicep`、`azure.yaml` | chat の Container App（外部公開、最小 0）、専用の Managed Identity、`authConfigs`、inbox の Data Sender、Cosmos DB のロール |
+| `scripts/verify_chat.py` | Azure での確認（`edge`、`post`、`retry`、`origin`、`status`）。`az account get-access-token --scope` の bearer で API を呼ぶ |
+| `tests/test_chat_app.py` | 振る舞いの単体テスト（29 件） |
+
+#### 17.8.2 構成とデータの流れ
+
+- **サインイン。**未認証の要求は、アプリに届く前に Easy Auth が止める（`unauthenticatedClientAction: RedirectToLoginPage`）。ブラウザーは `login.microsoftonline.com` へ転送される。クライアントシークレットは持たない。シークレットがないと implicit flow になり、ID トークンだけが返る（Learn。17.8.7）。アプリが要るのは「だれか」だけで、ユーザーとして別の API を呼ばないので足りる。リダイレクト URI は `<チャットアプリの URL>/.auth/login/aad/callback`。
+- **アプリ登録。**単一テナント（`AzureADMyOrg`）。ID トークンの発行を有効にし、アクセストークンの発行は無効にする。スコープ `chat.access` を公開して Azure CLI（`04b07795-8ddb-461a-bbee-02f9e1bf7b46`）を事前承認する。アクセストークンは v2 にする（`requestedAccessTokenVersion = 2`。Easy Auth の issuer が `/v2.0` なので、v1 の issuer のトークンは通らない）。スクリプトで確認する人は `az account get-access-token --scope api://<client ID>/chat.access` の bearer で API を呼ぶ。Easy Auth の `allowedAudiences` に `api://<client ID>` を足してある（client ID 自身は常に許される）。
+- **書き込む人。**`author.id` と `InboxEvent.actor_id` は `X-MS-CLIENT-PRINCIPAL`（Base64 の JSON）の `oid` だけから決め、表示名は `name` クレームから決める。`X-MS-CLIENT-PRINCIPAL-NAME` は UPN（メールの形）になりうるので使わない。`name` がなければ `member-<oid の先頭 8 桁>`。`oid` が GUID の形でなければ 401。リクエストの本文とフォームの `author`、`actor_id` は読まない。
+- **書き込みの手順（`ChatService.post`）。**メッセージ ID は呼び出し側が決める（`cm-<uuid>`。画面はフォームの hidden に入れる）。(1) プロジェクトと ID の形と本文（1 から 4,000 文字）を確かめる。(2) 返信なら、そのスレッドが `chat` にあることを確かめて、その `key` を使う。新しいスレッドなら、`key` は `m-` と ID の uuid の先頭 16 桁（ID から決まるので、再送しても同じスレッドで、孤児のスレッドができない）。(3) `CosmosChatStore.add_message`（なければ作る）。(4) 保存された内容を読み戻し、作者とスレッドが呼び出した人の指定と違えば 409。(5) 保存された内容で `InboxEvent(kind=member_message, event_id = メッセージ ID, actor_id = oid, source="chat")` を inbox へ送る。再送（(3) が作らなかった）でも (5) までやり直す。前回は (3) のあと、(5) の前に落ちたかもしれないため。inbox に送れなければ 503 を返す（同じ ID でもう一度送れる）。
+- **二重を止めるもの。**同じ ID の再送は、chat では「なければ作る」で 1 件のまま。inbox には同じ `MessageId` で何度か届きうるが、inbox の重複検出（窓 1 時間）が 2 通目以降を落とすと考えられる。窓を過ぎた再送は、worker の受領証が run のやり直しを止める（単位 a。17.4）。
+- **画面。**プロジェクト一覧、チャネル（スレッドは最後の書き込みが新しい順に 15 件まで、1 スレッドに最近の 30 件）、新しいスレッドと返信のフォーム。エージェントのメッセージ、自分のメッセージ、他のメンバーのメッセージを、CSS のクラスで色分けする。JS が 5 秒ごとに `/api/projects/<id>/channel` を取り（タブが非表示のときは取らない）、画面にないスレッドとメッセージを足す。JSON には他のメンバーのオブジェクト ID を出さない（自分のメッセージかどうかを示す `mine` だけ）。
+- **別のサイトからの POST。**Origin があり、`Host` と違えば 403（運用コンソールと同じ）。CSP は `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`（インラインのスクリプトと style を許さない）。エージェントとメンバーの文字列は信用せず、Jinja の自動エスケープと `textContent` で入れる。
+- **API。**`GET /api/me`、`GET /api/projects`、`GET /api/projects/<id>/channel`、`POST /api/projects/<id>/messages`（`{message_id, text, thread_id?}`）。`thread_id` を省くと新しいスレッド。
+
+#### 17.8.3 動かし方
+
+17.3 までが済んでいること。
+
+1. `uv run python scripts/setup_chat_auth.py`: アプリ登録とサービスプリンシパルを作り、`AZURE_CHAT_CLIENT_ID` を azd env に入れる。リダイレクト URI は、Container Apps の環境の既定ドメインとアプリ名（`ca-chat-<トークン>`）から決める（provision の前にできる）。
+2. `azd provision --preview`（変更が `rg-proagent-m0` の中だけで、削除や置き換えがないことを見る）、`azd provision`。client ID が空だと Bicep が通らない（認証なしで公開しないため）。初回は仮のイメージ（80 番）で作る。
+3. `azd deploy chat`、そのあと `azd provision` をもう一度。イメージが載ったので、待ち受けのポートを 8080 に直す（ingest と同じ。しないと新しいリビジョンがポートの不一致で動かない）。
+4. 確認: `uv run python scripts/verify_chat.py edge`、`post`、`retry`、`origin`、`status`。
+5. ブラウザーで `AZURE_CHAT_URL`（`azd env get-values`）を開く。サインインに転送される。
+
+#### 17.8.4 確かめたこと
+
+2026-12-11（UTC。日本時間では 12-12 の朝）の夜、Japan East の `rg-proagent-m0` で実施した。時刻は UTC。ログと応答は実行した場所の `m4-evidence`（40 番から 54 番）に保存した。このリポジトリには入れていない。時間はどれも **1 回の観測** で、ばらつきは見ていない。
+
+| 確かめたこと | 結果 | 証拠 |
+|---|---|---|
+| アプリ登録を、このディレクトリのゲスト（個人の Microsoft アカウント）が script で作れる。冪等である | 作れた（Graph REST）。2 回目の実行は「ある」と出して何も増やさない。アプリ登録は 1 件、シークレットなし | `40-setup-chat-auth-1.txt`、`40-setup-chat-auth-2-rerun.txt` |
+| provision の予測と実行 | 作るのは chat の Container App、`authConfigs`、`id-chat-*` など。削除なし、`rg-proagent-m0` の外なし。`azd deploy chat`（ACR での build を含む）は 1 分 7 秒 | `41-provision-preview.txt`、`41-whatif.json`、`42-provision.txt`、`46-deploy-chat.txt` |
+| 未認証の GET `/` | 非ブラウザーの User-Agent では **401**（`WWW-Authenticate: Bearer`）。ブラウザーの User-Agent では、`Accept` が html でも json でも、fetch 風でも **302**（`login.microsoftonline.com/<テナント>/oauth2/v2.0/authorize?response_type=id_token…`）。転送か 401 かは、パスや `Accept` ではなく User-Agent で決まるように見える（Learn の「ネイティブのアプリには 401」の記述と合う。推測） | `44-probe.txt`、`48-edge.txt` |
+| 未認証の API 呼び出しと POST | 401。chat には何も書かれない。無効な bearer は 401。`X-Requested-With: XMLHttpRequest` を付けた未認証の GET は 403（理由は確かめていない） | `44-probe.txt`、`48-edge.txt` |
+| 偽の `X-MS-CLIENT-PRINCIPAL`、`-ID`、`-NAME` を付けた要求 | bearer なしでは 401。正しい bearer ありでは、`/api/me` の ID は偽の値にならない（プラットフォームが上書きまたは削除する。Learn の記述と合う） | `44-probe.txt`（一時的に入れた診断の口で見た。その口は消してある）、`48-edge.txt` |
+| bearer（`az account get-access-token --scope api://<id>/chat.access`）を Easy Auth が検証する | 通った。トークンは `ver` 2.0、`iss` は `login.microsoftonline.com/<テナント>/v2.0`、`aud` は client ID（GUID）。`azure-identity` の `AzureCliCredential` は scope を `--resource` に渡し、このスコープでは `AADSTS500011` になった。`az` を直接呼ぶと通る | `44-probe.txt` |
+| アプリが受け取る見出し | `X-MS-CLIENT-PRINCIPAL`（`auth_typ=aad`）、`-ID`、`-IDP`、`-NAME`。オブジェクト ID のクレームの型は `http://schemas.microsoft.com/identity/claims/objectidentifier`（長い URI）、表示名は `name`。`Host` は公開の FQDN、`X-Forwarded-Proto` は `https`、bearer の呼び出しに `Origin` はない | `44-probe.txt` |
+| プロジェクト一覧と本人 | `verify-m4` と `checkout-demo`。`/api/me` の ID は、サインインしている本人と一致 | `49-post.txt` |
+| 新しいスレッドを始める（本文に偽の `author`、`actor_id` を入れ、偽の `X-MS-CLIENT-PRINCIPAL-ID` も付ける） | 200、`created=true`。chat のメッセージは `author.kind=member`、`author.id` は本人の `oid` と一致、`author.name` は偽の名前ではない。偽の author と actor は無視された。inbox のイベントは、worker が run として受けた（run の `event_ids` にそのメッセージ ID） | `49-post.txt` |
+| エージェントが同じスレッドに返事する（新しいスレッド。worker と dispatcher が 0 から） | 書き込みは 1.6 秒で 200（chat は未認証の GET で起きていた）。run は書き込みの約 31 秒後に始まり（worker の起動）、15 秒で完了（`post_message` 1 回）。dispatcher も 0 から起きて、`sent_at` は書き込みの約 69 秒後。JSON の口で見えたのは約 73 秒後（確認 script の待ちの粒度を含む）。`attempts=1`。返事は同じ `thread_key`（`m-…`） | `49-post.txt` |
+| エージェントが始めたスレッド（`ci-checkout-web-main`）への返信 | 200。chat の作者は本人。run は約 16 秒で完了、`sent_at` は書き込みの約 18 秒後、JSON の口で見えたのは 22 秒後（worker と dispatcher は起きていた）。返事は同じスレッド `ci-checkout-web-main` | `50-reply-agent-thread.txt` |
+| 同じ `message_id` の再送 | 3 回送って 200、`created` は `true`、`false`、`false`（約 2 秒の間）。chat のメンバーのメッセージは 1 件、この `event_id` の run は 1 回、エージェントの返事は 1 件（179 秒観察）。2 通目以降の inbox への送信を止めたのは、inbox の重複検出（同じ `MessageId`、窓 1 時間）と考えられる（推測。run が 1 回で、返事も 1 件）。受領証が止める経路は、単位 a で、別の `MessageId` で送り直して Azure で確かめてある（17.4） | `52-retry.txt` |
+| 同じオリジンと別のオリジンの POST（フォーム。bearer 付き） | 同じオリジン（`Origin` = 公開の URL）は 303。別のオリジンは 403。`Host` が公開の FQDN と一致することも、この POST で確かめた | `51-origin.txt` |
+| 画面の配信 | `/`、`/p/verify-m4`、`/static/chat.js`、`/static/chat.css` が 200、CSP 付き。`/p/<知らないプロジェクト>` は 404。`/p/verify-m4` に、スレッド 7 件、エージェントのメッセージ 12 件、メンバーのメッセージ 6 件が出た | `54-pages.txt` |
+| コールドスタート | 0 replica のチャットに、未認証の GET を 1 回送ったところ、401 が返るまで **45 秒**（replica の起動を待つ。Easy Auth は replica の中で動くので、認証されない要求でも起こす）。worker と dispatcher の起動は上の行のとおり | `48-edge-cold-note.txt`、`49-post.txt` |
+| 後始末 | 確認が終わって、chat、worker、dispatcher が 0 replica に戻る（最後の要求の約 12 分後に 3 つとも 0。worker と dispatcher は約 7 分後には 0 で、chat が最後だった） | `53-status-final.txt` |
+
+単体テスト（`tests/test_chat_app.py`。全体で 371 件が通る）で確かめたこと。(1) `author.id` と `actor_id` は、リクエストの本文やフォームではなく、プラットフォームの見出しの `oid` から決まる。偽の `-ID`、`-NAME` 見出しは使われない。(2) 見出しがない、Base64 でない、`oid` が GUID でないときは 401 で、何も書かれない。(3) 同じ `message_id` の再送は chat に 1 件で、inbox へは同じ `event_id` で届く。inbox への送信が失敗した（503）あとの再送は、保存された本文を送る。別の人が使った `message_id` は 409。(4) 新しいスレッドの `key` は ID から決まる。(5) 返信は既存のスレッドの `key` を使い、スレッドや ID が不正なら何も書かない。(6) エージェントとメンバーの文字列（`<script>` など）は、ページに出るときエスケープされる。(7) 別のオリジンの POST は 403、CSP にインラインを許す記述がない。(8) プロジェクト一覧が `checkout-demo` と `verify-m4` を含む。
+
+#### 17.8.5 設計から変えたところ
+
+- **（k）アプリ登録は Bicep ではなく script にした。**Graph の Bicep 拡張は、個人の Microsoft アカウントの権限ではサービスプリンシパルをデプロイできない（Learn。17.8.7）。このディレクトリの開発者は個人アカウントのゲストなので、冪等な script（Graph REST）で作り、client ID を azd env の値として Bicep に渡す。Bicep は client ID が空のままでは通らない（`@minLength(36)`）ので、認証なしでは公開できない。
+- **（l）確認用の bearer は `az account get-access-token --scope` で取る。**`azure-identity` の `AzureCliCredential` では、このスコープのトークンを取れなかった（17.8.4）。
+- **（m）未認証の API 呼び出しは、設定を足さずに 401 になる。**`authConfigs` は `RedirectToLoginPage` のままで、ブラウザーの User-Agent だけが転送される（`excludedPaths` は使わない。除外した経路に認証が掛からなくなるため）。ブラウザーの `fetch`（画面の自動更新）は、サインインが切れると 302 になるので、JS は `redirect: "error"` で失敗を検知して、再読み込みを促す。
+- **（n）`jinja2` と `python-multipart` をイメージに入る依存に移した。**運用コンソール用の `console` グループに置いていたが、このグループはイメージに入らない（Dockerfile）ので、チャットアプリが動かない。`console` グループを消した。
+- **（o）プロジェクトの一覧は `config/` から作る。**確認用の `verify-m4` は担当割り当てにないので、周期のないプロジェクトとして `config/schedules.yaml` に置いた。
+- **（p）新しいスレッドの `key` は、サーバーが乱数で決めず、メッセージ ID から決める。**乱数だと、再送のたびに別のスレッドができ、孤児のスレッドと誤った `thread_key` の inbox イベントが残る。
+- **（q）JSON の口は毎回、チャネル全体（最大 15 スレッド、各 30 件）を返す。**差分の取得は作らなかった。5 秒ごとにサーバーレスの Cosmos DB を読むので、画面を開いている間、chat アプリは眠らない。
+
+#### 17.8.6 まだ確かめていないこと
+
+- **ブラウザーでの対話のサインインと画面の操作。**この確認はスクリプトだけで、実在のブラウザーで画面を開いていない。ID トークンの発行を有効にし、リダイレクト URI を `AZURE_CHAT_URL` + `/.auth/login/aad/callback` にしてあり、未認証のブラウザーが `login.microsoftonline.com` に転送されることまでは確かめた。サインインしたあとの画面の見た目、JS の自動更新、フォームの送信は、ブラウザーで見ていない（CSS と JS が配信されること、ページに必要な要素が出ることは確かめた）。
+- **シークレットなし（implicit flow）での、ブラウザーのサインイン完了。**Learn の記述（ID トークンだけが返る）に合わせたが、実際のサインインでは確かめていない。
+- **ゲスト以外のメンバー（組織のメンバー）のサインイン、複数の人の同時の書き込み。**確認した人はゲスト 1 人。
+- **セッションの有効期限が切れたときの画面の動き。**JS が失敗を検知する作りだが、実際に切れた状態は見ていない。
+- **未認証の要求が chat を起こす。**認証が replica の中で動くので、インターネットからの未認証の要求でも 0 から起きる（45 秒、課金）。上限は `maxReplicas = 2` と http のスケールルール（同時 20 リクエスト）。API Management や WAF などの手前の防御は M4 に入れていない。
+- **`X-Requested-With: XMLHttpRequest` を付けた未認証の GET が 403 になる理由。**
+- **inbox の重複検出が 2 通目以降を落としたことの直接の証拠。**run が 1 回だったことからの推測。Service Bus 側の計測値は見ていない。
+- **Teams のアダプターの経路と、ロール（M5）。**作っていない。
+
+#### 17.8.7 出典
+
+| 確かめたこと | 出典 | 結果 |
+|---|---|---|
+| クライアントシークレットを設定しないときは implicit flow で、ID トークンだけが返る。既存の登録を使う手順（リダイレクト URI、ID トークンの発行） | [Enable authentication and authorization in Azure Container Apps with Microsoft Entra ID（Option 2）](https://learn.microsoft.com/azure/container-apps/authentication-entra) | 手順どおりに設定した（サインインの完了は未確認） |
+| 外部の要求は、`X-MS-CLIENT-PRINCIPAL-*` の見出しを付けられない。認証が必要な要求の扱い（転送、401）、HTTPS のみ | [Authentication and authorization in Azure Container Apps](https://learn.microsoft.com/azure/container-apps/authentication) | 合った（偽の見出しは届かなかった） |
+| `X-MS-CLIENT-PRINCIPAL` は Base64 の JSON で、クレームの型は既定の対応づけで変わりうる | [Work with user identities in Azure App Service authentication](https://learn.microsoft.com/azure/app-service/configure-authentication-user-identities)（Container Apps は同じ認証の仕組み） | 合った（`oid` は長い URI の型、`name` はそのまま） |
+| 組み込みの認証で `Authorization: Bearer <トークン>` を検証する | [Troubleshoot MCP servers on Azure Container Apps（Authentication）](https://learn.microsoft.com/azure/container-apps/mcp-troubleshooting#authentication) | 合った（v2 のトークンが通る） |
+| `authConfigs` の設定（`globalValidation`、`identityProviders.azureActiveDirectory`、`allowedAudiences`） | [Microsoft.App containerApps/authConfigs](https://learn.microsoft.com/azure/templates/microsoft.app/containerapps/authconfigs) | Bicep で通った |
+| Graph の Bicep 拡張は、個人の Microsoft アカウントでは、サービスプリンシパルのデプロイが「Not supported」。アプリケーションのパスワード（シークレット）も Bicep では作れない | [Microsoft.Graph servicePrincipals](https://learn.microsoft.com/graph/templates/bicep/reference/serviceprincipals?view=graph-bicep-1.0#permissions)、[Microsoft.Graph applications](https://learn.microsoft.com/graph/templates/bicep/reference/applications?view=graph-bicep-1.0#permissions)、[制限](https://learn.microsoft.com/graph/templates/bicep/limitations) | 個人アカウントのゲストなので script にした |
 
 ## 参考
 

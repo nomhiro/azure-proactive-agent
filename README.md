@@ -2,7 +2,7 @@
 
 エンタープライズの業務で使う、プロアクティブ（always-on）なエージェントを Azure 上に構築するリファレンス実装です。人が話しかけなくても、イベントや時刻をきっかけに自分で起きて仕事をし、人の判断が必要なときだけ知らせてきます。設計は Anthropic の「Building always-on agents」の5要素（inbox、timers、memory、permissions、outbox）を下敷きにしており、言語は Python、モデルは Microsoft Foundry の GPT 系を使います。設計の全体は [docs/design.md](docs/design.md) にあります。
 
-現在は M3 まで進んでいます。GitHub の webhook を受けて署名を検証する Ingest（Container Apps）、ルールとモデル（Foundry の Decisions API）でイベントの行き先を決める Triage、イベントを送って判断を見る運用コンソール（ローカル）を足しました。判断された起こすイベントは、M1 の inbox、worker、hosted agent の run にそのまま流れます。M3 では Timers を足しました。朝の brief（`config/schedules.yaml`）と、エージェント自身が設定するフォローアップが、Service Bus の予約メッセージで期限に起きます。M4 では Outbox と Dispatcher、チャットの保存先を足しました。エージェントの通知は outbox に溜まり、dispatcher がプロジェクトのチャットのスレッドに配信し、メンバーの書き込みにはエージェントが同じスレッドで返事します。メンバーが使うチャットアプリは次の単位で作ります（Teams ボットは作らず、チャット以外のチャネルとして後から足せる形にしました）。
+現在は M3 まで進んでいます。GitHub の webhook を受けて署名を検証する Ingest（Container Apps）、ルールとモデル（Foundry の Decisions API）でイベントの行き先を決める Triage、イベントを送って判断を見る運用コンソール（ローカル）を足しました。判断された起こすイベントは、M1 の inbox、worker、hosted agent の run にそのまま流れます。M3 では Timers を足しました。朝の brief（`config/schedules.yaml`）と、エージェント自身が設定するフォローアップが、Service Bus の予約メッセージで期限に起きます。M4 では Outbox と Dispatcher、チャットの保存先を足しました。エージェントの通知は outbox に溜まり、dispatcher がプロジェクトのチャットのスレッドに配信し、メンバーの書き込みにはエージェントが同じスレッドで返事します。メンバーが使うチャットアプリ（Entra ID でサインインする Web 画面）も足しました（Teams ボットは作らず、チャット以外のチャネルとして後から足せる形にしました）。
 
 ## 必要なもの
 
@@ -114,6 +114,28 @@ uv run python scripts/seed_memory.py
 ```
 
 完了条件の確認は `uv run python scripts/verify_m4.py wake`（起こすイベントで、通知がチャットのスレッドに届くこと）、`related`（続報が同じスレッドに返るか）、`reply`（メンバーの書き込みにエージェントが同じスレッドで返事すること）、`dispatch`（合成した outbox の行を dispatcher に配信させる。dispatcher の環境変数 `DISPATCH_FAULTS` に `transient=2` や `crash_after_deliver=1` を付けると、再試行と、落ちたあとの再配信が1件で済むことを確かめられる）で行います。`DISPATCH_FAULTS` は確認のための障害の注入で、既定は無効です。確認のあとは必ず外してください。運用コンソールには、outbox の状態とチャットのスレッドが出ます。
+
+## メンバーが使うチャットアプリ（M4）
+
+プロジェクトのメンバーが、エージェントと同じチャネルで話す Web 画面です。Container Apps 組み込みの認証（Easy Auth）で Entra ID にサインインし、プロジェクトのスレッドを読み、新しいスレッドを始め、返信します。書き込みは inbox に `member_message` として入り、エージェントが同じスレッドに返事します。ディレクトリにサインインできる人は、全プロジェクトを読み書きできます（ロールは M5）。
+
+```bash
+# 1. Entra のアプリ登録を作る（冪等。クライアントシークレットは作らない。個人アカウントでは Graph の Bicep が使えないため script）
+uv run python scripts/setup_chat_auth.py
+
+# 2. chat の Container App を足す（アプリ登録の client ID が AZURE_CHAT_CLIENT_ID に入っていないと通らない）
+azd provision --preview && azd provision
+azd deploy chat
+azd provision        # 初回だけ。イメージを載せたあとで、待ち受けのポートを 8080 に直す（ingest と同じ）
+
+# 3. 確認（az login した本人の bearer トークンで API を呼ぶ）
+uv run python scripts/verify_chat.py edge     # 未認証の扱い、偽の見出し
+uv run python scripts/verify_chat.py post     # 新しいスレッドと返信、エージェントの返事
+uv run python scripts/verify_chat.py retry    # 同じ message_id の再送が二重にならないこと
+uv run python scripts/verify_chat.py origin   # 別のオリジンからの POST を断ること
+```
+
+URL は `azd env get-values` の `AZURE_CHAT_URL` です。ブラウザーで開くとサインインに転送されます。構成と確かめた結果は [docs/design.md の17章](docs/design.md) にあります。
 
 ## ローカルでの開発
 
