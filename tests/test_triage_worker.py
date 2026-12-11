@@ -4,6 +4,7 @@ import pytest
 
 from fakes import github_event, make_harness
 from proactive_agent import triage_worker
+from proactive_agent.ingest_app import events_message_id
 from proactive_agent.triage_worker import PoisonMessage, handle_message, parse_event
 
 
@@ -36,7 +37,9 @@ def no_backoff(monkeypatch: pytest.MonkeyPatch):
 
 def message_for(sample: str, seq: int = 1, **kwargs) -> FakeMessage:
     event = github_event(sample, **kwargs)
-    return FakeMessage(event.event_key, [event.model_dump_json(exclude_none=True).encode()], seq)
+    return FakeMessage(
+        events_message_id(event.event_key), [event.model_dump_json(exclude_none=True).encode()], seq
+    )
 
 
 def test_decided_event_is_completed_and_its_decision_is_logged():
@@ -69,7 +72,14 @@ def test_unreadable_body_is_dead_lettered(body):
     assert receiver.settled == {"m": "dead-letter:PoisonMessage"}
 
 
-def test_message_id_that_is_not_the_event_key_is_poison():
+def test_message_id_that_does_not_start_with_the_event_key_is_poison():
     event = github_event("push")
     with pytest.raises(PoisonMessage):
         parse_event(event.model_dump_json().encode(), "someone-elses-id")
+
+
+def test_message_id_from_ingest_is_accepted():
+    event = github_event("push")
+    assert (
+        parse_event(event.model_dump_json().encode(), events_message_id(event.event_key)) == event
+    )

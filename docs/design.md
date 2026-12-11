@@ -151,7 +151,7 @@ flowchart LR
 | 正規化 | Ingest Function が CloudEvents に変換し、ソース登録簿にあるスキーマで検証する。登録されていない送り元や、形式の合わないイベントはここで拒否する | 設計 |
 | 大きなペイロード | 一定の大きさを超える `data` は Blob に置き、キューには参照だけを入れる（claim check） | 設計 |
 | 受け付けたら即応答 | Ingest は検証してキューに入れたら 202 を返す。重い処理はしない | 設計 |
-| 重複 | キューのメッセージ ID を `source` と `id` から決定的に作り、Service Bus の重複検出を有効にする。重複検出の窓は既定10分、最長7日で、窓の外の重複は Triage でも除く | 抜粋 |
+| 重複 | 重複の判定は Triage の判断ログだけが持つ（M2 で変えた。15.5）。events の `MessageId` は受け付けるたびに変え、Service Bus の重複検出は SDK の送信の再試行による二重送信だけを弾く。`MessageId` を `source` と `id` から決定的に作ると、窓の中の重複を Service Bus が黙って捨て、判断ログに残らない | 済（15章） |
 
 **ソース登録簿**には、送り元ごとに次の情報を持つ。送り元 ID、担当部署、認証方式、受け付ける `type` とスキーマ、信頼度（社内か外部か）、既定のルーティング先である。新しい送り元をつなぐときは、登録簿に1行足せば済むようにする。
 
@@ -191,7 +191,7 @@ flowchart TD
 2. **ルール**: 決まった条件で判断できるものはモデルに聞かない。「重大度が Sev0 なら必ず起こす」「情報レベルは捨てる」「同じアラートが5分以内に続いたら1件にまとめる（アラートの嵐を抑える）」のような規則を、担当割り当てやソース登録簿に持たせる。
 3. **モデルによる判断**: ルールで決まらないものだけ、gpt-6-luna の Decisions API に判断させる（D9）。Decisions API は文章を生成せず、決まった選択肢ごとの確率を返す専用のエンドポイント（`/openai/v1/decisions`）である。入力はイベントの要約と、宛先プロジェクトの `charter.md` の要点（読み取り専用）に限る。出力は `wake`、`record`、`ignore` のそれぞれの確率と、緊急度の段階だけである。いちばん高い確率がしきい値に届かないとき、またはモデルが回答を拒否したときは `record` にする。
 
-**M2 の実装（15章）。** 判断は `decided`（判断を判断ログに保存した）と `delivered`（inbox への送信、または保留への書き込みが済んだ）の2つの状態を通る。判断を先に保存するので、そのあいだで落ちても、再配信されたメッセージは保存した判断で配信からやり直し、モデルは呼び直さない。重複は、判断ログの `id`（`event_key:project_id`）で見つける。同じ id の判断が `delivered` で、events のメッセージの sequence number が同じなら再配信なので何も足さない。sequence number が違えば、窓の外で届き直した同じイベントなので、`decided_by: dedupe` の判断を別の id（末尾に `:dup:<sequence number>`）で足して配信しない。窓の内側の重複は Service Bus が捨てるので、判断ログには残らない。ルールは `config/rules.yaml`（Git の YAML）に置き、版はその正規化した内容の SHA-256 の先頭12桁である。
+**M2 の実装（15章）。** 判断は `decided`（判断を判断ログに保存した）と `delivered`（inbox への送信、または保留への書き込みが済んだ）の2つの状態を通る。判断を先に保存するので、そのあいだで落ちても、再配信されたメッセージは保存した判断で配信からやり直し、モデルは呼び直さない。重複は、判断ログの `id`（`event_key:project_id`）で見つける。同じ id の判断が `delivered` で、events のメッセージの sequence number が同じなら再配信なので何も足さない。sequence number が違えば、窓の外で届き直した同じイベントなので、`decided_by: dedupe` の判断を別の id（末尾に `:dup:<sequence number>`）で足して配信しない。重複は窓の内側でも外側でも Triage に届き、同じ形で判断ログに残る（events の `MessageId` は受け付けるたびに変える）。ルールは `config/rules.yaml`（Git の YAML）に置き、版はその正規化した内容の SHA-256 の先頭12桁である。
 
 #### 3つの行き先
 
@@ -1019,7 +1019,7 @@ M2 では、GitHub の webhook と同じ形のイベントを、署名の検証�
 | 場所 | 役割 |
 |---|---|
 | `src/proactive_agent/gateway.py` | GatewayEvent（CloudEvents 1.0）、ソース登録簿、GitHub の署名検証と変換（`ingest_github`）、要約（`summarize`） |
-| `src/proactive_agent/ingest_app.py` | Ingest の FastAPI アプリ。`POST /github`、`GET /healthz`。鍵は Key Vault（TTL つきのキャッシュ）。events への送信は `MessageId = event_key` |
+| `src/proactive_agent/ingest_app.py` | Ingest の FastAPI アプリ。`POST /github`、`GET /healthz`。鍵は Key Vault（TTL つきのキャッシュ）。events への送信の `MessageId` は `event_key.<受け付けごとの乱数>` |
 | `src/proactive_agent/rules.py`、`registry.py` | ルールの型と評価（組織、プロジェクトの順、最初に当たったもの）、`config/` の読み込みと検証、ルール集合の版 |
 | `src/proactive_agent/triage.py` | 判断の状態遷移（`decided`、`delivered`）、重複の判定、モデルの結果の扱い |
 | `src/proactive_agent/decisions_client.py` | Decisions API のクライアント（選択の質問とスコアの質問、429 と 5xx は3回まで再試行） |
@@ -1038,8 +1038,8 @@ M2 では、GitHub の webhook と同じ形のイベントを、署名の検証�
 | 項目 | 内容 |
 |---|---|
 | GatewayEvent | CloudEvents 1.0 の必須項目 `specversion: "1.0"` を持つ。`source`（`github`）、`id`（`X-GitHub-Delivery`）、`type`（`com.github.<イベント名>.<action>`）、`subject`（`owner/repo#番号`）、`time`、`data`（GitHub のペイロード）。未知の項目は拒否する |
-| event_key | `sha256(source + "\n" + id)` の先頭32桁。events の `MessageId`、判断ログのパーティションキー |
-| events のメッセージ | `content_type: application/cloudevents+json`、`MessageId = event_key`。キューは重複検出あり（10分、既定）、セッションなし |
+| event_key | `sha256(source + "\n" + id)` の先頭32桁。events の `MessageId` の先頭、判断ログのパーティションキー |
+| events のメッセージ | `content_type: application/cloudevents+json`、`MessageId = event_key.<受け付けごとの乱数>`（Triage は先頭が event_key であることを確かめる）。キューは重複検出あり（10分、既定）、セッションなし。重複検出が弾くのは SDK の再試行による二重送信だけ |
 | TriageDecision | `id = {event_key}:{project_id}`。`status`（`decided`、`delivered`）、`decision`（`wake`、`record`、`ignore`）、`decided_by`（`rule`、`model`、`dedupe`）、`rule_id`、`ruleset_version`、`probabilities`（モデルが返した値そのまま）、`confidence`、`sequence_number`（events のメッセージの sequence number）。パーティションキーは `/event_key` |
 | 重複の扱い | 同じ `id` の判断が `delivered` で、sequence number も同じなら再配信（何も足さない）。sequence number が違えば窓の外で届き直したイベントなので、`id = {event_key}:{project_id}:dup:{sequence_number}`、`decided_by: dedupe` の判断を足し、配信しない |
 | 担当がないイベント | `project_id = "(none)"`、`decided_by: rule`、`rule_id: routing:no-assignment`、`ignore` として判断ログに残す |
@@ -1087,11 +1087,13 @@ Ingest の Container App は、最小 0、最大 2、HTTP の同時リクエス�
 
 **署名（完了条件2）。** 正しい署名のイベントは 202 で通った。署名を壊して送ったものは 401（`{"error":"署名が合わない"}`）で、Ingest のログに `WARNING ... status=401` が出て、events には入らなかった。GitHub の公式のテストベクトル（秘密 `It's a Secret to Everybody`、本文 `Hello, World!`）は `tests/test_gateway.py` で通る。
 
-**同じイベントを2回送る（完了条件3）。** 窓の内側（10分以内）では、`ci-failed` と `untriaged-bug` を `/api/resend` で再送した。どちらも Ingest は 202 を返し（Ingest のログに同じ `delivery` の 202 が2回。`ingest-console-la.txt`）、判断ログのドキュメントは1つ、inbox のメッセージは1つ（worker が受信した `message_id` は5件で、重複なし。`worker-console-la.txt`）、run は1回だった。Service Bus が2回目を捨てたので、Triage には届かない。
+**同じイベントを2回送る（完了条件3）。** 窓の内側（10分以内）では、`ci-failed` と `untriaged-bug` を `/api/resend` で再送した。どちらも Ingest は 202 を返し（Ingest のログに同じ `delivery` の 202 が2回。`ingest-console-la.txt`）、判断ログのドキュメントは1つ、inbox のメッセージは1つ（worker が受信した `message_id` は5件で、重複なし。`worker-console-la.txt`）、run は1回だった。このときは events の `MessageId = event_key` だったので、Service Bus が2回目を捨て、Triage には届かなかった（判断ログに行がない）。これを受けて `MessageId` を受け付けごとに変えた（15.5）。変えたあとの確認は下の「リードの再確認」に書いた。
 
 窓の外では、`batch` の 12 分 31 秒後（750 秒後）に、`ci-failed`、`untriaged-bug`、`pr-opened` を同じ `delivery` のまま再送した（`e2e-4-late.txt`）。3つとも Ingest は 202 を返し、events は窓の外なので別のメッセージとして受け付けた。Triage は既存の判断（`delivered`、`sequence_number` が違う）を見つけて、`decided_by: dedupe` の判断を別の id で足した（`c78df265...:checkout-demo:dup:12`、`2d3e22b7...:checkout-demo:dup:13`、`91e2e66...:checkout-demo:dup:14`。いずれも `ignore`、`delivered`）。元の判断は変わらず、run は1件のまま、inbox は空のままだった（`e2e-5-report-after-late.txt`）。worker が受信したメッセージも5件のままである（`worker-console-la3.txt`）。Triage のログにも `decision=ignore by=dedupe` の行が出ている（`triage-console-la3.txt`）。モデルは呼び直していない（`untriaged-bug` の `dup:13` に `probabilities` がない）。events の `sequence_number` は、判断の 1 から 9 のあとが 12、13、14 で、10 と 11 が判断ログにない。窓の内側で捨てられた2つの再送が使った番号とみられるが、確かめていない。
 
-**判断ログ（完了条件4）。** 満たしたのは、Triage に届いたすべてのイベントについてである。9つの判断がすべて `delivered`（`sequence_number` 1 から 9）で残り、窓の外の重複は `dedupe` の判断として残った（上の 12 分後の再送）。**満たしていないのは、窓の内側で捨てられた重複である。** Service Bus が Triage に渡す前に捨てるので、判断ログに行がない。証拠は Ingest のログの 202 が2回あることと、判断、inbox のメッセージ、run が1つずつであることだけで、「捨てた」という記録そのものはない（15.6）。
+**判断ログ（完了条件4）。** 満たしたのは、Triage に届いたすべてのイベントについてである。9つの判断がすべて `delivered`（`sequence_number` 1 から 9）で残り、窓の外の重複は `dedupe` の判断として残った（上の 12 分後の再送）。最初の実装では、窓の内側の重複を Service Bus が Triage に渡す前に捨て、判断ログに行が残らなかった。events の `MessageId` を受け付けごとに変えて解消した（次の段落）。
+
+**リードの再確認（2026-12-11、`MessageId` を変えたあと）。** Ingest と Triage をデプロイし直し、`verify_m2.py batch` で9つの雛形、署名を壊した1件（401）、窓の内側の再送2件を送った（`lead-batch.txt`、`lead-report.txt`）。ルールが7つを決め、モデルが2つを決めた（`untriaged-bug` は wake 0.82 / record 0.15 / ignore 0.03、confidence 0.73。`issue-comment` は wake 0.75、confidence 0.63）。窓の内側の再送は、今度は Triage に届き、`…:dup:24`（`ci-failed`）と `…:dup:25`（`untriaged-bug`）が `decided_by: dedupe` で残った。元の判断は1つずつ、wake の5件は1回の run（`667642e0319efac9`、completed）にまとまった。これで、窓の内側と外側の両方の重複が判断ログに残る。
 
 **起こしたものが run になった。** wake の5つ（ci-failed、p0-issue、dependabot-critical、モデルが決めた untriaged-bug と issue-comment）は同じプロジェクトの session に入り、worker の1回の run にまとまった（worker のログに `5 件を1回の run にまとめる`、異なる5つの `message_id`、`run 48c9a790d303b329: 完了 round_trips=4`、`5 件を complete した`。`runs` に1件、`completed`、memory ツール13回）。再送した2つ（ci-failed、untriaged-bug）の `message_id` は1回ずつしか受信されていない（`worker-console-la.txt`）。タイムラインは `event_key` で判断と run をつなげる。
 
@@ -1106,6 +1108,7 @@ Ingest の Container App は、最小 0、最大 2、HTTP の同時リクエス�
 - **inbox を作り直した。** 重複検出はキューの作成時にだけ設定できる（Service Bus の仕様。15.7）。inbox は空（active 0、dead-letter 0）で、worker は 0 replica だったので、削除して重複検出つき（1時間）で作り直した。`azd provision --preview` で、削除は inbox だけであることを確かめてから実行した。
 - **Ingest の targetPort は、イメージで切り替える。** 初回の provision は仮のイメージ（80 番）を載せるので、そのときだけ 80、Container Registry のイメージのときは 8080 にした。条件は `contains(ingestImage, '.azurecr.io')`。この切り替えがあるため、deploy のあとにもう一度 provision が要る（15.3）。
 - **API Management は後回し、Ingest は Container Apps。** ユーザーの決定（2026-12-11）。D8 に注記した。
+- **重複の判定は Triage の判断ログだけが持つ。** 当初は events の `MessageId` を `event_key` にして Service Bus の重複検出でも弾いていたが、それでは窓の中の重複が判断ログに残らず、完了条件4を満たさなかった。`MessageId` を `event_key.<受け付けごとの乱数>` に変え、重複はすべて Triage に届けて `dedupe` として残す。重複のたびに Triage が1回動くが、モデルは呼ばず、Cosmos DB を読んで1行書くだけである。リードが決めた（2026-12-11）。
 - **GatewayEvent に `specversion` を足した。** CloudEvents 1.0 の必須項目。
 - **TriageDecision に `sequence_number` を足した。** 再配信と窓の外の重複を見分けるため（15.2）。
 - **担当のないイベントも判断ログに残す。** `(none)` と `routing:no-assignment` で。判断ログに穴をあけない。
@@ -1116,7 +1119,6 @@ Ingest の Container App は、最小 0、最大 2、HTTP の同時リクエス�
 
 ### 15.6 まだ確かめていないこと
 
-- **窓の内側の重複の判断ログ。** Service Bus が捨てるので、Triage にも Cosmos DB にも痕跡が残らない。証拠は、Ingest のログの202（2回）と、判断ログ、inbox、run が1つずつであること。完了条件4の「重複を含むすべての判断」は、窓の内側で捨てられた重複については満たしていない。記録したいときは、events キューの `duplicate` の数がないので、Ingest にカウンターか Cosmos DB への書き込みを足す（M2 では入れなかった）。
 - **inbox の重複検出がセッションつきのキューで効くこと。** 設定は入っている（`requiresDuplicateDetection: true`、1時間）。inbox への二重送信を意図的に起こしての確認はしていない（Triage が落ちて再配信される場面は、単体テストの偽物で確かめた。Azure では落としていない）。
 - **Triage の判断のあとの再配信（`decided` で止まる場面）の実機での確認。**
 - **Foundry の最小のロール。** Foundry User で Decisions API を呼べることは確かめたが、より狭いロールで足りるかは確かめていない。

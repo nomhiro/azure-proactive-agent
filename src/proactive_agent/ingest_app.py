@@ -1,14 +1,15 @@
 """Ingest。GitHub の webhook を受け、署名を検証して CloudEvent にし、events キューに入れる。
 
 検証してキューに入れたら 202 を返す。重い処理はしない（設計書 4.1）。GitHub は 10 秒以内の 2xx を
-求める（M2 の 15.7）。Cosmos DB には書かない。重複は events キューの重複検出（MessageId =
-event_key）が弾き、窓の外のものは Triage が判断ログで捨てる。
+求める（M2 の 15.7）。Cosmos DB には書かない。同じイベントが2回届いても Ingest では捨てない。
+重複の判定は Triage の判断ログだけが持ち、捨てた重複も判断ログに残す（設計書 8章 M2 の「全件」）。
 """
 
 from __future__ import annotations
 
 import logging
 import time
+import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from threading import Lock
@@ -72,8 +73,18 @@ class KeyVaultSecret:
             return self._cached[1]
 
 
+def events_message_id(event_key: str) -> str:
+    """events の MessageId。先頭が event_key で、受け付けごとに違う（Triage が先頭を確かめる）。"""
+    return f"{event_key}.{uuid.uuid4().hex}"
+
+
 class ServiceBusEventSender:
-    """events キューに送る。MessageId は event_key で、Service Bus の重複検出が使う。"""
+    """events キューに送る。
+
+    MessageId は受け付けるたびに変える。event_key だけにすると、窓の中の重複を Service Bus が
+    黙って捨て、判断ログに残らない。SDK が同じ送信を再試行したときは同じ MessageId なので、
+    その二重送信は events の重複検出が弾く。
+    """
 
     def __init__(self, client: ServiceBusClient) -> None:
         self._client = client
@@ -81,7 +92,7 @@ class ServiceBusEventSender:
     def send(self, event: GatewayEvent) -> None:
         message = ServiceBusMessage(
             event.model_dump_json(exclude_none=True),
-            message_id=event.event_key,
+            message_id=events_message_id(event.event_key),
             content_type="application/cloudevents+json",
         )
         with self._client.get_queue_sender(EVENTS_QUEUE) as sender:

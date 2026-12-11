@@ -5,7 +5,12 @@ from fastapi.testclient import TestClient
 
 from fakes import NOW, real_config
 from proactive_agent.gateway import GatewayEvent, sign
-from proactive_agent.ingest_app import KeyVaultSecret, SecretUnavailable, create_app
+from proactive_agent.ingest_app import (
+    KeyVaultSecret,
+    SecretUnavailable,
+    create_app,
+    events_message_id,
+)
 
 SECRET = b"unit-test-secret"
 PAYLOAD = {
@@ -63,8 +68,8 @@ def test_tampered_delivery_is_401_and_never_queued():
     assert sender.sent == []
 
 
-def test_the_same_delivery_sent_twice_reaches_the_queue_twice_with_one_message_id():
-    # 重複は Ingest では捨てない。Service Bus の重複検出（MessageId = event_key）に任せる。
+def test_the_same_delivery_sent_twice_reaches_the_queue_twice():
+    # 重複は Ingest でも Service Bus でも捨てない。Triage が判断ログに dedupe として残す。
     client, sender = make_client()
     assert post(client).status_code == 202
     assert post(client).status_code == 202
@@ -135,3 +140,9 @@ def test_secret_is_cached_and_empty_or_failed_reads_are_not_remembered():
     broken = KeyVaultSecret(FakeSecretClient([RuntimeError("403")]), "n")
     with pytest.raises(SecretUnavailable):
         broken()
+
+
+def test_events_message_id_starts_with_the_event_key_and_differs_each_time():
+    a, b = events_message_id("k" * 32), events_message_id("k" * 32)
+    assert a.startswith("k" * 32 + ".") and b.startswith("k" * 32 + ".") and a != b
+    assert len(a) <= 128  # Service Bus の MessageId の上限

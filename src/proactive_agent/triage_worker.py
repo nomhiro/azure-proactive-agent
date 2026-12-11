@@ -51,8 +51,9 @@ def parse_event(body: bytes, message_id: str | None) -> GatewayEvent:
         event = GatewayEvent.model_validate_json(body)
     except ValidationError as e:
         raise PoisonMessage(f"GatewayEvent として読めない: {e.error_count()} 件の誤り") from e
-    if message_id != event.event_key:
-        raise PoisonMessage(f"MessageId {message_id} が event_key {event.event_key} と違う")
+    # MessageId は「event_key.受け付けごとの乱数」（ingest_app.events_message_id）。
+    if not (message_id or "").startswith(event.event_key + "."):
+        raise PoisonMessage(f"MessageId {message_id} が event_key {event.event_key} で始まらない")
     return event
 
 
