@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 DEFAULT_AGENT_NAME = "proactive-agent"
 INBOX_QUEUE = "inbox"
+EVENTS_QUEUE = "events"
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,74 @@ class Settings:
             )
         except KeyError as e:
             raise RuntimeError(f"環境変数 {e.args[0]} がない（azd の出力を渡す）") from e
+
+
+def _servicebus_fqdn(env: Mapping[str, str]) -> str:
+    # azd の出力は https://<名前>.servicebus.windows.net:443/ の形。
+    return urlparse(_require(env, "AZURE_SERVICEBUS_ENDPOINT")).hostname or ""
+
+
+def _require(env: Mapping[str, str], key: str) -> str:
+    try:
+        return env[key]
+    except KeyError as e:
+        raise RuntimeError(f"環境変数 {key} がない（azd の出力を渡す）") from e
+
+
+@dataclass(frozen=True)
+class CosmosSettings:
+    endpoint: str
+    database: str
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] = os.environ) -> CosmosSettings:
+        return cls(
+            _require(env, "AZURE_COSMOS_ENDPOINT"), _require(env, "AZURE_COSMOS_DATABASE_NAME")
+        )
+
+
+@dataclass(frozen=True)
+class IngestSettings:
+    servicebus_fqdn: str
+    key_vault_endpoint: str
+    port: int
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] = os.environ) -> IngestSettings:
+        return cls(
+            _servicebus_fqdn(env),
+            _require(env, "AZURE_KEY_VAULT_ENDPOINT"),
+            int(env.get("PORT", "8080")),
+        )
+
+
+@dataclass(frozen=True)
+class TriageSettings:
+    servicebus_fqdn: str
+    cosmos: CosmosSettings
+    blob_endpoint: str
+    memory_container: str
+    decisions_endpoint: str
+    model_deployment: str
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] = os.environ) -> TriageSettings:
+        return cls(
+            _servicebus_fqdn(env),
+            CosmosSettings.from_env(env),
+            _require(env, "AZURE_STORAGE_BLOB_ENDPOINT"),
+            _require(env, "AZURE_MEMORY_CONTAINER_NAME"),
+            decisions_endpoint(env),
+            _require(env, "AZURE_FOUNDRY_MODEL_DEPLOYMENT_NAME"),
+        )
+
+
+def decisions_endpoint(env: Mapping[str, str] = os.environ) -> str:
+    """Decisions API の宛先。ローカルでは、アカウント名から `<名前>.openai.azure.com` を作る。"""
+    explicit = env.get("AZURE_FOUNDRY_OPENAI_ENDPOINT")
+    if explicit:
+        return explicit
+    return f"https://{_require(env, 'AZURE_FOUNDRY_ACCOUNT_NAME')}.openai.azure.com"
 
 
 def configure_logging() -> None:
