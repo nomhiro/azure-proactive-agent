@@ -1,0 +1,238 @@
+"""Event Gateway の中核（設計書 4.1）。HTTP の枠組みに依存しない純粋関数だけを置く。
+
+GitHub の webhook を、署名の検証、形式の検査、ソース登録簿との照合を通して CloudEvent にする。
+署名は受け取った生のバイト列で計算する。JSON のパースは検証が通ってからにする。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from fnmatch import fnmatchcase
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict
+
+GITHUB_SOURCE = "github"
+SIGNATURE_HEADER = "x-hub-signature-256"
+EVENT_HEADER = "x-github-event"
+DELIVERY_HEADER = "x-github-delivery"
+
+# GitHub が受け付ける payload の上限は 25 MB だが、イベントは Service Bus のメッセージ本文に
+# そのまま入る。Standard のメッセージは、プロパティを含めて 256 KB まで。包みの分を引いて決める。
+# これを超えるものは claim check（Blob への退避）が要る。M2 では拒否する。
+MAX_BODY_BYTES = 200_000
+
+_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_DELIVERY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+class GatewayEvent(BaseModel):
+    """Event Gateway が受け付けた CloudEvent（CloudEvents 1.0。設計書 6章）。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    specversion: Literal["1.0"] = "1.0"
+    source: str  # ソース登録簿の ID
+    id: str  # 送り元が振った ID。GitHub は X-GitHub-Delivery
+    type: str  # com.github.<event>[.<action>]
+    subject: str | None = None
+    time: datetime
+    data: dict[str, Any] | None = None  # 外から来た内容。信頼しない
+    data_ref: str | None = None  # claim check は M2 では使わない
+
+    @property
+    def event_key(self) -> str:
+        """source と id から決まる。Service Bus の MessageId と、判断ログのキーになる。"""
+        return hashlib.sha256(f"{self.source}\n{self.id}".encode()).hexdigest()[:32]
+
+
+class SourceDef(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    owner: str  # 担当部署
+    auth: Literal["github-hmac-sha256"]
+    trust: Literal["internal", "external"]
+    types: list[str]  # 受け付ける type（fnmatch のパターン）
+    secret_name: str  # 署名の鍵を持つ Key Vault の secret 名
+
+
+class SourceRegistry(BaseModel):
+    """送り元ごとの受け付け条件。新しい送り元は1項目足せば受けられる（設計書 4.1）。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    sources: dict[str, SourceDef]
+
+    def accepts(self, source: str, event_type: str) -> bool:
+        definition = self.sources.get(source)
+        return definition is not None and any(
+            fnmatchcase(event_type, pattern) for pattern in definition.types
+        )
+
+
+@dataclass(frozen=True)
+class Accepted:
+    event: GatewayEvent
+
+
+@dataclass(frozen=True)
+class Ignored:
+    """検証は通ったが、キューに入れないもの（ping）。送り元には 2xx を返す。"""
+
+    reason: str
+
+
+@dataclass(frozen=True)
+class Rejected:
+    status: int  # 400 形式、401 署名、413 大きすぎ、422 未登録の type
+    reason: str
+
+
+def verify_signature(secret: bytes, raw_body: bytes, header: str | None) -> bool:
+    """`sha256=<hex>` を、生の本文から計算した値と定数時間で比べる。"""
+    if not header or not header.startswith("sha256="):
+        return False
+    expected = "sha256=" + hmac.new(secret, raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected.encode(), header.encode())
+
+
+def sign(secret: bytes, raw_body: bytes) -> str:
+    """送る側（運用コンソール）が使う。verify_signature と同じ式。"""
+    return "sha256=" + hmac.new(secret, raw_body, hashlib.sha256).hexdigest()
+
+
+def ingest_github(
+    headers: Mapping[str, str],
+    raw_body: bytes,
+    secret: bytes,
+    registry: SourceRegistry,
+    now: datetime,
+) -> Accepted | Ignored | Rejected:
+    if not secret:
+        # 鍵がないまま受け付けると、誰でも署名できる。呼び出し側が先に止める。
+        raise ValueError("署名の鍵が空")
+    lowered = {k.lower(): v for k, v in headers.items()}
+
+    if len(raw_body) > MAX_BODY_BYTES:
+        return Rejected(413, f"本文が {MAX_BODY_BYTES} バイトを超えている")
+    if not verify_signature(secret, raw_body, lowered.get(SIGNATURE_HEADER)):
+        return Rejected(401, "署名が合わない")
+
+    event_name = lowered.get(EVENT_HEADER, "")
+    delivery_id = lowered.get(DELIVERY_HEADER, "")
+    if not _NAME_PATTERN.fullmatch(event_name):
+        return Rejected(400, f"{EVENT_HEADER} が読めない")
+    if not _DELIVERY_PATTERN.fullmatch(delivery_id):
+        return Rejected(400, f"{DELIVERY_HEADER} が読めない")
+
+    try:
+        payload = json.loads(raw_body)
+    except ValueError:
+        return Rejected(400, "本文が JSON ではない")
+    if not isinstance(payload, dict):
+        return Rejected(400, "本文が JSON のオブジェクトではない")
+
+    if event_name == "ping":
+        return Ignored("ping")
+
+    action = payload.get("action")
+    if action is not None and not (isinstance(action, str) and _NAME_PATTERN.fullmatch(action)):
+        return Rejected(400, "action が読めない")
+    event_type = f"com.github.{event_name}" + (f".{action}" if action else "")
+    if not registry.accepts(GITHUB_SOURCE, event_type):
+        return Rejected(422, f"{event_type} は登録簿にない")
+
+    repo = github_repo(payload)
+    if repo is None:
+        return Rejected(400, "repository.full_name がない")
+    return Accepted(
+        GatewayEvent(
+            source=GITHUB_SOURCE,
+            id=delivery_id,
+            type=event_type,
+            subject=_subject(event_name, repo, payload),
+            time=now,
+            data=payload,
+        )
+    )
+
+
+def github_repo(payload: Mapping[str, Any]) -> str | None:
+    repository = payload.get("repository")
+    name = repository.get("full_name") if isinstance(repository, dict) else None
+    return name if isinstance(name, str) and name else None
+
+
+def _subject(event_name: str, repo: str, payload: Mapping[str, Any]) -> str:
+    for key in ("issue", "pull_request", "alert"):
+        obj = payload.get(key)
+        number = obj.get("number") if isinstance(obj, dict) else None
+        if isinstance(number, int) and not isinstance(number, bool):
+            return f"{repo}#{number}"
+    ref = payload.get("ref") if event_name == "push" else None
+    run = payload.get("workflow_run")
+    ref = ref or (run.get("head_branch") if isinstance(run, dict) else None)
+    return f"{repo}@{ref}" if isinstance(ref, str) and ref else repo
+
+
+def resolve_path(data: Any, path: str) -> list[Any]:
+    """ドット区切りのパスで値を集める。配列は各要素に降りる。なければ空のリスト。
+
+    `issue.labels.name` は、issue.labels の各要素の name を返す。
+    """
+    nodes = [data]
+    for segment in path.split("."):
+        next_nodes: list[Any] = []
+        for node in nodes:
+            for item in node if isinstance(node, list) else [node]:
+                if isinstance(item, dict) and segment in item:
+                    next_nodes.append(item[segment])
+        nodes = next_nodes
+    flat: list[Any] = []
+    for node in nodes:
+        flat.extend(node if isinstance(node, list) else [node])
+    return flat
+
+
+# 要約に入れる項目（ラベル、パス）。モデルとエージェントに渡す、外から来た内容の抜粋。
+_SUMMARY_FIELDS = (
+    (
+        "title",
+        (
+            "issue.title",
+            "pull_request.title",
+            "workflow_run.name",
+            "alert.security_advisory.summary",
+        ),
+    ),
+    ("action", ("action",)),
+    ("labels", ("issue.labels.name", "pull_request.labels.name")),
+    ("assignees", ("issue.assignees.login",)),
+    ("conclusion", ("workflow_run.conclusion",)),
+    ("branch", ("workflow_run.head_branch",)),
+    ("severity", ("alert.security_advisory.severity",)),
+    ("sender", ("sender.login",)),
+)
+_BODY_PATHS = ("issue.body", "pull_request.body", "comment.body", "review.body")
+
+
+def summarize(event: GatewayEvent, body_limit: int = 1000) -> str:
+    """イベントの要約。type、subject、タイトル、ラベル、送信者と、本文の先頭 body_limit 文字。"""
+    data = event.data or {}
+    lines = [f"type: {event.type}", f"subject: {event.subject or '-'}"]
+    for label, paths in _SUMMARY_FIELDS:
+        values = [str(v) for path in paths for v in resolve_path(data, path) if v is not None]
+        if values:
+            lines.append(f"{label}: {', '.join(dict.fromkeys(values))}")
+    for path in _BODY_PATHS:
+        body = next((v for v in resolve_path(data, path) if isinstance(v, str) and v), None)
+        if body:
+            lines.append(f"body: {body[:body_limit]}")
+            break
+    return "\n".join(lines)

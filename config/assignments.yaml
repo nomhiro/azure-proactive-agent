@@ -1,0 +1,10 @@
+# 担当割り当て（設計書 4.2、D10）。GitHub は repo 単位。M2 は管理者が登録した有効なものだけを持つ。
+# デモ用の charter.md（demo/memory/contoso/checkout-demo/charter.md）のリポジトリと合わせてある。
+assignments:
+  - assignment_id: a-checkout-demo-github
+    tenant_id: contoso
+    project_id: checkout-demo
+    source: github
+    repos:
+      - contoso/checkout-web
+      - contoso/checkout-api

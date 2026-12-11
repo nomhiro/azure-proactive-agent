@@ -1,0 +1,105 @@
+# Triage のルール（設計書 4.2 と 12.3）。組織の必須ルールを先に、プロジェクトのルールを後に評価し、
+# 最初に当たったものを採る。どれにも当たらないイベントはモデル（Decisions API）が判断する。
+# action: wake = 起こす、record = 保留に記録、ignore = 捨てる、triage = モデルに回す。
+# 条件の path は GitHub の payload（data）のドット区切り。配列は各要素に降りる。
+# 版（ruleset_version）はこのファイルを読み込んだ内容のハッシュで、判断ログに残る。
+#
+# 12.3 の「同じワークフローの失敗が10分以内に続いたら1件にまとめる」は M2 に入れていない（10章の試作項目）。
+org:
+  - rule_id: org-dependabot-critical
+    layer: org
+    match:
+      type: com.github.dependabot_alert.*
+      where:
+        - { path: alert.security_advisory.severity, equals: critical }
+    action: wake
+    urgency: high
+
+projects:
+  checkout-demo:
+    - rule_id: ci-default-branch-failed
+      layer: project
+      match:
+        type: com.github.workflow_run.completed
+        where:
+          - { path: workflow_run.conclusion, equals: failure }
+          - { path: workflow_run.head_branch, same_as: repository.default_branch }
+      action: wake
+      urgency: high
+
+    - rule_id: issue-p0-labeled
+      layer: project
+      match:
+        type: com.github.issues.labeled
+        where:
+          - { path: label.name, equals: P0 }
+      action: wake
+      urgency: high
+
+    - rule_id: issue-p0-opened
+      layer: project
+      match:
+        type: com.github.issues.opened
+        where:
+          - { path: issue.labels.name, equals: P0 }
+      action: wake
+      urgency: high
+
+    # ボットが起こしたイベントは捨てる。sender.type の値と login の末尾は GitHub のドキュメントに
+    # 明記がないので、どちらか一方に当たれば捨てる（15.7）。
+    - rule_id: ignore-bot-sender-type
+      layer: project
+      match:
+        where:
+          - { path: sender.type, equals: Bot }
+      action: ignore
+      urgency: low
+
+    - rule_id: ignore-bot-sender-login
+      layer: project
+      match:
+        where:
+          - { path: sender.login, endswith: "[bot]" }
+      action: ignore
+      urgency: low
+
+    - rule_id: ignore-push
+      layer: project
+      match:
+        type: com.github.push
+      action: ignore
+      urgency: low
+
+    - rule_id: record-pr-opened
+      layer: project
+      match:
+        type: com.github.pull_request.opened
+      action: record
+
+    - rule_id: record-pr-merged
+      layer: project
+      match:
+        type: com.github.pull_request.closed
+        where:
+          - { path: pull_request.merged, equals: true }
+      action: record
+
+    - rule_id: record-pr-review
+      layer: project
+      match:
+        type: com.github.pull_request_review.*
+      action: record
+
+    # 次の2つは、12.3 でモデルが判断すると決めたもの。ルールとして明示しておき、判断ログに
+    # 「ルールがモデルに回した」と残るようにする（ルールのどれにも当たらない場合と区別するため）。
+    - rule_id: model-issues
+      layer: project
+      match:
+        type: com.github.issues.*
+      action: triage
+
+    - rule_id: model-issue-comment
+      layer: project
+      match:
+        type: com.github.issue_comment.*
+      action: triage

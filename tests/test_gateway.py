@@ -1,0 +1,194 @@
+import json
+
+import pytest
+
+from fakes import NOW, real_config
+from proactive_agent.gateway import (
+    MAX_BODY_BYTES,
+    Accepted,
+    Ignored,
+    Rejected,
+    ingest_github,
+    sign,
+    summarize,
+    verify_signature,
+)
+
+SECRET = b"s3cret-for-tests"
+REGISTRY = real_config().sources
+
+
+def post(payload: dict, *, event: str = "issues", delivery: str = "11111111-aaaa", secret=SECRET):
+    body = json.dumps(payload).encode()
+    headers = {
+        "X-Hub-Signature-256": sign(SECRET, body),
+        "X-GitHub-Event": event,
+        "X-GitHub-Delivery": delivery,
+    }
+    return ingest_github(headers, body, secret, REGISTRY, NOW), body, headers
+
+
+ISSUE = {
+    "action": "opened",
+    "issue": {"number": 7, "title": "t", "labels": [{"name": "bug"}]},
+    "repository": {"full_name": "contoso/checkout-api"},
+    "sender": {"login": "someone", "type": "User"},
+}
+
+
+def test_official_github_test_vector():
+    # https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries
+    secret = b"It's a Secret to Everybody"
+    payload = b"Hello, World!"
+    expected = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
+    assert sign(secret, payload) == expected
+    assert verify_signature(secret, payload, expected)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        None,
+        "",
+        "sha256=",
+        "sha1=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17",
+        "757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17",
+        "sha256=757107EA0EB2509FC211221CCE984B8A37570B6D7586C22C46F4379C8B043E17",
+        "sha256=あ",
+    ],
+)
+def test_malformed_or_foreign_signature_is_not_verified(header):
+    secret, payload = b"It's a Secret to Everybody", b"Hello, World!"
+    assert not verify_signature(secret, payload, header)
+
+
+def test_valid_delivery_becomes_a_cloud_event():
+    result, _, _ = post(ISSUE)
+    assert isinstance(result, Accepted)
+    event = result.event
+    assert (event.source, event.id, event.type) == (
+        "github",
+        "11111111-aaaa",
+        "com.github.issues.opened",
+    )
+    assert event.subject == "contoso/checkout-api#7"
+    assert event.time == NOW
+    assert event.data == ISSUE
+
+
+def test_tampered_body_is_rejected_with_401():
+    _, body, headers = post(ISSUE)
+    tampered = body.replace(b'"opened"', b'"closed"')
+    result = ingest_github(headers, tampered, SECRET, REGISTRY, NOW)
+    assert result == Rejected(401, "署名が合わない")
+
+
+def test_signature_made_with_another_secret_is_rejected():
+    body = json.dumps(ISSUE).encode()
+    headers = {
+        "X-Hub-Signature-256": sign(b"other", body),
+        "X-GitHub-Event": "issues",
+        "X-GitHub-Delivery": "d",
+    }
+    assert isinstance(ingest_github(headers, body, SECRET, REGISTRY, NOW), Rejected)
+
+
+def test_missing_signature_is_rejected_before_anything_is_parsed():
+    result = ingest_github({"X-GitHub-Event": "issues"}, b"not json", SECRET, REGISTRY, NOW)
+    assert result == Rejected(401, "署名が合わない")
+
+
+def test_header_names_are_case_insensitive():
+    body = json.dumps(ISSUE).encode()
+    headers = {
+        "x-hub-signature-256": sign(SECRET, body),
+        "x-github-event": "issues",
+        "x-github-delivery": "d1",
+    }
+    assert isinstance(ingest_github(headers, body, SECRET, REGISTRY, NOW), Accepted)
+
+
+def test_empty_secret_is_a_programming_error_not_an_open_door():
+    body = b"{}"
+    with pytest.raises(ValueError):
+        ingest_github({"X-Hub-Signature-256": sign(b"", body)}, body, b"", REGISTRY, NOW)
+
+
+def test_oversized_body_is_rejected_with_413_even_when_signed():
+    big = {**ISSUE, "pad": "x" * MAX_BODY_BYTES}
+    result, _, _ = post(big)
+    assert isinstance(result, Rejected) and result.status == 413
+
+
+def test_signed_but_unregistered_type_is_422():
+    result, _, _ = post({"action": "created", "repository": {"full_name": "a/b"}}, event="star")
+    assert isinstance(result, Rejected) and result.status == 422
+
+
+@pytest.mark.parametrize(
+    "event, delivery",
+    [("", "d"), ("Issues", "d"), ("issues", ""), ("issues", "bad id"), ("issues", "x" * 200)],
+)
+def test_signed_but_malformed_headers_are_400(event, delivery):
+    result, _, _ = post(ISSUE, event=event, delivery=delivery)
+    assert isinstance(result, Rejected) and result.status == 400
+
+
+def test_signed_but_not_a_json_object_is_400():
+    for raw in (b"not json", b"[1, 2]", b"3"):
+        headers = {
+            "X-Hub-Signature-256": sign(SECRET, raw),
+            "X-GitHub-Event": "issues",
+            "X-GitHub-Delivery": "d",
+        }
+        result = ingest_github(headers, raw, SECRET, REGISTRY, NOW)
+        assert isinstance(result, Rejected) and result.status == 400
+
+
+def test_payload_without_repository_is_400():
+    result, _, _ = post({"action": "opened"})
+    assert isinstance(result, Rejected) and result.status == 400
+
+
+def test_ping_is_acknowledged_without_becoming_an_event():
+    result, _, _ = post({"zen": "Keep it logically awesome.", "hook_id": 1}, event="ping")
+    assert result == Ignored("ping")
+
+
+def test_event_without_action_has_no_action_suffix():
+    result, _, _ = post(
+        {"ref": "refs/heads/main", "repository": {"full_name": "contoso/checkout-api"}},
+        event="push",
+    )
+    assert isinstance(result, Accepted)
+    assert result.event.type == "com.github.push"
+    assert result.event.subject == "contoso/checkout-api@refs/heads/main"
+
+
+def test_event_key_depends_only_on_source_and_delivery_id():
+    first, _, _ = post(ISSUE, delivery="same")
+    second, _, _ = post({**ISSUE, "action": "labeled"}, delivery="same")
+    other, _, _ = post(ISSUE, delivery="different")
+    assert first.event.event_key == second.event.event_key
+    assert first.event.event_key != other.event.event_key
+    assert len(first.event.event_key) == 32
+
+
+def test_summary_carries_title_labels_sender_and_a_bounded_body():
+    payload = {
+        "action": "opened",
+        "issue": {
+            "number": 1,
+            "title": "タイトル",
+            "body": "あ" * 5000,
+            "labels": [{"name": "bug"}, {"name": "P1"}],
+        },
+        "repository": {"full_name": "a/b"},
+        "sender": {"login": "me"},
+    }
+    result, _, _ = post(payload)
+    summary = summarize(result.event)
+    assert "title: タイトル" in summary
+    assert "labels: bug, P1" in summary
+    assert "sender: me" in summary
+    assert summary.count("あ") == 1000

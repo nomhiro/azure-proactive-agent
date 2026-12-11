@@ -1,0 +1,18 @@
+# ソース登録簿（設計書 4.1）。新しい送り元は、ここに1項目足せば Ingest が受けられる。
+# GitHub の webhook のイベント名と署名のヘッダーは docs/design.md の 15.7 に出典を書いた。
+sources:
+  github:
+    owner: 開発基盤チーム
+    auth: github-hmac-sha256
+    trust: external
+    # 署名の鍵を持つ Key Vault の secret。値はこのリポジトリに書かない（scripts/set_webhook_secret.py が作る）。
+    secret_name: github-webhook-secret
+    # 受け付ける type。12.2 の「受け取るイベントの種類」。action のない push は action の部分がない。
+    types:
+      - com.github.issues.*
+      - com.github.pull_request.*
+      - com.github.pull_request_review.*
+      - com.github.issue_comment.*
+      - com.github.workflow_run.*
+      - com.github.dependabot_alert.*
+      - com.github.push
