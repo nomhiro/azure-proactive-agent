@@ -1101,13 +1101,14 @@ Ingest の Container App は、最小 0、最大 2、HTTP の同時リクエス�
 
 **スケール。** Triage は events のメッセージで 0 から起き、3 replica まで増えた（`az containerapp replica list`）。キュー単位の Data Receiver で KEDA の `azure-servicebus` スケールルールが動いた。
 
-**コールドスタート。** 眠っている Ingest への最初のリクエスト（`GET /healthz`）は 23.1 秒かかった。GitHub が webhook の応答に与える時間は 10 秒（15.7）なので、最小 0 のままでは、眠っているあとの最初の webhook がタイムアウトになりうる。窓の外の再送では、10分以上アイドルだった Ingest への最初の POST が 24.4 秒かかり（コンソールで測った。残りの POST は 1.05 秒。署名の計算と Key Vault からの秘密の取得を含む）、こちらのほうが `healthz` の測定より、イメージの変更の直後でなく、純粋に眠りからの起動だけを含む。GitHub は失敗した配信を自動では再配信しない（15.7）ので、眠ったあとの最初の webhook は、10 秒でタイムアウトとして記録され、手動で再配信するまで失われる（接続を切られたときに、Ingest が events への送信を終えるかは確かめていない）。対策は、Ingest の `minReplicas` を 1 にすること（常時1つの replica の料金がかかる）である。M2 では、料金を優先して 0 のままにした。
+**コールドスタート。** 眠っている Ingest への最初のリクエスト（`GET /healthz`）は 23.1 秒かかった。GitHub が webhook の応答に与える時間は 10 秒（15.7）なので、最小 0 のままでは、眠っているあとの最初の webhook がタイムアウトになりうる。窓の外の再送では、10分以上アイドルだった Ingest への最初の POST が 24.4 秒かかり（コンソールで測った。残りの POST は 1.05 秒。署名の計算と Key Vault からの秘密の取得を含む）、こちらのほうが `healthz` の測定より、イメージの変更の直後でなく、純粋に眠りからの起動だけを含む。GitHub は失敗した配信を自動では再配信しない（15.7）ので、眠ったあとの最初の webhook は、10 秒でタイムアウトとして記録され、手動で再配信するまで失われる（接続を切られたときに、Ingest が events への送信を終えるかは確かめていない）。対策は、Ingest の `minReplicas` を 1 にすること（常時1つの replica の料金がかかる）である。ユーザーが、待機中の料金を優先して最小 0 のままにすると決めた（2026-12-11）。本物の GitHub をつなぐときは、眠ったあとの最初の配信が失われうることを前提に、GitHub の配信履歴から手動で再配信する。
 
 ### 15.5 設計から変えたところ
 
 - **inbox を作り直した。** 重複検出はキューの作成時にだけ設定できる（Service Bus の仕様。15.7）。inbox は空（active 0、dead-letter 0）で、worker は 0 replica だったので、削除して重複検出つき（1時間）で作り直した。`azd provision --preview` で、削除は inbox だけであることを確かめてから実行した。
 - **Ingest の targetPort は、イメージで切り替える。** 初回の provision は仮のイメージ（80 番）を載せるので、そのときだけ 80、Container Registry のイメージのときは 8080 にした。条件は `contains(ingestImage, '.azurecr.io')`。この切り替えがあるため、deploy のあとにもう一度 provision が要る（15.3）。
 - **API Management は後回し、Ingest は Container Apps。** ユーザーの決定（2026-12-11）。D8 に注記した。
+- **Ingest の最小 replica は 0。** コールドスタートで GitHub の 10 秒を超えうるが、待機中の料金を優先した。ユーザーの決定（2026-12-11。15.4）。
 - **重複の判定は Triage の判断ログだけが持つ。** 当初は events の `MessageId` を `event_key` にして Service Bus の重複検出でも弾いていたが、それでは窓の中の重複が判断ログに残らず、完了条件4を満たさなかった。`MessageId` を `event_key.<受け付けごとの乱数>` に変え、重複はすべて Triage に届けて `dedupe` として残す。重複のたびに Triage が1回動くが、モデルは呼ばず、Cosmos DB を読んで1行書くだけである。リードが決めた（2026-12-11）。
 - **GatewayEvent に `specversion` を足した。** CloudEvents 1.0 の必須項目。
 - **TriageDecision に `sequence_number` を足した。** 再配信と窓の外の重複を見分けるため（15.2）。
