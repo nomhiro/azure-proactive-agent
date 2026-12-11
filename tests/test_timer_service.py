@@ -114,7 +114,6 @@ def test_cancelled_followup_that_still_arrives_is_discarded():
 
     h.service.cancel_followup("demo", timer.id)  # SB の取り消しに失敗しても、ストアは cancelled
 
-    assert h.scheduler.scheduled  # メッセージは残っていて届く
     assert h.service.admit(event) == Discard("timer は cancelled")
 
 
@@ -249,7 +248,7 @@ def test_schedule_fire_arms_the_next_occurrence_before_the_run():
     assert timer.fired_token == first.arm_token
     assert timer.armed_due_at == utc(2026, 12, 15, 0, 0)  # 火曜 9:00 JST
     assert timer.armed_token != first.arm_token
-    assert [e.arm_token for e in h.scheduler.events()] == [first.arm_token, timer.armed_token]
+    assert [e.arm_token for e in h.scheduler.events()] == [timer.armed_token]
 
     h.service.complete([admitted])
     after = h.store.get("demo", "sched-morning-brief")
@@ -287,7 +286,7 @@ def test_schedule_fire_that_cannot_store_unarms_the_next_message():
     with pytest.raises(TimerConflict):
         h.service.admit(first)
 
-    assert [e.arm_token for e in h.scheduler.events()] == [first.arm_token]  # 次の回は取り消した
+    assert h.scheduler.events() == []  # 次の回の予定は取り消した
 
 
 def test_sync_twice_changes_nothing():

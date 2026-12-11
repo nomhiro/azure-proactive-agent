@@ -2,8 +2,10 @@
 
 1. 次の session（= 次のプロジェクト）のロックを取る。持つ間は同じプロジェクトの run が他に走らない
 2. その時点で溜まっているメッセージを空になるまで受信する
-3. 1回の run_batch に渡す
-4. 成功したら全部 complete する。失敗したら abandon して、同じイベントでやり直す
+3. タイマーのメッセージは Timer ストアと照らし、正しい回だけを残す（古い回、取り消しは捨てる）
+4. 1回の run_batch に渡す。brief（include_pending のタイマー）なら未読の保留イベントも渡す
+5. 成功したら brief の既読と回の完了を記録して、全部 complete する。失敗したら abandon して、
+   同じイベントでやり直す
 
 状態の持ち主は Service Bus のロック1つにしてある。worker が落ちるとロックが切れ、
 同じメッセージが delivery_count を増やして再配信される。run は途中からではなく最初からやり直す。
@@ -17,7 +19,8 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 
@@ -42,9 +45,21 @@ from proactive_agent.config import (
     load_azd_env,
 )
 from proactive_agent.events import InboxEvent, run_id_for
+from proactive_agent.inbox_scheduler import ServiceBusInboxScheduler
 from proactive_agent.memory import BlobStore, MemoryStore
-from proactive_agent.run import AgentPort, InvalidBatch, RunLimitExceeded, run_batch
+from proactive_agent.registry import config_dir_from_env
+from proactive_agent.run import (
+    AgentPort,
+    InvalidBatch,
+    PendingBrief,
+    RunLimitExceeded,
+    run_batch,
+)
+from proactive_agent.schedules import Schedules, load_schedules
 from proactive_agent.store import Containers, RunRecord
+from proactive_agent.timer_service import Admitted, TimerService
+from proactive_agent.timers import Discard
+from proactive_agent.triage import PendingEvent
 
 log = logging.getLogger(__name__)
 
@@ -52,10 +67,37 @@ SESSION_WAIT_SECONDS = 30  # 空いている session を待つ時間
 DRAIN_WAIT_SECONDS = 2  # 受信が空になったと見なすまでの待ち
 MAX_MESSAGES_PER_RUN = 100
 FAILURE_BACKOFF_SECONDS = 10
+BRIEF_PENDING_LIMIT = 50  # brief の1回に渡す保留イベントの上限
+FINAL_TEXT_MAX_CHARS = 20_000
+
+Received = tuple[ServiceBusReceivedMessage, InboxEvent]
 
 
 class RunLog(Protocol):
     def record(self, run: RunRecord) -> None: ...
+
+
+class PendingReader(Protocol):
+    def unread_for_brief(
+        self, project_id: str, brief_event_id: str, limit: int
+    ) -> list[PendingEvent]: ...
+
+    def mark_read(
+        self, items: Sequence[PendingEvent], brief_event_id: str, at: datetime
+    ) -> None: ...
+
+
+@dataclass(frozen=True)
+class WorkerDeps:
+    """worker が run のために持つもの。"""
+
+    store: MemoryStore
+    agent: AgentPort
+    runs: RunLog
+    timers: TimerService
+    pending: PendingReader
+    schedules: Schedules
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
 
 class PoisonMessage(Exception):
@@ -87,12 +129,7 @@ def drain(receiver: ServiceBusReceiver) -> list[ServiceBusReceivedMessage]:
 
 
 def serve_one_session(
-    client: ServiceBusClient,
-    store: MemoryStore,
-    agent: AgentPort,
-    runs: RunLog,
-    *,
-    run_max_seconds: float,
+    client: ServiceBusClient, deps: WorkerDeps, *, run_max_seconds: float
 ) -> None:
     """次の session を1つ受け取って処理する。空いている session がなければ何もしない。"""
     renewer = AutoLockRenewer(max_lock_renewal_duration=run_max_seconds)
@@ -107,7 +144,7 @@ def serve_one_session(
             session_id = receiver.session.session_id
             messages = drain(receiver)
             if messages:
-                _handle(receiver, session_id, messages, store, agent, runs)
+                _handle(receiver, session_id, messages, deps)
     except OperationTimeoutError:
         pass  # 空いている session がない
     finally:
@@ -118,18 +155,17 @@ def _handle(
     receiver: ServiceBusReceiver,
     session_id: str,
     messages: Sequence[ServiceBusReceivedMessage],
-    store: MemoryStore,
-    agent: AgentPort,
-    runs: RunLog,
+    deps: WorkerDeps,
 ) -> None:
     for m in messages:
         log.info(
-            "受信 session=%s message_id=%s delivery_count=%d",
+            "受信 session=%s message_id=%s delivery_count=%d enqueued=%s",
             session_id,
             m.message_id,
             m.delivery_count,
+            m.enqueued_time_utc,
         )
-    good: list[tuple[ServiceBusReceivedMessage, InboxEvent]] = []
+    good: list[Received] = []
     for m in messages:
         try:
             good.append((m, parse_event(b"".join(m.body), session_id)))
@@ -139,7 +175,22 @@ def _handle(
     if not good:
         return
 
-    events = [event for _, event in good]
+    try:
+        runnable, admitted, discarded = _admit_timer_events(good, deps)
+    except Exception:
+        log.exception(
+            "session %s: タイマーの照合に失敗した。abandon して再配信に任せる", session_id
+        )
+        for m, _ in good:
+            receiver.abandon_message(m)
+        time.sleep(FAILURE_BACKOFF_SECONDS)
+        return
+    for m in discarded:
+        receiver.complete_message(m)  # 古い回と取り消しは、run に入れずに捨てる
+    if not runnable:
+        return
+
+    events = [event for _, event in runnable]
     log.info(
         "session %s: %d 件を1回の run にまとめる event_ids=%s",
         session_id,
@@ -155,33 +206,104 @@ def _handle(
         status="started",
         started_at=datetime.now(UTC),
     )
-    _record(runs, run)
+    _record(deps.runs, run)
+    brief_id = min((a.event.event_id for a in admitted if a.timer.include_pending), default=None)
+    pending: PendingBrief | None = None
     try:
-        result = run_batch(events, store, agent)
+        pending = _load_pending(deps, session_id, brief_id)
+        result = run_batch(
+            events,
+            deps.store,
+            deps.agent,
+            timers=deps.timers,
+            timezone=deps.schedules.timezone_of(session_id),
+            pending=pending,
+            clock=deps.clock,
+        )
+        # 記録はどれも冪等。ここで落ちたら abandon して、同じ束でやり直す。
+        if brief_id is not None and pending is not None:
+            deps.pending.mark_read(pending.items, brief_id, deps.clock())
+        deps.timers.complete(admitted)
     except (RunLimitExceeded, InvalidBatch) as e:
-        _record(runs, _finished(run, "failed", error=f"{type(e).__name__}: {e}"))
+        _record(deps.runs, _finished(run, "failed", error=f"{type(e).__name__}: {e}"))
         # 同じ入力でやり直しても直らない。
         log.error("session %s: run を打ち切って dead-letter にする: %s", session_id, e)
-        for m, _ in good:
+        _close_dead_lettered_timers(deps, admitted)
+        for m, _ in runnable:
             receiver.dead_letter_message(m, reason=type(e).__name__, error_description=str(e))
         return
     except Exception as e:
-        _record(runs, _finished(run, "failed", error=f"{type(e).__name__}: {e}"))
+        _record(deps.runs, _finished(run, "failed", error=f"{type(e).__name__}: {e}"))
         log.exception("session %s: run が失敗した。abandon して再配信に任せる", session_id)
-        for m, _ in good:
+        for m, _ in runnable:
             receiver.abandon_message(m)
         time.sleep(FAILURE_BACKOFF_SECONDS)
         return
 
     _record(
-        runs,
+        deps.runs,
         _finished(
-            run, "completed", round_trips=result.round_trips, tool_names=list(result.tool_names)
+            run,
+            "completed",
+            round_trips=result.round_trips,
+            tool_names=list(result.tool_names),
+            final_text=result.final_text[:FINAL_TEXT_MAX_CHARS],
+            pending_event_ids=[p.id for p in pending.items] if pending else [],
         ),
     )
-    for m, _ in good:
+    for m, _ in runnable:
         receiver.complete_message(m)
-    log.info("session %s: run %s の %d 件を complete した", session_id, result.run_id, len(good))
+    log.info(
+        "session %s: run %s の %d 件を complete した（保留イベント %d 件）",
+        session_id,
+        result.run_id,
+        len(runnable),
+        len(pending.items) if pending else 0,
+    )
+
+
+def _admit_timer_events(
+    good: Sequence[Received], deps: WorkerDeps
+) -> tuple[list[Received], list[Admitted], list[ServiceBusReceivedMessage]]:
+    """タイマーのメッセージをストアと照らす。(run に入れるもの、入れた回、捨てるメッセージ)。"""
+    runnable: list[Received] = []
+    admitted: list[Admitted] = []
+    discarded: list[ServiceBusReceivedMessage] = []
+    for m, event in good:
+        if event.kind != "timer":
+            runnable.append((m, event))
+            continue
+        verdict = deps.timers.admit(event)
+        log.info(
+            "timer %s 回=%s 予定=%s enqueued=%s 判定=%s",
+            event.timer_id,
+            event.arm_token,
+            event.due_at,
+            m.enqueued_time_utc,
+            verdict.reason if isinstance(verdict, Discard) else "run に入れる",
+        )
+        if isinstance(verdict, Discard):
+            discarded.append(m)
+        else:
+            runnable.append((m, event))
+            admitted.append(verdict)
+    return runnable, admitted, discarded
+
+
+def _load_pending(deps: WorkerDeps, project_id: str, brief_id: str | None) -> PendingBrief | None:
+    """brief の run に渡す未読の保留イベント。brief でなければ None（M3 は brief だけが読む）。"""
+    if brief_id is None:
+        return None
+    found = deps.pending.unread_for_brief(project_id, brief_id, BRIEF_PENDING_LIMIT + 1)
+    return PendingBrief(found[:BRIEF_PENDING_LIMIT], truncated=len(found) > BRIEF_PENDING_LIMIT)
+
+
+def _close_dead_lettered_timers(deps: WorkerDeps, admitted: Sequence[Admitted]) -> None:
+    """dead-letter にした回は、もう run にならない。フォローアップを active のまま残さない。"""
+    try:
+        deps.timers.complete(admitted)
+    except Exception:
+        log.warning("dead-letter にした回を完了にできなかった", exc_info=True)
 
 
 def _finished(
@@ -198,17 +320,10 @@ def _record(runs: RunLog, run: RunRecord) -> None:
         log.warning("run %s の記録（%s）を書けなかった", run.id, run.status, exc_info=True)
 
 
-def serve_forever(
-    client: ServiceBusClient,
-    store: MemoryStore,
-    agent: AgentPort,
-    runs: RunLog,
-    *,
-    run_max_seconds: float,
-) -> None:
+def serve_forever(client: ServiceBusClient, deps: WorkerDeps, *, run_max_seconds: float) -> None:
     while True:
         try:
-            serve_one_session(client, store, agent, runs, run_max_seconds=run_max_seconds)
+            serve_one_session(client, deps, run_max_seconds=run_max_seconds)
         except ServiceBusError:
             log.exception("Service Bus のエラー。待ってやり直す")
             time.sleep(FAILURE_BACKOFF_SECONDS)
@@ -241,11 +356,20 @@ def main() -> None:
         )
     )
     agent = HostedAgentClient(settings.foundry_project_endpoint, settings.agent_name, credential)
-    runs = Containers(CosmosSettings.from_env(), credential).runs
+    containers = Containers(CosmosSettings.from_env(), credential)
+    schedules = load_schedules(config_dir_from_env())
     run_max_seconds = float(os.environ.get("WORKER_RUN_MAX_SECONDS", "900"))
     log.info("worker 開始 namespace=%s queue=%s", settings.servicebus_fqdn, INBOX_QUEUE)
     with ServiceBusClient(settings.servicebus_fqdn, credential) as client:
-        serve_forever(client, store, agent, runs, run_max_seconds=run_max_seconds)
+        deps = WorkerDeps(
+            store=store,
+            agent=agent,
+            runs=containers.runs,
+            timers=TimerService(containers.timers, ServiceBusInboxScheduler(client)),
+            pending=containers.pending,
+            schedules=schedules,
+        )
+        serve_forever(client, deps, run_max_seconds=run_max_seconds)
 
 
 if __name__ == "__main__":

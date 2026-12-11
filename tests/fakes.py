@@ -293,10 +293,10 @@ class FakeScheduler:
         return [e for e, _ in self.scheduled.values()]
 
     def arrive(self, sequence_number: int | None = None) -> InboxEvent:
-        """予定の時刻が来て、inbox に届いたことにする。番号がなければ唯一のもの。"""
+        """予定の時刻が来て届いたことにする（予定から外れる）。番号がなければ最初のもの。"""
         if sequence_number is None:
-            (sequence_number,) = self.scheduled
-        event, _ = self.scheduled[sequence_number]
+            sequence_number = min(self.scheduled)
+        event, _ = self.scheduled.pop(sequence_number)
         return event
 
 
