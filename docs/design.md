@@ -1145,6 +1145,130 @@ Ingest の Container App は、最小 0、最大 2、HTTP の同時リクエス�
 | Decisions API の呼び方（選択とスコアの質問、確率と拒否） | [Decisions API](https://learn.microsoft.com/azure/foundry/openai/how-to/decisions) | 済（実測。エンドポイントは `<アカウント>.openai.azure.com`、`gpt-6-luna`） |
 | Container Apps のスケールルールを Managed Identity で認証する | [Managed identity のスケールルール](https://learn.microsoft.com/azure/container-apps/managed-identity#scale-rules) | 14.7 のとおり。events のキュー単位の Data Receiver で動くことは 済（実測） |
 
+## 16. M3 の実装
+
+M3 では、決まった時刻に起きる Schedule（朝の brief）と、エージェントが自分で決める期限に起きる Follow-up を作った。起こす時計は Service Bus の scheduled message（D4 の変更。9章）で、Cosmos DB の `timers` が「どのタイマーが、次にいつ起きるか」の正本である。Outbox、権限の関所、Teams ボットは M3 に入れていない。brief の結果は run の記録（`final_text`）に残り、運用コンソールで読む（Teams に出すのは M4）。
+
+### 16.1 作ったもの
+
+| 場所 | 役割 |
+|---|---|
+| `src/proactive_agent/timers.py` | `Timer` の型。次の回の計算（cron、タイムゾーン、サマータイムでも安全）。起きたメッセージをストアと照らす純関数 `reconcile`（`Fire`、`Redelivery`、`Discard`） |
+| `src/proactive_agent/timer_service.py` | `TimerService`。フォローアップの設定、取り消し、一覧。worker の `admit`（照合して回を記録し、schedule は次の回を arm する）と `complete`。`sync`（config とストアと予約を合わせる） |
+| `src/proactive_agent/inbox_scheduler.py` | inbox への scheduled message の送信（`schedule_messages`）と取り消し（`cancel_scheduled_messages`） |
+| `src/proactive_agent/schedules.py`、`config/schedules.yaml` | 周期の仕事の定義（プロジェクトごとのタイムゾーン、cron、`include_pending`、note） |
+| `src/proactive_agent/store.py` | `CosmosTimerStore`（etag 付きの書き込み）、`CosmosPendingStore` の `unread_for_brief` と `mark_read`、`RunRecord` の `final_text` と `pending_event_ids` |
+| `src/proactive_agent/worker.py` | 起きた回の照合、brief への保留イベントの受け渡しと既読、run の後の `complete`、失敗の振り分け |
+| `src/proactive_agent/tools.py`、`tool_schemas.py` | `followup_set`、`followup_cancel`、`followup_list`。ツールの共通の入れ物 `ToolContext(memory, timers)` |
+| `src/proactive_agent/run.py` | プロンプトに現在時刻（UTC とプロジェクトのタイムゾーン）と保留イベントの節を足す |
+| `agent/main.py` | hosted agent の指示（`member_message` は依頼、`timer` は信頼できる note、フォローアップのツール、brief の形） |
+| `src/proactive_agent/console/` | タイマーの一覧（`/api/timers`）と、最近の run の最終応答、読んだ保留イベントの数（`/api/runs`） |
+| `scripts/timers_sync.py`、`scripts/verify_m3.py` | config の反映（`sync`、`list`）、Azure での通しの確認（`brief`、`followup`、`scale`、`arm`） |
+| `infra/resources.bicep` | Cosmos DB の `timers`（パーティションキー `/project_id`） |
+
+### 16.2 データの形（作ったとおり）
+
+6章の型から変えたところを書く。
+
+| 項目 | 内容 |
+|---|---|
+| Timer | `id`（schedule は `sched-<schedule_id>`、followup は `fu-<12桁>`）、`tenant_id`、`project_id`、`kind`（`followup`、`schedule`）、`status`（`active`、`cancelled`、`done`）、`note`、`cron` と `timezone`（schedule のとき必須）、`include_pending`、`created_by`（`config`、`agent`）。パーティションキーは `/project_id` |
+| 回の管理 | いま予約している回は `armed_token`、`armed_due_at`、`armed_sequence_number`。最後に worker が受けた回は `fired_token`、`fired_due_at`、`fired_at`。run が終わった回は `completed_token`。`arm_token` は回ごとの乱数 |
+| 予約メッセージ | `MessageId = event_id = <timer_id>:<arm_token>`、`SessionId = project_id`、`kind = timer`。`InboxEvent` は `timer_id`、`arm_token`、`due_at` を持ち、`kind` が `timer` のときに限り必須。取り消しは返ってきた SequenceNumber で行う |
+| 照合（`reconcile`） | 次の順で決める。timer がない、`status` が `active` でない、`arm_token` が `completed_token` と同じ、のどれかなら `Discard`。`fired_token` と同じなら `Redelivery`（記録せずに run へ）。`armed_token` と同じなら `Fire`。どれでもなければ古い回として `Discard` |
+| Schedule の次の回 | 起きた回を `Fire` として記録するときに、`max(いま, 起きた回の予定)` より後の最初の回を arm する。worker が止まっていて何回分か遅れても、遅れた分は流さず、次の未来の回へ進む |
+| フォローアップの制約 | 期限は今から 1 分より先、30 日以内。note は 1 から 1000 文字。1プロジェクトの active は 20 件まで。起きた回の run の中では、そのフォローアップを取り消せない（run の終わりに `done` になる） |
+| 保留イベント | `read_by`（既読にした brief のイベント ID）と `read_at`。brief は「未読」か「同じ brief のイベント ID で印がついたもの」を読む（brief が再配信されても同じ束を読む）。最大50件、超えたら省略したと prompt に書く。Triage の書き込みは、すでにあれば何もしない書き込み（`add`）にした |
+| RunRecord | `final_text`（20,000 文字まで）と `pending_event_ids`（読んだ保留イベント）を足した |
+| config | `config/schedules.yaml`。`projects.<id>.timezone`、`schedules[]`（`schedule_id`、`cron`、`include_pending`、`note`）。`timezone` は cron の解釈と、プロンプトの現在時刻に使う |
+
+### 16.3 動かし方
+
+前提は 13 章の `azd provision` と、14、15 章の hosted agent、memory、worker、triage が済んでいること。
+
+1. `azd provision --preview`: 差分が `timers` の作成だけであることを確かめる（azd の環境が別プロジェクトのものでないことも見る。`rg-proactive-dev` には触らない）。
+2. `azd provision`: `timers` コンテナーができる。
+3. `azd deploy worker`、`azd deploy triage`: worker（M3 の処理）と Triage（保留の書き込みを `add` にした）。
+4. `uv run python scripts/deploy_agent.py`: ツールが増えた hosted agent の新しい version。
+5. `uv run python scripts/timers_sync.py sync`: `config/schedules.yaml` をストアに反映し、次の回を arm する。何度実行しても同じ状態になる。`list` で、ストアと、inbox に予約されているメッセージを見る。cron やタイムゾーンを変えたときも `sync` を実行する。
+
+`sync` を回すのは人である（定期実行は後回し。16.6）。arm が失われた schedule（キューの作り直しなど）は、`sync` が次の回を arm し直す。予定から 10 分より前の過去のものは「失われた」とみなす。
+
+### 16.4 確かめたこと
+
+2026-12-11、Japan East の `rg-proagent-m0` で実測した。時刻は UTC。ログと応答は実行した場所の `m3-evidence` に保存した（このリポジトリには入れていない）。通しの確認は `scripts/verify_m3.py` で何度でもやり直せる。
+
+**朝の brief が起きて、保留イベントをまとめて報告する（完了条件の前半）。** 本物の schedule（平日 9:00 Asia/Tokyo）は 9時を待てないので、同じ仕組みの仮の schedule（cron `*/3 * * * *`、`include_pending`）を `sync` で足して確かめた（`11-verify-brief.txt`）。
+
+- すでに未読の保留イベント（M2 の残り）が 2 件あった。そこへ Ingest の公開 URL から `record` になるイベントを 3 件送り（202、11:05:19 から 21）、3 件とも `pending` に入った（11:05:52）。
+- 11:05:55 に `sync` が仮の schedule を作って arm した（予定 11:06:00、seq=14）。予定中の worker は 0 replica だった（11:04:49 と 11:06:02 に観測）。
+- 1回目は、inbox に 11:06:00.09 に enqueue され、worker が 11:06:21.27 に受けた（0 からの起動を含む。run の開始は予定の 22.5 秒後）。worker は run の前に次の回（11:09:00、seq=16）を arm した。run `7767de9896c20c05` は 11:06:22 から 11:06:43 で `completed` し、送った 3 件と、M2 の残り 2 件の計 5 件の `pending_event_ids` を持った。最終応答は、未読 5 件の要約と、最初に確認することの提案だった。5 件はすべて `read_by` が1回目の brief のイベント ID になった。
+- 2回目は 11:09:00 に起き（`fired_at` 11:09:02.8、run の開始は予定の 4.0 秒後。worker は起きたまま）、run `a95bf5e77f9b902e` の `pending_event_ids` は空で、最終応答は「前回以降の新規イベントは 0 件」だった。次の回（11:12:00）がすでに arm されていた。
+- 確認の結果はすべて OK だった。送った保留イベントが1回目にすべて渡った、1回目が既読にした、2回目には渡っていない、1回目の最終応答が残った、2回の run の `event_id` が違う（回ごとに arm し直した）。
+- 仮の schedule は、config から外して `sync` し、`cancelled` にして予約を取り消した（11:09:26）。予約に残ったメッセージは 0 件だった。
+
+**本物の brief の arm。** `scripts/verify_m3.py arm` が、cron `0 9 * * 1-5` と `Asia/Tokyo` から計算した次の回と、ストアの `armed_due_at` と、inbox の予約メッセージを peek した `scheduled_enqueue_time` を比べた（`10-arm-real-brief.txt`）。3つとも 2026-12-14（月）00:00 UTC（9:00 JST）で一致した。2026-12-11 は金曜なので、土日をまたいで月曜になる。`sync` を続けて2回実行しても「変更なし」だった（`06`、`08`）。
+
+**フォローアップが期限に起きる、取り消したものは起きない（完了条件の後半）。** `12-verify-followup.txt`。エージェントに次の3つを頼んだ。
+
+| | やったこと | 結果 |
+|---|---|---|
+| A | メンバーの依頼で `followup_set`（期限は約5分後） | 期限 11:26:19、worker が 11:26:21.38 に受けた（2.4 秒後）。run `b6597e89b2828875` が 11:26:21 に始まり、メモリを読み書きして 11:27:16 に `completed`。timer は `done` |
+| B | `followup_set` のあと、別の依頼で `followup_cancel` | ストアは `cancelled`、予約メッセージは取り消された（inbox の予約の一覧に残っていない）。期限（11:29:19）を過ぎても run は 0 件 |
+| C | ストアだけを `cancelled` にして、予約メッセージは残した（取り消しの2段目が失敗した状況） | 期限（11:26:39.69）に予約メッセージは届いた（enqueue 11:26:39.72）。worker は `判定=timer は cancelled` と記録して run にせず、メッセージを complete した。run は 0 件で、timer は `cancelled` のまま |
+
+A の run の中で、エージェントが起きたフォローアップ自身を `followup_cancel` で取り消そうとした。1回目の確認では、これが通って timer が `done` ではなく `cancelled` になった（`12a-followup-aborted-self-cancel.txt`）。起きた回（`fired_token` がある）のフォローアップの取り消しは断ることにした（`0d333d1`、16.5）。やり直した2回目では断られ、最終応答は「タイマーはすでに発火済み」と書いた。
+
+**予定の間は worker が 0 replica のまま、期限に起きる。** worker が 0 replica になるのを待ってから、フォローアップ D（約6分後）を予約した（`16-verify-scale.txt`）。予約の間、20 秒おきに `az containerapp replica list` を見た。期限までの15回の観測はすべて 0 replica だった（11:33:15 から 11:38:53）。期限は 11:39:05.96 で、worker が 1 replica になったのは 11:39:41 の観測だった。run `2c147d4f4d445711` は 11:39:32 に始まり（期限の 26.2 秒後、0 からの起動を含む）、11:39:50 に `completed` した。timer は `done`。予定のメッセージは、期限まで KEDA の数に入らず、期限に active になって worker を起こした。
+
+**テスト。** `uv run pytest` は 271 件が通る（偽の Service Bus と偽の Cosmos DB で、`reconcile` の全分岐、arm の順序と失敗、etag の衝突、取り消しの競合、sync の冪等、brief の既読、ツール、worker の失敗の振り分けを確かめる）。
+
+### 16.5 設計から変えたところ
+
+承認済みの形（D4 の変更。Service Bus の scheduled message を起こす時計にし、Cosmos DB の `timers` を正本にする）のうえで、実装で次の点を変えた、または決めた。
+
+- **D4 を変えた。** 当初の「1分ごとに Timer ストアを見る Scheduler」をやめて、Service Bus の scheduled message にした（ユーザーの決定、2026-12-11。9章）。待機中の料金がなく、期限からの遅れが秒単位で、動かすものが1つ少ない。代わりに、予約が失われたときにその回が起きない弱点があるので、`timers sync` で arm し直す。**Service Bus の重複検出には頼らない。** 冪等さは `reconcile`（token の照合）が持つ。
+- **照合は純関数 `reconcile`。** worker はタイマーの回を run の前に必ずストアと照らし、`Discard`（run にしない）、`Redelivery`（記録せず run へ）、`Fire`（回を記録して run へ）に分ける。取り消しや、config から外した schedule の予約が先に届いても、run にならない。
+- **arm の順序。** 予約してから、`armed_token` を etag つきでストアに書く。ぶつかったら予約を取り消す。予約だけが残る失敗（ストアへの書き込みの失敗）は、worker が照合で `Discard` する。
+- **次の回は `max(いま, 起きた回の予定)` から数える。** worker が止まっていた間の回を全部流さず、次の未来の回へ進む。
+- **`ToolContext` に clock を持たせなかった。** 時刻の判断（期限が過去、最短1分、最長30日）は `TimerService` が持ち、ツールは時刻を使わない。
+- **Triage の保留イベントの書き込みを、`upsert` から「なければ作る」に変えた。** Triage の再配信が、brief の既読の印を消さないため。Triage を再デプロイした。
+- **`RunRecord` に `final_text` と `pending_event_ids` を足した。** brief の結果と、どの保留イベントを読んだかを、コンソールと確認 script が見るため。
+- **brief が読む保留は 50 件まで。** 超えた分は「省略した」と書き、次の brief が読む。
+- **`sync` は 10 分の猶予を持つ。** 予定から 10 分以内は「arm 済みで、まだ起きていない」とみなす。config にある `cancelled` の schedule は `active` に戻す。
+- **起きたフォローアップの取り消しは断る。** run の中で自分を取り消すと `done` のはずが `cancelled` になる（Azure で見つけた。16.4）。
+- **起きたフォローアップが dead-letter になったら `done` にして閉じる。** 失敗した run の timer を `active` のまま残さない。
+- **arm に失敗したバッチは、全体を abandon して後退する。** 一部だけを run にしない。
+- **プロジェクトのタイムゾーンは `config/schedules.yaml` から取る。** プロンプトの現在時刻の表示だけに使う。cron の解釈は schedule ごとの `timezone`。
+- **12.3 の「同じワークフローの失敗を10分で1件にまとめる」は M3 に入れなかった。** まとめるのに要るのはタイマーではなく Triage の状態なので、M6 か M7 に回す。
+- **4.5 の「毎回の run の最初に保留イベントを読む」は、brief だけにした。** どの run が既読にするかを決める必要があるため。広げるのは後の課題。
+- **予約メッセージには TTL を設定しない。** TTL は送信時刻でなく enqueue 時刻（＝期限）から数えるので、遠い期限でも先に減らない。M3 は設定せず、キューの既定に任せる（16.7）。
+
+### 16.6 まだ確かめていないこと
+
+- **本物の 9:00 JST の brief が起きること。** 次の回は 2026-12-14 00:00 UTC に arm されている（peek で確認）が、起きる瞬間は待っていない。同じ仕組み（予約メッセージ、照合、arm し直し）は、仮の schedule で 2 回続けて確かめた。
+- **worker が run の途中で落ちたときの再配信。** `Redelivery` と `complete` の冪等さは単体テストで確かめたが、Azure で worker を落としては確かめていない。
+- **Cosmos DB の etag の衝突（412）を Azure で起こすこと。** 衝突後の再読と再試行は、偽のストアが衝突を返す単体テストで確かめた。
+- **arm が失われたときの `sync` による復旧。** inbox の作り直しなどで予約が消えた状況は、Azure では作っていない（単体テストで確かめた）。
+- **サマータイムをまたぐ cron。** cronsim が扱う（単体テストで、`America/New_York` の 2026-03-08 の切り替えをまたぐ回を確かめた）が、実機の Azure では日本時間の schedule だけを動かした。
+- **`sync` の定期実行。** 手で回す。arm を失った schedule は、`sync` を回すまで起きない。
+- **brief の結果を人に届けること。** run の記録の `final_text` に残るだけで、Teams には出ない（M4）。
+- **brief 以外の run が保留イベントを読むこと。** M3 では brief だけが読む。
+- **0 からの起動の遅れ。** 16.4 の数字は1回ずつの実測で、ばらつきは測っていない。
+
+### 16.7 出典
+
+| 確かめたこと | 出典 | 済 / 抜粋 |
+|---|---|---|
+| scheduled message を送ると SequenceNumber が返り、それで取り消せる。取り消しと有効化がほぼ同時のとき、取り消しても届くことがある | [Service Bus のメッセージの sequencing と scheduled messages](https://learn.microsoft.com/azure/service-bus-messaging/message-sequencing#scheduled-messages) | 済。session つきのキューで使えること、有効になる前に peek できることは実測（`11`、`10`） |
+| scheduled message の TTL は、送信時でなく enqueue 時から数える | [Message expiration（TTL）](https://learn.microsoft.com/azure/service-bus-messaging/message-expiration#scheduled-messages) | 済 |
+| etag（`If-Match`）が合わなければ 412 で拒否される。読み直して再試行する | [Transactions and optimistic concurrency control](https://learn.microsoft.com/azure/cosmos-db/database-transactions-optimistic-concurrency#optimistic-concurrency-control) | 済 |
+| 412 は SDK が自動では再試行しない（アプリが読み直して再試行する）。409 は同じ id があること | [Design resilient applications with Azure Cosmos DB SDKs](https://learn.microsoft.com/azure/cosmos-db/conceptual-resilient-sdk-applications#should-my-application-retry-on-errors) | 済 |
+| 部分更新（patch）。`set` は項目がなければ作る。1回に 10 操作まで | [Partial document update](https://learn.microsoft.com/azure/cosmos-db/partial-document-update) | 済。brief の既読は `set` の2操作（`read_by`、`read_at`） |
+| Python SDK の `replace_item` と `patch_item` の `etag`、`match_condition` | [ContainerProxy](https://learn.microsoft.com/python/api/azure-cosmos/azure.cosmos.containerproxy?view=azure-python) | 済。`IfNotModified` で使う |
+| 予定中のメッセージ（scheduled）は KEDA の `messageCount` に数えられず、worker は 0 のまま。active になると起きる | `m3-spike/keda_replicas.txt`（実測）と 16.4 | 実測 |
+| cron の解釈（`cronsim`）とサマータイム | [cronsim](https://github.com/cuu508/cronsim)（ライブラリの説明）、`tzdata` | 抜粋（Azure のサービス仕様ではない） |
+
 ## 参考
 
 - [Building always-on agents（Anthropic）](https://claude.com/resources/articles/building-always-on-agents)
