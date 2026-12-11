@@ -1,0 +1,14 @@
+# 周期の仕事（設計書 4.4）。Timer ストアへの反映は `uv run python scripts/timers_sync.py`（冪等）。
+# timezone は cron の解釈と、エージェントに渡す現在時刻に使う。
+projects:
+  checkout-demo:
+    tenant_id: contoso
+    timezone: Asia/Tokyo
+    schedules:
+      - schedule_id: morning-brief
+        cron: "0 9 * * 1-5" # 平日の朝9時
+        include_pending: true
+        note: >-
+          Morning brief. Report the pending events below to the project as one short summary:
+          what happened since the last brief, what needs a person's attention first, and
+          anything that looks stuck. Do not repeat what is already in memory unless it changed.

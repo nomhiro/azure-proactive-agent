@@ -59,6 +59,10 @@ class Timer(BaseModel):
         return self
 
 
+class TimerConflict(Exception):
+    """ストアへの書き込みが、読んだあとの更新とぶつかった（etag が合わない、すでにある）。"""
+
+
 def new_arm_token() -> str:
     return secrets.token_hex(8)
 

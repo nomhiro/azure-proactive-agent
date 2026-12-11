@@ -3,8 +3,9 @@
 | コンテナー | パーティションキー | 書く人 |
 |---|---|---|
 | decisions | /event_key | Triage（判断ログ。重複として捨てたものも含む） |
-| pending | /project_id | Triage（record の保留イベント。M3 の brief が読む） |
+| pending | /project_id | Triage（record の保留イベント）。worker の brief が読んで既読にする |
 | runs | /project_id | worker（run の記録） |
+| timers | /project_id | worker（フォローアップ、起きた回の記録）、`timers sync`（schedule） |
 
 認証は Entra ID のみ（ローカル認証は無効）。
 """
@@ -15,17 +16,24 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, Literal
 
+from azure.core import MatchConditions
 from azure.core.credentials import TokenCredential
 from azure.cosmos import ContainerProxy, CosmosClient
-from azure.cosmos.exceptions import CosmosResourceExistsError, CosmosResourceNotFoundError
+from azure.cosmos.exceptions import (
+    CosmosAccessConditionFailedError,
+    CosmosResourceExistsError,
+    CosmosResourceNotFoundError,
+)
 from pydantic import BaseModel, ConfigDict
 
 from proactive_agent.config import CosmosSettings
+from proactive_agent.timers import Timer, TimerConflict, TimerKind
 from proactive_agent.triage import PendingEvent, TriageDecision
 
 DECISIONS = "decisions"
 PENDING = "pending"
 RUNS = "runs"
+TIMERS = "timers"
 
 
 class RunRecord(BaseModel):
@@ -44,6 +52,10 @@ class RunRecord(BaseModel):
     round_trips: int | None = None
     tool_names: list[str] = []
     error: str | None = None
+    # エージェントの最後の応答。brief が「届いた」ことを、Teams（M4）の前にここで見る。
+    final_text: str | None = None
+    # この run のプロンプトに入れた保留イベント（brief だけ）。二度渡していないことの証拠。
+    pending_event_ids: list[str] = []
 
 
 def _dump(model: BaseModel) -> dict[str, Any]:
@@ -92,8 +104,52 @@ class CosmosPendingStore:
     def __init__(self, container: ContainerProxy) -> None:
         self._container = container
 
-    def upsert(self, item: PendingEvent) -> None:
-        self._container.upsert_item(_dump(item))
+    def add(self, item: PendingEvent) -> None:
+        """なければ書く。すでにあれば何もしない（Triage の再配信が、既読の印を消さないように）。"""
+        try:
+            self._container.create_item(_dump(item))
+        except CosmosResourceExistsError:
+            pass
+
+    def unread_for_brief(
+        self, project_id: str, brief_event_id: str, limit: int
+    ) -> list[PendingEvent]:
+        """未読か、同じ brief（timer の event_id）がすでに既読にしたもの。やり直しで同じ集合になる。
+
+        M2 までに書かれた文書には read_by がないので、未定義も未読として数える。
+        """
+        items = self._container.query_items(
+            "SELECT * FROM c WHERE c.project_id = @project AND "
+            "(NOT IS_DEFINED(c.read_by) OR IS_NULL(c.read_by) OR c.read_by = @brief) "
+            "ORDER BY c.received_at OFFSET 0 LIMIT @limit",
+            parameters=[
+                {"name": "@project", "value": project_id},
+                {"name": "@brief", "value": brief_event_id},
+                {"name": "@limit", "value": limit},
+            ],
+            partition_key=project_id,
+        )
+        return [PendingEvent.model_validate(i) for i in items]
+
+    def mark_read(self, items: Sequence[PendingEvent], brief_event_id: str, at: datetime) -> None:
+        """既読にする。patch なので他の項目に触れず、同じ印を何度付けてもよい。"""
+        for item in items:
+            self._container.patch_item(
+                item.id,
+                partition_key=item.project_id,
+                patch_operations=[
+                    {"op": "set", "path": "/read_by", "value": brief_event_id},
+                    {"op": "set", "path": "/read_at", "value": at.isoformat()},
+                ],
+            )
+
+    def get(self, project_id: str, item_id: str) -> PendingEvent | None:
+        try:
+            return PendingEvent.model_validate(
+                self._container.read_item(item_id, partition_key=project_id)
+            )
+        except CosmosResourceNotFoundError:
+            return None
 
 
 class CosmosRunStore:
@@ -103,6 +159,28 @@ class CosmosRunStore:
     def record(self, run: RunRecord) -> None:
         self._container.upsert_item(_dump(run))
 
+    def recent(self, limit: int) -> list[RunRecord]:
+        items = self._container.query_items(
+            "SELECT * FROM c ORDER BY c.started_at DESC OFFSET 0 LIMIT @limit",
+            parameters=[{"name": "@limit", "value": limit}],
+            enable_cross_partition_query=True,
+        )
+        return [RunRecord.model_validate(i) for i in items]
+
+    def for_event_id_prefix(self, project_id: str, prefix: str) -> list[RunRecord]:
+        """event_id が prefix で始まるイベントを含む run（タイマーの回は `timer_id:` で始まる）。"""
+        items = self._container.query_items(
+            "SELECT * FROM c WHERE c.project_id = @project AND EXISTS "
+            "(SELECT VALUE e FROM e IN c.event_ids WHERE STARTSWITH(e, @prefix)) "
+            "ORDER BY c.started_at",
+            parameters=[
+                {"name": "@project", "value": project_id},
+                {"name": "@prefix", "value": prefix},
+            ],
+            partition_key=project_id,
+        )
+        return [RunRecord.model_validate(i) for i in items]
+
     def for_event_keys(self, event_keys: Sequence[str]) -> list[RunRecord]:
         items = self._container.query_items(
             "SELECT * FROM c WHERE EXISTS "
@@ -111,6 +189,60 @@ class CosmosRunStore:
             enable_cross_partition_query=True,
         )
         return [RunRecord.model_validate(i) for i in items]
+
+
+class CosmosTimerStore:
+    def __init__(self, container: ContainerProxy) -> None:
+        self._container = container
+
+    def get(self, project_id: str, timer_id: str) -> Timer | None:
+        try:
+            return Timer.model_validate(
+                self._container.read_item(timer_id, partition_key=project_id)
+            )
+        except CosmosResourceNotFoundError:
+            return None
+
+    def create(self, timer: Timer) -> Timer:
+        try:
+            return Timer.model_validate(self._container.create_item(_dump(timer)))
+        except CosmosResourceExistsError as e:
+            raise TimerConflict(f"timer {timer.id} はすでにある") from e
+
+    def replace(self, timer: Timer) -> Timer:
+        if timer.etag is None:
+            raise ValueError("etag のない Timer は置き換えられない（読んだものを変えて渡す）")
+        try:
+            replaced = self._container.replace_item(
+                timer.id,
+                _dump(timer),
+                etag=timer.etag,
+                match_condition=MatchConditions.IfNotModified,
+            )
+        except CosmosAccessConditionFailedError as e:
+            raise TimerConflict(f"timer {timer.id} が読んだあとに更新された") from e
+        return Timer.model_validate(replaced)
+
+    def list_for_project(self, project_id: str, kind: TimerKind) -> list[Timer]:
+        items = self._container.query_items(
+            "SELECT * FROM c WHERE c.project_id = @project AND c.kind = @kind",
+            parameters=[
+                {"name": "@project", "value": project_id},
+                {"name": "@kind", "value": kind},
+            ],
+            partition_key=project_id,
+        )
+        return [Timer.model_validate(i) for i in items]
+
+    def list_config_schedules(self) -> list[Timer]:
+        items = self._container.query_items(
+            "SELECT * FROM c WHERE c.created_by = 'config'", enable_cross_partition_query=True
+        )
+        return [Timer.model_validate(i) for i in items]
+
+    def all(self) -> list[Timer]:
+        items = self._container.query_items("SELECT * FROM c", enable_cross_partition_query=True)
+        return [Timer.model_validate(i) for i in items]
 
 
 class Containers:
@@ -123,3 +255,4 @@ class Containers:
         self.decisions = CosmosDecisionStore(database.get_container_client(DECISIONS))
         self.pending = CosmosPendingStore(database.get_container_client(PENDING))
         self.runs = CosmosRunStore(database.get_container_client(RUNS))
+        self.timers = CosmosTimerStore(database.get_container_client(TIMERS))

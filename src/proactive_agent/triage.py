@@ -63,7 +63,7 @@ class TriageDecision(BaseModel):
 
 
 class PendingEvent(BaseModel):
-    """record の保留イベント。M3 の朝の brief が読む。コンテナー pending（/project_id）。"""
+    """record の保留イベント。brief が読んで既読にする。コンテナー pending（/project_id）。"""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -78,6 +78,9 @@ class PendingEvent(BaseModel):
     received_at: datetime
     decision_id: str
     reason: str
+    # brief が既読にした印（M3）。read_by は、既読にした timer イベントの event_id。
+    read_by: str | None = None
+    read_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -105,7 +108,9 @@ class DecisionStore(Protocol):
 
 
 class PendingStore(Protocol):
-    def upsert(self, item: PendingEvent) -> None: ...
+    def add(self, item: PendingEvent) -> None:
+        """なければ書く。すでにあれば何もしない（再配信で、既読の印を消さない）。"""
+        ...
 
 
 class InboxSender(Protocol):
@@ -311,7 +316,7 @@ def _deliver(doc: TriageDecision, event: GatewayEvent, deps: TriageDeps) -> None
             )
         )
     elif doc.decision == "record":
-        deps.pending.upsert(
+        deps.pending.add(
             PendingEvent(
                 id=event_id,
                 project_id=doc.project_id,

@@ -192,3 +192,19 @@ def test_decisions_for_the_same_event_share_a_partition_key_and_distinct_ids():
     triage_one(event, 2, h.deps)
     assert {d.event_key for d in h.decisions.docs.values()} == {event.event_key}
     assert len(set(h.decisions.docs)) == 2
+
+
+def test_redelivery_after_a_brief_read_the_pending_event_does_not_unread_it():
+    """record の配信のあとで落ちて再配信されても、brief が付けた既読の印は消えない。"""
+    h = make_harness()
+    event = github_event("pr-opened", delivery_id="a")
+    h.decisions.fail_replace_once = True  # pending に書いたあと、delivered にする前に落ちる
+    with pytest.raises(RuntimeError):
+        triage_one(event, 1, h.deps)
+    (item,) = h.pending.items.values()
+    h.pending.mark_read([item], "sched-morning-brief:t1", h.deps.clock())
+
+    triage_one(event, 1, h.deps)  # 再配信
+
+    (after,) = h.pending.items.values()
+    assert after.read_by == "sched-morning-brief:t1"

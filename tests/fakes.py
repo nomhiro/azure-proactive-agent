@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from proactive_agent.console.samples import BY_KEY
@@ -11,6 +12,8 @@ from proactive_agent.events import InboxEvent
 from proactive_agent.gateway import GatewayEvent
 from proactive_agent.registry import Config, load_config
 from proactive_agent.store import RunRecord
+from proactive_agent.timer_service import TimerService
+from proactive_agent.timers import Timer, TimerConflict, TimerKind
 from proactive_agent.triage import (
     Decision,
     ModelVerdict,
@@ -100,11 +103,29 @@ class FakeDecisions:
 
 
 class FakePending:
+    """Cosmos DB の pending と同じく、add は先にあるものを上書きしない。"""
+
     def __init__(self) -> None:
         self.items: dict[str, PendingEvent] = {}
 
-    def upsert(self, item: PendingEvent) -> None:
-        self.items[item.id] = item
+    def add(self, item: PendingEvent) -> None:
+        self.items.setdefault(item.id, item)
+
+    def unread_for_brief(
+        self, project_id: str, brief_event_id: str, limit: int
+    ) -> list[PendingEvent]:
+        found = [
+            i
+            for i in self.items.values()
+            if i.project_id == project_id and i.read_by in (None, brief_event_id)
+        ]
+        return sorted(found, key=lambda i: (i.received_at, i.id))[:limit]
+
+    def mark_read(self, items: Sequence[PendingEvent], brief_event_id: str, at: datetime) -> None:
+        for item in items:
+            self.items[item.id] = self.items[item.id].model_copy(
+                update={"read_by": brief_event_id, "read_at": at}
+            )
 
 
 class FakeInbox:
@@ -193,3 +214,105 @@ class FakeRuns:
     @property
     def statuses(self) -> list[str]:
         return [r.status for r in self.history]
+
+
+# ---- M3: Timers の偽物 ----
+
+
+class FakeTimerStore:
+    """Cosmos DB の timers と同じく、etag が合うときだけ置き換える。"""
+
+    def __init__(self) -> None:
+        self.docs: dict[tuple[str, str], Timer] = {}
+        self._version = 0
+        self.conflicts_to_inject = (
+            0  # 次の replace を、この回数だけ他者の更新とぶつかったことにする
+        )
+
+    def _stamp(self, timer: Timer) -> Timer:
+        self._version += 1
+        return timer.model_copy(update={"etag": f'"{self._version}"'})
+
+    def get(self, project_id: str, timer_id: str) -> Timer | None:
+        return self.docs.get((project_id, timer_id))
+
+    def create(self, timer: Timer) -> Timer:
+        key = (timer.project_id, timer.id)
+        if key in self.docs:
+            raise TimerConflict("すでにある")
+        self.docs[key] = self._stamp(timer)
+        return self.docs[key]
+
+    def replace(self, timer: Timer) -> Timer:
+        key = (timer.project_id, timer.id)
+        stored = self.docs.get(key)
+        if self.conflicts_to_inject > 0:
+            self.conflicts_to_inject -= 1
+            self.docs[key] = self._stamp(stored)  # 他者が書いた（etag だけ進む）
+            raise TimerConflict("etag が合わない")
+        if stored is None or stored.etag != timer.etag:
+            raise TimerConflict("etag が合わない")
+        self.docs[key] = self._stamp(timer)
+        return self.docs[key]
+
+    def list_for_project(self, project_id: str, kind: TimerKind) -> list[Timer]:
+        return [t for t in self.docs.values() if t.project_id == project_id and t.kind == kind]
+
+    def list_config_schedules(self) -> list[Timer]:
+        return [t for t in self.docs.values() if t.created_by == "config"]
+
+    def only(self) -> Timer:
+        (timer,) = self.docs.values()
+        return timer
+
+
+class FakeScheduler:
+    """Service Bus の scheduled message。予定の間は scheduled に、届いたら arrive で取り出す。"""
+
+    def __init__(self) -> None:
+        self.scheduled: dict[int, tuple[InboxEvent, datetime]] = {}
+        self.cancelled: list[int] = []
+        self._next_sequence = 100
+        self.fail_cancel = False
+        self.fail_schedule = False
+
+    def schedule(self, event: InboxEvent, due_at: datetime) -> int:
+        if self.fail_schedule:
+            raise RuntimeError("Service Bus に届かない")
+        self._next_sequence += 1
+        self.scheduled[self._next_sequence] = (event, due_at)
+        return self._next_sequence
+
+    def cancel(self, sequence_number: int) -> None:
+        if self.fail_cancel:
+            raise RuntimeError("取り消せない")
+        self.scheduled.pop(sequence_number, None)
+        self.cancelled.append(sequence_number)
+
+    def events(self) -> list[InboxEvent]:
+        return [e for e, _ in self.scheduled.values()]
+
+    def arrive(self, sequence_number: int | None = None) -> InboxEvent:
+        """予定の時刻が来て、inbox に届いたことにする。番号がなければ唯一のもの。"""
+        if sequence_number is None:
+            (sequence_number,) = self.scheduled
+        event, _ = self.scheduled[sequence_number]
+        return event
+
+
+@dataclass
+class TimerHarness:
+    store: FakeTimerStore
+    scheduler: FakeScheduler
+    now: datetime
+    service: TimerService = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.service = TimerService(self.store, self.scheduler, clock=lambda: self.now)
+
+    def advance(self, **delta) -> None:
+        self.now = self.now + timedelta(**delta)
+
+
+def make_timer_harness(now: datetime = NOW) -> TimerHarness:
+    return TimerHarness(FakeTimerStore(), FakeScheduler(), now)
