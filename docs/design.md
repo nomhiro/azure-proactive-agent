@@ -1453,7 +1453,7 @@ Ingest と Triage を通る経路（`checkout-demo` に「main の CI が失敗�
 | 同じオリジンと別のオリジンの POST（フォーム。bearer 付き） | 同じオリジン（`Origin` = 公開の URL）は 303。別のオリジンは 403。`Host` が公開の FQDN と一致することも、この POST で確かめた | `51-origin.txt` |
 | 画面の配信 | `/`、`/p/verify-m4`、`/static/chat.js`、`/static/chat.css` が 200、CSP 付き。`/p/<知らないプロジェクト>` は 404。`/p/verify-m4` に、スレッド 7 件、エージェントのメッセージ 12 件、メンバーのメッセージ 6 件が出た | `54-pages.txt` |
 | コールドスタート | 0 replica のチャットに、未認証の GET を 1 回送ったところ、401 が返るまで **45 秒**（replica の起動を待つ。Easy Auth は replica の中で動くので、認証されない要求でも起こす）。worker と dispatcher の起動は上の行のとおり | `48-edge-cold-note.txt`、`49-post.txt` |
-| 後始末 | 確認が終わって、chat、worker、dispatcher が 0 replica に戻る（最後の要求の約 12 分後に 3 つとも 0。worker と dispatcher は約 7 分後には 0 で、chat が最後だった） | `53-status-final.txt` |
+| 後始末 | 確認が終わって、chat、worker、dispatcher が 0 replica に戻る（worker と dispatcher は 23:36 には 0、chat は 23:42 に 0。chat への最後の要求は 23:3x の画面の確認で、再送の観察は 23:33 まで JSON の口を取り続けた） | `53-status-final.txt` |
 
 単体テスト（`tests/test_chat_app.py`。全体で 371 件が通る）で確かめたこと。(1) `author.id` と `actor_id` は、リクエストの本文やフォームではなく、プラットフォームの見出しの `oid` から決まる。偽の `-ID`、`-NAME` 見出しは使われない。(2) 見出しがない、Base64 でない、`oid` が GUID でないときは 401 で、何も書かれない。(3) 同じ `message_id` の再送は chat に 1 件で、inbox へは同じ `event_id` で届く。inbox への送信が失敗した（503）あとの再送は、保存された本文を送る。別の人が使った `message_id` は 409。(4) 新しいスレッドの `key` は ID から決まる。(5) 返信は既存のスレッドの `key` を使い、スレッドや ID が不正なら何も書かない。(6) エージェントとメンバーの文字列（`<script>` など）は、ページに出るときエスケープされる。(7) 別のオリジンの POST は 403、CSP にインラインを許す記述がない。(8) プロジェクト一覧が `checkout-demo` と `verify-m4` を含む。
 
