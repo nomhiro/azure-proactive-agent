@@ -59,7 +59,6 @@ LOCK_RENEW_SECONDS = 600  # 1つの session を持ち続ける上限（再試行
 MAX_IN_PROCESS_ATTEMPTS = 5
 BACKOFF_BASE_SECONDS = 1.0
 BACKOFF_CAP_SECONDS = 30.0  # Retry-After がこれより長いときは待たずに abandon する
-FIRST_DELIVERY = 0  # Python SDK の delivery_count は、最初の配信が 0（M1 のログで確かめた）
 
 Outcome = Literal["delivered", "already_delivered"]
 
@@ -157,8 +156,12 @@ def parse_faults(spec: str | None) -> Faults:
 
 
 class FaultInjectingAdapter:
-    """アダプターを包んで、決めた障害を起こす。判断は行の試した回数と delivery_count だけで、
-    プロセスが落ちて再起動しても同じに働く。"""
+    """アダプターを包んで、決めた障害を起こす。判断は行に残した試した回数（attempts）だけで、
+    プロセスが落ちて再起動しても同じに働く。
+
+    落とす条件に Service Bus の delivery_count は使えない。プロセスが落ちて接続が切れると、
+    未確定のメッセージは解放されて直ちに再配信され、delivery_count は増えない
+    （Azure で確かめた。17.4）。delivery_count == 0 で落とすと、再起動のたびに落ちる。"""
 
     def __init__(
         self, inner: ChannelAdapter, faults: Faults, crash: Callable[[], None] | None = None
@@ -174,7 +177,8 @@ class FaultInjectingAdapter:
                 retry_after=1.0,
             )
         outcome = self._inner.deliver(message, ctx)
-        if self._faults.crash_after_deliver and ctx.delivery_count == FIRST_DELIVERY:
+        # transient の失敗を使い切った次の試行（最初に配信が通る試行）で、1回だけ落とす
+        if self._faults.crash_after_deliver and ctx.attempt == self._faults.transient + 1:
             log.warning(
                 "注入した障害: message=%s を配信した直後に落とす（sent は書かない）", message.id
             )

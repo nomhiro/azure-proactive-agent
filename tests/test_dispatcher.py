@@ -198,7 +198,8 @@ def test_crash_after_deliver_then_redelivery_leaves_one_chat_message():
     assert (crashed.status, crashed.attempts) == ("pending", 1)  # sent は書けていない
     assert len(rig.chat.in_thread(PROJECT, "ci-main")) == 1  # 配信はされていた
 
-    result, receiver = rig.handle(request(message.id, delivery_count=1))
+    # 落ちて接続が切れると、メッセージは解放されて直ちに戻る。delivery_count は増えない
+    result, receiver = rig.handle(request(message.id, delivery_count=0))
 
     stored = rig.outbox.get(PROJECT, message.id)
     assert result == "completed" and receiver.settled == {message.id: "complete"}
@@ -214,15 +215,26 @@ def test_redelivery_of_a_delivered_message_takes_the_already_exists_path(
     with pytest.raises(Crash):
         rig.handle(request(message.id))
     with caplog.at_level("INFO"):
-        rig.handle(request(message.id, delivery_count=1))
+        rig.handle(request(message.id, delivery_count=0))
     assert any("すでにある（conflict）" in r.message for r in caplog.records)
 
 
-def test_crash_fault_fires_only_on_the_first_delivery():
+def test_crash_fault_fires_only_on_the_first_attempt_whatever_the_delivery_count():
     rig = Rig(Faults(crash_after_deliver=True))
     message = rig.add()
-    result, _ = rig.handle(request(message.id, delivery_count=1))
+    rig.outbox.begin_attempt(message)  # 前のプロセスが1回試して落ちた（行の attempts が 1）
+    result, _ = rig.handle(request(message.id, delivery_count=0))
     assert result == "completed"
+
+
+def test_crash_fault_waits_for_the_transient_failures_to_run_out():
+    rig = Rig(Faults(transient=1, crash_after_deliver=True))
+    message = rig.add()
+    with pytest.raises(Crash):
+        rig.handle(request(message.id))
+    crashed = rig.outbox.get(PROJECT, message.id)
+    assert crashed.attempts == 2  # 1回目は注入した一時的な失敗、2回目で配信して落ちた
+    assert len(rig.chat.in_thread(PROJECT, "ci-main")) == 1
 
 
 def test_missing_row_and_unreadable_request_are_dead_lettered():
