@@ -19,6 +19,11 @@ param workerImage string
 param ingestImage string
 param triageImage string
 param dispatcherImage string
+param chatImage string
+@minLength(36)
+@maxLength(36)
+@description('チャットアプリのサインインに使う Entra のアプリ登録の client ID（scripts/setup_chat_auth.py が作り、azd env の AZURE_CHAT_CLIENT_ID に入れる）。空だと認証なしで公開してしまうので、空のままではデプロイを通さない。')
+param chatClientId string
 
 // 命名: 略称 + リソーストークン。
 var abbrs = {
@@ -35,6 +40,7 @@ var abbrs = {
   ingestApp: 'ca-ingest-'
   triageApp: 'ca-triage-'
   dispatcherApp: 'ca-dispatcher-'
+  chatApp: 'ca-chat-'
   foundryAccount: 'aif-'
   foundryProject: 'proj-'
 }
@@ -43,6 +49,7 @@ var workerIdentityName = '${abbrs.managedIdentity}${resourceToken}'
 var ingestIdentityName = '${abbrs.managedIdentity}ingest-${resourceToken}'
 var triageIdentityName = '${abbrs.managedIdentity}triage-${resourceToken}'
 var dispatcherIdentityName = '${abbrs.managedIdentity}dispatcher-${resourceToken}'
+var chatIdentityName = '${abbrs.managedIdentity}chat-${resourceToken}'
 var keyVaultName = '${abbrs.keyVault}${resourceToken}'
 var storageAccountName = '${abbrs.storageAccount}${resourceToken}'
 var cosmosAccountName = '${abbrs.cosmosAccount}${resourceToken}'
@@ -54,6 +61,7 @@ var workerAppName = '${abbrs.containerApp}${resourceToken}'
 var ingestAppName = '${abbrs.ingestApp}${resourceToken}'
 var triageAppName = '${abbrs.triageApp}${resourceToken}'
 var dispatcherAppName = '${abbrs.dispatcherApp}${resourceToken}'
+var chatAppName = '${abbrs.chatApp}${resourceToken}'
 
 // 固定の名前。後のマイルストーンのコードがこの名前を前提にする。
 var memoryContainerName = 'memory'
@@ -80,6 +88,11 @@ var triagePrincipal = {
 // M4。Dispatcher（outbox を読んで配信する）も別の ID にする。
 var dispatcherPrincipal = {
   principalId: dispatcherIdentity.outputs.principalId
+  principalType: 'ServicePrincipal'
+}
+// M4（単位 b）。チャットアプリ（メンバーの書き込みを chat に書き、inbox に送る）も別の ID にする。
+var chatPrincipal = {
+  principalId: chatIdentity.outputs.principalId
   principalType: 'ServicePrincipal'
 }
 var developerPrincipals = empty(principalId)
@@ -166,6 +179,16 @@ module dispatcherIdentity 'br/public:avm/res/managed-identity/user-assigned-iden
   name: 'dispatcher-identity'
   params: {
     name: dispatcherIdentityName
+    location: location
+    tags: tags
+  }
+}
+
+// チャットアプリの ID（M4）。
+module chatIdentity 'br/public:avm/res/managed-identity/user-assigned-identity:0.6.0' = {
+  name: 'chat-identity'
+  params: {
+    name: chatIdentityName
     location: location
     tags: tags
   }
@@ -297,9 +320,10 @@ module cosmos 'br/public:avm/res/document-db/database-account:0.21.2' = {
       }
     ]
     // Cosmos DB のデータプレーンのロールは ARM の RBAC ではなく、アカウント内の SQL ロール。
-    // Triage には decisions と pending への書き込みが、Dispatcher には outbox と chat への書き込みが要る。コンテナーのスコープに狭めると SDK の
+    // Triage には decisions と pending への書き込みが、Dispatcher には outbox と chat への書き込みが、
+    // チャットアプリには chat の読み書きが要る。コンテナーのスコープに狭めると SDK の
     // メタデータの読み出しが通らないおそれがあるので、アカウントのスコープにした（15章）。
-    sqlRoleAssignments: map(concat(dataPlanePrincipals, [triagePrincipal, dispatcherPrincipal]), p => {
+    sqlRoleAssignments: map(concat(dataPlanePrincipals, [triagePrincipal, dispatcherPrincipal, chatPrincipal]), p => {
       roleDefinitionId: 'Cosmos DB Built-in Data Contributor'
       principalId: p.principalId
     })
@@ -347,8 +371,12 @@ module serviceBus 'br/public:avm/res/service-bus/namespace:0.17.2' = {
         // 窓は1時間。Triage の再配信はロックの期限切れで数分後に来うるので、その間を覆う。
         requiresDuplicateDetection: true
         duplicateDetectionHistoryTimeWindow: 'PT1H'
-        // inbox に書くのは Triage（M2）だけ。読むのは worker（Data Owner）。
-        roleAssignments: assignRole([triagePrincipal], 'Azure Service Bus Data Sender')
+        // inbox に書くのは Triage（M2）とチャットアプリ（M4。member_message）。読むのは worker（Data Owner）。
+        // チャットアプリの送信は、この inbox のキューのスコープだけに絞る。
+        roleAssignments: concat(
+          assignRole([triagePrincipal], 'Azure Service Bus Data Sender'),
+          assignRole([chatPrincipal], 'Azure Service Bus Data Sender')
+        )
       }
       {
         // source と id から決めたメッセージ ID で重複検出する。窓は 10 分（既定と同じ値を明示）。
@@ -380,7 +408,7 @@ module containerRegistry 'br/public:avm/res/container-registry/registry:0.13.3' 
     networkRuleSetDefaultAction: 'Allow'
     // イメージを引くのは worker の ID だけ。
     roleAssignments: assignRole(
-      [workerPrincipal, ingestPrincipal, triagePrincipal, dispatcherPrincipal],
+      [workerPrincipal, ingestPrincipal, triagePrincipal, dispatcherPrincipal, chatPrincipal],
       'AcrPull'
     )
   }
@@ -758,6 +786,113 @@ module dispatcherApp 'br/public:avm/res/app/container-app:0.23.1' = {
   }
 }
 
+// チャットアプリ（M4 単位 b）。メンバーが Entra ID でサインインして使う Web 画面。外部に公開する。
+// 守りは Container Apps 組み込みの認証（Easy Auth）。サインインしていない要求は、アプリに届く前に
+// 止まる（下の chatAuth）。イメージは同じで、PROACTIVE_ROLE=chat。
+// 初回の provision は仮のイメージ（80 番）なので、ingest と同じく targetPort を切り替える。
+var chatOnPlaceholderImage = !contains(chatImage, '.azurecr.io')
+
+module chatApp 'br/public:avm/res/app/container-app:0.23.1' = {
+  name: 'chat-app'
+  params: {
+    name: chatAppName
+    location: location
+    tags: union(tags, { 'azd-service-name': 'chat' })
+    environmentResourceId: containerAppsEnvironment.outputs.resourceId
+    workloadProfileName: 'Consumption'
+    activeRevisionsMode: 'Single'
+    ingressExternal: true
+    ingressTargetPort: chatOnPlaceholderImage ? 80 : 8080
+    ingressTransport: 'http'
+    // Easy Auth は HTTPS だけで使う（Learn: Container Apps の認証の「考慮事項」）。
+    ingressAllowInsecure: false
+    managedIdentities: {
+      userAssignedResourceIds: [chatIdentity.outputs.resourceId]
+    }
+    registries: [
+      {
+        server: containerRegistry.outputs.loginServer
+        identity: chatIdentity.outputs.resourceId
+      }
+    ]
+    containers: [
+      {
+        name: 'chat'
+        image: chatImage
+        resources: {
+          cpu: json('0.25')
+          memory: '0.5Gi'
+        }
+        env: [
+          { name: 'PROACTIVE_ROLE', value: 'chat' }
+          { name: 'PORT', value: '8080' }
+          { name: 'AZURE_CLIENT_ID', value: chatIdentity.outputs.clientId }
+          { name: 'AZURE_SERVICEBUS_ENDPOINT', value: serviceBus.outputs.serviceBusEndpoint }
+          { name: 'AZURE_COSMOS_ENDPOINT', value: cosmos.outputs.endpoint }
+          { name: 'AZURE_COSMOS_DATABASE_NAME', value: cosmosDatabaseName }
+        ]
+      }
+    ]
+    scaleSettings: {
+      minReplicas: 0
+      maxReplicas: 2
+      rules: [
+        {
+          name: 'http'
+          http: {
+            metadata: {
+              concurrentRequests: '20'
+            }
+          }
+        }
+      ]
+    }
+  }
+}
+
+resource chatAppResource 'Microsoft.App/containerApps@2025-01-01' existing = {
+  name: chatAppName
+  dependsOn: [chatApp]
+}
+
+// 認証は「要求する」。ブラウザーはサインイン（Entra ID）へ転送される。クライアントシークレットは
+// 持たない（シークレットなしでは implicit flow になり、ID トークンだけが返る。アプリが要るのは
+// 「だれか」だけで、ユーザーとして別の API を呼ばない）。
+// 確認の script が bearer トークンで API を呼べるよう、allowedAudiences に api://<client ID> を足す
+// （client ID 自身は常に許される）。発行者は v2.0（アプリ登録の requestedAccessTokenVersion = 2）。
+// このディレクトリでサインインできる人なら、だれでも入れる（ロールは M5）。
+resource chatAuth 'Microsoft.App/containerApps/authConfigs@2025-01-01' = {
+  parent: chatAppResource
+  name: 'current'
+  properties: {
+    platform: {
+      enabled: true
+    }
+    globalValidation: {
+      unauthenticatedClientAction: 'RedirectToLoginPage'
+      redirectToProvider: 'azureactivedirectory'
+    }
+    identityProviders: {
+      azureActiveDirectory: {
+        enabled: true
+        registration: {
+          clientId: chatClientId
+          openIdIssuer: '${environment().authentication.loginEndpoint}${tenant().tenantId}/v2.0'
+        }
+        validation: {
+          allowedAudiences: ['api://${chatClientId}']
+        }
+      }
+    }
+    login: {
+      preserveUrlFragmentsForLogins: false
+    }
+    httpSettings: {
+      requireHttps: true
+    }
+  }
+}
+
 // 出力。エンドポイント、名前、Managed Identity の clientId だけ。
 output workerIdentityName string = workerIdentity.outputs.name
 output workerIdentityClientId string = workerIdentity.outputs.clientId
@@ -784,6 +919,9 @@ output ingestUrl string = 'https://${ingestApp.outputs.fqdn}'
 output triageAppName string = triageApp.outputs.name
 output dispatcherIdentityName string = dispatcherIdentity.outputs.name
 output dispatcherAppName string = dispatcherApp.outputs.name
+output chatIdentityName string = chatIdentity.outputs.name
+output chatAppName string = chatApp.outputs.name
+output chatUrl string = 'https://${chatApp.outputs.fqdn}'
 output foundryOpenAiEndpoint string = 'https://${foundryAccountName}.openai.azure.com'
 output foundryAccountName string = foundry.outputs.name
 output foundryEndpoint string = foundry.outputs.endpoint

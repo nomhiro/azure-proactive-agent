@@ -25,6 +25,12 @@
     },
     "dispatcherImage": {
       "value": "${SERVICE_DISPATCHER_IMAGE_NAME=mcr.microsoft.com/azuredocs/containerapps-helloworld:latest}"
+    },
+    "chatImage": {
+      "value": "${SERVICE_CHAT_IMAGE_NAME=mcr.microsoft.com/azuredocs/containerapps-helloworld:latest}"
+    },
+    "chatClientId": {
+      "value": "${AZURE_CHAT_CLIENT_ID}"
     }
   }
 }

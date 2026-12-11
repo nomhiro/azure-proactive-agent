@@ -4,8 +4,8 @@ name: azure-proactive-agent
 
 # infra/main.bicep と infra/main.parameters.json は azd の既定の場所なので、infra の指定は省く。
 # hosted agent（agent/）は azd の services には入れず、scripts/deploy_agent.py で Foundry にデプロイする。
-# worker、ingest、triage、dispatcher は同じ Dockerfile（PROACTIVE_ROLE で動かすものを選ぶ）。azd は1つの service を
-# 1つの Container App に結びつけるので、service を4つ書く。イメージはそれぞれ別にビルドされる。
+# worker、ingest、triage、dispatcher、chat は同じ Dockerfile（PROACTIVE_ROLE で動かすものを選ぶ）。azd は1つの service を
+# 1つの Container App に結びつけるので、service を5つ書く。イメージはそれぞれ別にビルドされる。
 services:
   worker:
     project: .
@@ -30,6 +30,13 @@ services:
       path: ./Dockerfile
       remoteBuild: true
   dispatcher:
+    project: .
+    language: python
+    host: containerapp
+    docker:
+      path: ./Dockerfile
+      remoteBuild: true
+  chat:
     project: .
     language: python
     host: containerapp
