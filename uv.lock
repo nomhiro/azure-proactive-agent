@@ -893,17 +893,15 @@ dependencies = [
     { name = "cronsim" },
     { name = "fastapi" },
     { name = "httpx" },
+    { name = "jinja2" },
     { name = "pydantic" },
+    { name = "python-multipart" },
     { name = "pyyaml" },
     { name = "tzdata" },
     { name = "uvicorn" },
 ]
 
 [package.dev-dependencies]
-console = [
-    { name = "jinja2" },
-    { name = "python-multipart" },
-]
 deploy = [
     { name = "azure-ai-projects" },
 ]
@@ -922,17 +920,15 @@ requires-dist = [
     { name = "cronsim", specifier = ">=2.9" },
     { name = "fastapi", specifier = ">=0.167.0" },
     { name = "httpx", specifier = ">=0.29.0" },
+    { name = "jinja2", specifier = ">=3.1.6" },
     { name = "pydantic", specifier = ">=2.14.4" },
+    { name = "python-multipart", specifier = ">=0.0.34" },
     { name = "pyyaml", specifier = ">=6.0.4" },
     { name = "tzdata", specifier = ">=2026.6" },
     { name = "uvicorn", specifier = ">=0.56.0" },
 ]
 
 [package.metadata.requires-dev]
-console = [
-    { name = "jinja2", specifier = ">=3.1.6" },
-    { name = "python-multipart", specifier = ">=0.0.34" },
-]
 deploy = [{ name = "azure-ai-projects", specifier = ">=2.11.0" }]
 dev = [
     { name = "pytest", specifier = ">=8.3" },

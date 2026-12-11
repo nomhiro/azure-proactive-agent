@@ -148,6 +148,14 @@ class CosmosChatStore:
         )
         return created
 
+    def get_message(self, project_id: str, message_id: str) -> ChatMessage | None:
+        try:
+            return ChatMessage.model_validate(
+                self._container.read_item(message_id, partition_key=project_id)
+            )
+        except CosmosResourceNotFoundError:
+            return None
+
     def get_thread(self, project_id: str, thread_id: str) -> ChatThread | None:
         try:
             return ChatThread.model_validate(

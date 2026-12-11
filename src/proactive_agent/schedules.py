@@ -7,7 +7,7 @@ Timer ストアへの反映は `scripts/timers_sync.py`（冪等）が行う。
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -72,6 +72,9 @@ class ScheduleSpec:
 class Schedules:
     specs: list[ScheduleSpec]
     timezones: dict[str, str]  # project_id -> IANA 名
+    tenants: dict[str, str] = field(
+        default_factory=dict
+    )  # project_id -> tenant_id（周期のないものも）
 
     def timezone_of(self, project_id: str) -> ZoneInfo:
         """プロジェクトのタイムゾーン。登録がなければ UTC。"""
@@ -105,4 +108,8 @@ def load_schedules(directory: Path) -> Schedules:
     ids = [(s.project_id, s.schedule_id) for s in specs]
     if len(ids) != len(set(ids)):
         raise ValueError("同じプロジェクトに同じ schedule_id がある")
-    return Schedules(specs, {pid: p.timezone for pid, p in body.projects.items()})
+    return Schedules(
+        specs,
+        {pid: p.timezone for pid, p in body.projects.items()},
+        {pid: p.tenant_id for pid, p in body.projects.items()},
+    )

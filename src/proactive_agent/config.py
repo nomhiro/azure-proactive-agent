@@ -88,6 +88,19 @@ class DispatcherSettings:
 
 
 @dataclass(frozen=True)
+class ChatSettings:
+    servicebus_fqdn: str
+    cosmos: CosmosSettings
+    port: int
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] = os.environ) -> ChatSettings:
+        return cls(
+            _servicebus_fqdn(env), CosmosSettings.from_env(env), int(env.get("PORT", "8080"))
+        )
+
+
+@dataclass(frozen=True)
 class TriageSettings:
     servicebus_fqdn: str
     cosmos: CosmosSettings

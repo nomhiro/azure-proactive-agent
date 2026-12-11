@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}{{ project }} - チャット{% endblock %}
+{% block body %}
+{% macro message(m, mine) %}
+<div class="msg {{ m.author.kind }}{% if mine %} mine{% endif %}" data-id="{{ m.id }}">
+  <div class="meta"><span class="who">{{ "エージェント" if m.author.kind == "agent" else m.author.name }}</span>
+    <time datetime="{{ m.created_at.isoformat() }}">{{ m.created_at.strftime("%Y-%m-%d %H:%M") }} UTC</time></div>
+  <div class="text">{{ m.text }}</div>
+</div>
+{% endmacro %}
+
+<p><a href="/">プロジェクト</a> / <strong>{{ project }}</strong></p>
+
+<section class="compose">
+  <h2>新しいスレッド</h2>
+  <form method="post" action="/p/{{ project }}/threads">
+    <input type="hidden" name="message_id" value="{{ new_id() }}">
+    <textarea name="text" rows="3" maxlength="4000" required placeholder="エージェントとメンバーに伝えたいこと"></textarea>
+    <button>スレッドを始める</button>
+  </form>
+</section>
+
+<div id="channel" data-project="{{ project }}">
+  {% for thread, messages in threads %}
+  <section class="thread" id="t-{{ thread.id }}" data-thread="{{ thread.id }}">
+    <h2>{{ thread.title }} <code>{{ thread.key }}</code></h2>
+    <div class="messages">
+      {% for m in messages %}{{ message(m, m.author.kind == "member" and m.author.id == me.id) }}{% endfor %}
+    </div>
+    <form method="post" action="/p/{{ project }}/threads/{{ thread.id }}/reply" class="reply">
+      <input type="hidden" name="message_id" value="{{ new_id() }}">
+      <textarea name="text" rows="2" maxlength="4000" required placeholder="返信"></textarea>
+      <button>返信する</button>
+    </form>
+  </section>
+  {% else %}
+  <p class="muted empty">まだスレッドがない</p>
+  {% endfor %}
+</div>
+<p class="muted" id="status"></p>
+{% endblock %}

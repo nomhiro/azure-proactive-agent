@@ -1,6 +1,11 @@
 # 周期の仕事（設計書 4.4）。Timer ストアへの反映は `uv run python scripts/timers_sync.py`（冪等）。
 # timezone は cron の解釈と、エージェントに渡す現在時刻に使う。
 projects:
+  # 確認用のプロジェクト（demo/memory/contoso/verify-m4）。周期の仕事はない。チャットアプリの一覧に出すため、
+  # tenant_id を持たせてここに置く（GitHub のイベントの担当割り当ては置かない）。
+  verify-m4:
+    tenant_id: contoso
+    timezone: UTC
   checkout-demo:
     tenant_id: contoso
     timezone: Asia/Tokyo

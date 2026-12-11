@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}チャット{% endblock %}</title>
+<link rel="stylesheet" href="/static/chat.css">
+<script src="/static/chat.js" defer></script>
+</head>
+<body>
+<header>
+  <a class="brand" href="/">プロジェクトのチャット</a>
+  <span class="me">{{ me.name }} <a href="/.auth/logout">サインアウト</a></span>
+</header>
+<main>
+{% block body %}{% endblock %}
+</main>
+</body>
+</html>

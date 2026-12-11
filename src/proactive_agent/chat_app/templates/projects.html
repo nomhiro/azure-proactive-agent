@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}プロジェクト - チャット{% endblock %}
+{% block body %}
+<h1>プロジェクト</h1>
+<ul class="projects">
+  {% for project in projects %}
+  <li><a href="/p/{{ project }}">{{ project }}</a></li>
+  {% else %}
+  <li class="muted">プロジェクトがない</li>
+  {% endfor %}
+</ul>
+{% endblock %}

@@ -1,0 +1,334 @@
+"""チャットアプリ（設計書 17章、単位 b）。メンバーが、エージェントと同じチャネルで話す。
+
+- サインインは Container Apps 組み込みの認証（Easy Auth、Entra ID）に任せる。要求はアプリに届く前に
+  認証され、プラットフォームが `X-MS-CLIENT-PRINCIPAL` を足す。外部の要求はこの見出しを
+  付けられない（Learn: Container Apps の認証「Access user claims in application code」）。
+- 書き込む人（author.id、InboxEvent.actor_id）は、この見出しの `oid` だけから決める。
+  リクエストの本文やフォームの値は信用しない。
+- メンバーの書き込みは、`chat` に書いてから inbox に `member_message` を送る。メッセージ ID は
+  呼び出し側が決める（`cm-<uuid>`）ので、同じ ID の再送は二重にならない。
+  新しいスレッドの key も ID から決める。
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import logging
+import re
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Protocol
+from urllib.parse import urlparse
+
+from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel
+
+from proactive_agent.chat import (
+    Author,
+    ChatMessage,
+    ChatThread,
+    thread_id_for,
+)
+from proactive_agent.events import InboxEvent
+
+log = logging.getLogger(__name__)
+HERE = Path(__file__).parent
+MESSAGE_ID_PATTERN = re.compile(
+    r"^cm-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+TEXT_MAX_CHARS = 4000
+THREADS_SHOWN = 15
+MESSAGES_SHOWN = 30
+SOURCE = "chat"
+
+# Easy Auth は Entra のクレームを既定の対応づけで別名にすることがある（Learn: 同じページ）。
+OID_CLAIMS = ("http://schemas.microsoft.com/identity/claims/objectidentifier", "oid")
+NAME_CLAIM = "name"  # 表示名。X-MS-CLIENT-PRINCIPAL-NAME はメールか UPN なので使わない
+
+
+class ChatStore(Protocol):
+    def add_message(
+        self,
+        project_id: str,
+        thread_key: str,
+        *,
+        message_id: str,
+        author: Author,
+        text: str,
+        at: datetime,
+        run_id: str | None = None,
+    ) -> bool: ...
+
+    def get_message(self, project_id: str, message_id: str) -> ChatMessage | None: ...
+
+    def get_thread(self, project_id: str, thread_id: str) -> ChatThread | None: ...
+
+    def recent_threads(self, project_id: str | None, limit: int) -> list[ChatThread]: ...
+
+    def recent_messages(self, project_id: str, thread_id: str, limit: int) -> list[ChatMessage]: ...
+
+
+class InboxSender(Protocol):
+    def send(self, event: InboxEvent) -> None: ...
+
+
+@dataclass(frozen=True)
+class Member:
+    """サインインしている人。プラットフォームが付けた見出しだけから作る。"""
+
+    id: str  # Entra のオブジェクト ID（oid）
+    name: str
+
+    @property
+    def author(self) -> Author:
+        return Author(kind="member", id=self.id, name=self.name)
+
+
+def member_from_headers(headers: Mapping[str, str]) -> Member | None:
+    """`X-MS-CLIENT-PRINCIPAL`（Base64 の JSON）から oid と表示名を取る。読めなければ None。"""
+    raw = headers.get("x-ms-client-principal")
+    if not raw:
+        return None
+    try:
+        claims = json.loads(base64.b64decode(raw, validate=True))["claims"]
+        values = {c["typ"]: c["val"] for c in reversed(claims)}  # 先に出たクレームを優先する
+        oid = next(values[t] for t in OID_CLAIMS if t in values)
+        uuid.UUID(oid)  # ID の形でないものは、アプリの外へ出さない
+    except (binascii.Error, ValueError, KeyError, TypeError, StopIteration):
+        return None
+    name = " ".join(str(values.get(NAME_CLAIM, "")).split())[:60]
+    return Member(id=oid, name=name or f"member-{oid[:8]}")
+
+
+class PostMessage(BaseModel):
+    """JSON の口の本文。author や actor は受け取らない（書いてあっても無視する）。"""
+
+    message_id: str
+    text: str
+    thread_id: str | None = None  # 省くと新しいスレッド
+
+
+@dataclass(frozen=True)
+class Posted:
+    project_id: str
+    thread_id: str
+    message_id: str
+    created: bool  # このリクエストが chat に新しく書いた（False なら再送）
+
+
+class ChatService:
+    """メンバーの書き込み。chat に書き、inbox に送る。HTTP を知らない。"""
+
+    def __init__(
+        self,
+        chat: ChatStore,
+        inbox: InboxSender,
+        projects: Mapping[str, str],
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self.chat = chat
+        self._inbox = inbox
+        self.projects = dict(projects)  # project_id -> tenant_id
+        self._clock = clock
+
+    def post(
+        self, member: Member, project_id: str, message_id: str, text: str, thread_id: str | None
+    ) -> Posted:
+        if project_id not in self.projects:
+            raise HTTPException(404, f"プロジェクト {project_id!r} はない")
+        if not MESSAGE_ID_PATTERN.fullmatch(message_id):
+            raise HTTPException(422, "message_id は cm-<uuid> の形にする")
+        text = text.strip()
+        if not text or len(text) > TEXT_MAX_CHARS:
+            raise HTTPException(422, f"本文は 1 から {TEXT_MAX_CHARS} 文字")
+        if thread_id is None:
+            # 新しいスレッド。key は message_id から決める（再送しても同じスレッドになる）。
+            key = f"m-{uuid.UUID(message_id[3:]).hex[:16]}"
+        else:
+            thread = self.chat.get_thread(project_id, thread_id)
+            if thread is None:
+                raise HTTPException(404, "そのスレッドはない")
+            key = thread.key
+        created = self.chat.add_message(
+            project_id,
+            key,
+            message_id=message_id,
+            author=member.author,
+            text=text,
+            at=self._clock(),
+        )
+        # 再送でも inbox への送信までやり直す（前回は chat に書いたあと、送る前に落ちたかも）。
+        # 送るのは chat に保存された内容。作り直した本文や、別の人の書き込みを送らない。
+        stored = self.chat.get_message(project_id, message_id)
+        if (
+            stored is None
+            or stored.author.id != member.id
+            or stored.thread_id != thread_id_for(project_id, key)
+        ):
+            raise HTTPException(409, "その message_id は別の書き込みですでに使われている")
+        try:
+            self._send_to_inbox(member, project_id, key, stored)
+        except Exception:
+            log.exception("inbox に送れなかった project=%s message=%s", project_id, message_id)
+            raise HTTPException(
+                503, "inbox に送れなかった。同じ message_id でもう一度送れる"
+            ) from None
+        return Posted(project_id, stored.thread_id, message_id, created)
+
+    def _send_to_inbox(
+        self, member: Member, project_id: str, key: str, stored: ChatMessage
+    ) -> None:
+        self._inbox.send(
+            InboxEvent(
+                event_id=stored.id,
+                tenant_id=self.projects[project_id],
+                project_id=project_id,
+                kind="member_message",
+                actor_id=member.id,
+                source=SOURCE,
+                received_at=stored.created_at,
+                text=stored.text,
+                thread_key=key,
+            )
+        )
+
+    def channel(self, project_id: str) -> list[tuple[ChatThread, list[ChatMessage]]]:
+        if project_id not in self.projects:
+            raise HTTPException(404, f"プロジェクト {project_id!r} はない")
+        return [
+            (t, self.chat.recent_messages(project_id, t.id, MESSAGES_SHOWN))
+            for t in self.chat.recent_threads(project_id, THREADS_SHOWN)
+        ]
+
+
+def _message_json(m: ChatMessage, member: Member) -> dict[str, object]:
+    # 他のメンバーのオブジェクト ID は返さない。自分の書き込みかどうかだけ返す。
+    return {
+        "id": m.id,
+        "kind": m.author.kind,
+        "name": m.author.name,
+        "mine": m.author.kind == "member" and m.author.id == member.id,
+        "text": m.text,
+        "created_at": m.created_at.isoformat(),
+    }
+
+
+def create_app(service: ChatService) -> FastAPI:
+    app = FastAPI(title="proactive-agent chat", docs_url=None, redoc_url=None, openapi_url=None)
+    templates = Jinja2Templates(directory=str(HERE / "templates"))
+    app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        # 別のサイトのページから POST を呼ばれないようにする（サインインの Cookie が付くため）。
+        origin = request.headers.get("origin")
+        if (
+            request.method == "POST"
+            and origin
+            and urlparse(origin).netloc != request.headers.get("host")
+        ):
+            return JSONResponse({"error": "別のオリジンからの POST は受けない"}, status_code=403)
+        member = member_from_headers(request.headers)
+        if member is None:
+            # 認証はプラットフォームが先に済ませる。ここに来るのは設定の誤りか、認証を通らない経路。
+            return JSONResponse({"error": "サインインした人の情報がない"}, status_code=401)
+        request.state.member = member
+        response = await call_next(request)
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+            "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        )
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    def member_of(request: Request) -> Member:
+        return request.state.member
+
+    # ---- 画面 ----
+
+    @app.get("/")
+    def index(request: Request):
+        return templates.TemplateResponse(
+            request,
+            "projects.html",
+            {"projects": sorted(service.projects), "me": member_of(request)},
+        )
+
+    @app.get("/p/{project_id}")
+    def channel_page(request: Request, project_id: str):
+        member = member_of(request)
+        return templates.TemplateResponse(
+            request,
+            "channel.html",
+            {
+                "project": project_id,
+                "threads": service.channel(project_id),
+                "me": member,
+                "new_id": lambda: f"cm-{uuid.uuid4()}",
+            },
+        )
+
+    @app.post("/p/{project_id}/threads")
+    def new_thread(
+        request: Request, project_id: str, message_id: str = Form(...), text: str = Form(...)
+    ):
+        posted = service.post(member_of(request), project_id, message_id, text, None)
+        return RedirectResponse(f"/p/{project_id}#t-{posted.thread_id}", status_code=303)
+
+    @app.post("/p/{project_id}/threads/{thread_id}/reply")
+    def reply(
+        request: Request,
+        project_id: str,
+        thread_id: str,
+        message_id: str = Form(...),
+        text: str = Form(...),
+    ):
+        posted = service.post(member_of(request), project_id, message_id, text, thread_id)
+        return RedirectResponse(f"/p/{project_id}#t-{posted.thread_id}", status_code=303)
+
+    # ---- JSON（画面の自動更新と、スクリプトから） ----
+
+    @app.get("/api/me")
+    def api_me(request: Request):
+        member = member_of(request)
+        return {"id": member.id, "name": member.name}
+
+    @app.get("/api/projects")
+    def api_projects():
+        return sorted(service.projects)
+
+    @app.get("/api/projects/{project_id}/channel")
+    def api_channel(request: Request, project_id: str):
+        member = member_of(request)
+        return [
+            {
+                "id": thread.id,
+                "key": thread.key,
+                "title": thread.title,
+                "last_message_at": thread.last_message_at.isoformat(),
+                "messages": [_message_json(m, member) for m in messages],
+            }
+            for thread, messages in service.channel(project_id)
+        ]
+
+    @app.post("/api/projects/{project_id}/messages")
+    def api_post(request: Request, project_id: str, body: PostMessage):
+        posted = service.post(
+            member_of(request), project_id, body.message_id, body.text, body.thread_id
+        )
+        return {
+            "thread_id": posted.thread_id,
+            "message_id": posted.message_id,
+            "created": posted.created,
+        }
+
+    return app

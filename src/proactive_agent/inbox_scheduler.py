@@ -1,4 +1,4 @@
-"""inbox への scheduled message（設計書 4.4）。予定時刻に session つきの inbox へ届く。"""
+"""inbox への送信（設計書 4.3）。予定時刻に届く scheduled message（4.4）と、すぐ届く送信。"""
 
 from __future__ import annotations
 
@@ -8,6 +8,23 @@ from azure.servicebus import ServiceBusClient, ServiceBusMessage
 
 from proactive_agent.config import INBOX_QUEUE
 from proactive_agent.events import InboxEvent
+
+
+class ServiceBusInboxSender:
+    """すぐ届く送信。MessageId は event_id、SessionId は project_id（inbox の重複検出に任せる）。"""
+
+    def __init__(self, client: ServiceBusClient) -> None:
+        self._client = client
+
+    def send(self, event: InboxEvent) -> None:
+        message = ServiceBusMessage(
+            event.model_dump_json(exclude_none=True),
+            message_id=event.event_id,
+            session_id=event.project_id,
+            content_type="application/json",
+        )
+        with self._client.get_queue_sender(INBOX_QUEUE) as sender:
+            sender.send_messages(message)
 
 
 class ServiceBusInboxScheduler:

@@ -62,6 +62,12 @@ class FakeChat:
         )
         return True
 
+    def get_message(self, project_id: str, message_id: str) -> ChatMessage | None:
+        return self.messages.get((project_id, message_id))
+
+    def get_thread(self, project_id: str, thread_id: str) -> ChatThread | None:
+        return self.threads.get((project_id, thread_id))
+
     def recent_threads(self, project_id: str | None, limit: int) -> list[ChatThread]:
         found = [t for t in self.threads.values() if project_id in (None, t.project_id)]
         return sorted(found, key=lambda t: t.last_message_at, reverse=True)[:limit]

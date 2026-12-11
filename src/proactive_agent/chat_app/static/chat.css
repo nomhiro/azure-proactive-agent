@@ -1,0 +1,21 @@
+:root { color-scheme: light dark; --bg: #fff; --fg: #1b1b1b; --muted: #666; --line: #ddd;
+  --agent: #e8f0fe; --member: #f1f3f4; --mine: #e6f4ea; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #1b1b1b; --fg: #e8e8e8; --muted: #9a9a9a; --line: #3a3a3a;
+    --agent: #1f2d44; --member: #2a2a2a; --mine: #1f3a28; }
+}
+body { font-family: system-ui, "Yu Gothic UI", sans-serif; margin: 0; background: var(--bg); color: var(--fg); }
+header { display: flex; justify-content: space-between; gap: 1rem; padding: .6rem 1rem; border-bottom: 1px solid var(--line); }
+main { max-width: 52rem; margin: 0 auto; padding: 1rem; }
+a { color: inherit; } .brand { font-weight: 600; text-decoration: none; } .muted { color: var(--muted); }
+h1 { font-size: 1.3rem; } h2 { font-size: 1.05rem; margin: 0 0 .5rem; } code { font-size: .8rem; color: var(--muted); }
+.thread { border: 1px solid var(--line); border-radius: .5rem; padding: .8rem; margin: 1rem 0; }
+.msg { border-radius: .5rem; padding: .4rem .7rem; margin: .4rem 0; max-width: 85%; }
+.msg.agent { background: var(--agent); border-left: 4px solid #4285f4; }
+.msg.member { background: var(--member); margin-left: auto; border-right: 4px solid #9aa0a6; }
+.msg.member.mine { background: var(--mine); border-right-color: #34a853; }
+.meta { font-size: .78rem; color: var(--muted); } .who { font-weight: 600; margin-right: .5rem; }
+.text { white-space: pre-wrap; overflow-wrap: anywhere; }
+textarea { width: 100%; box-sizing: border-box; font: inherit; padding: .4rem; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: .3rem; }
+form { margin-top: .6rem; } button { margin-top: .3rem; cursor: pointer; font: inherit; padding: .3rem .9rem; }
+.projects { padding-left: 1.2rem; line-height: 2; }
