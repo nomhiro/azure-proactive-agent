@@ -1,4 +1,4 @@
-# worker、ingest、triage の共通のイメージ。PROACTIVE_ROLE で動かすものを選ぶ（src/proactive_agent/__main__.py）。
+# worker、ingest、triage、dispatcher の共通のイメージ。PROACTIVE_ROLE で動かすものを選ぶ（src/proactive_agent/__main__.py）。
 # hosted agent のコード（agent/）は入れない（Foundry に別にデプロイする）。
 FROM python:3.12-slim
 

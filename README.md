@@ -2,7 +2,7 @@
 
 エンタープライズの業務で使う、プロアクティブ（always-on）なエージェントを Azure 上に構築するリファレンス実装です。人が話しかけなくても、イベントや時刻をきっかけに自分で起きて仕事をし、人の判断が必要なときだけ知らせてきます。設計は Anthropic の「Building always-on agents」の5要素（inbox、timers、memory、permissions、outbox）を下敷きにしており、言語は Python、モデルは Microsoft Foundry の GPT 系を使います。設計の全体は [docs/design.md](docs/design.md) にあります。
 
-現在は M3 まで進んでいます。GitHub の webhook を受けて署名を検証する Ingest（Container Apps）、ルールとモデル（Foundry の Decisions API）でイベントの行き先を決める Triage、イベントを送って判断を見る運用コンソール（ローカル）を足しました。判断された起こすイベントは、M1 の inbox、worker、hosted agent の run にそのまま流れます。M3 では Timers を足しました。朝の brief（`config/schedules.yaml`）と、エージェント自身が設定するフォローアップが、Service Bus の予約メッセージで期限に起きます。次は M4（Outbox と Teams ボット）です。
+現在は M3 まで進んでいます。GitHub の webhook を受けて署名を検証する Ingest（Container Apps）、ルールとモデル（Foundry の Decisions API）でイベントの行き先を決める Triage、イベントを送って判断を見る運用コンソール（ローカル）を足しました。判断された起こすイベントは、M1 の inbox、worker、hosted agent の run にそのまま流れます。M3 では Timers を足しました。朝の brief（`config/schedules.yaml`）と、エージェント自身が設定するフォローアップが、Service Bus の予約メッセージで期限に起きます。M4 では Outbox と Dispatcher、チャットの保存先を足しました。エージェントの通知は outbox に溜まり、dispatcher がプロジェクトのチャットのスレッドに配信し、メンバーの書き込みにはエージェントが同じスレッドで返事します。メンバーが使うチャットアプリは次の単位で作ります（Teams ボットは作らず、チャット以外のチャネルとして後から足せる形にしました）。
 
 ## 必要なもの
 
@@ -96,6 +96,24 @@ uv run python scripts/timers_sync.py list     # ストアの内容と、inbox �
 ```
 
 完了条件の確認は `uv run python scripts/verify_m3.py brief`（短い cron の仮の schedule で、brief が続けて2回起き、保留イベントが1回目だけに渡ること）、`followup`（フォローアップが期限に起き、取り消したものは起きないこと）、`scale`（予定の間は worker が 0 のままで、期限に起きること）、`arm`（本番の brief の予約時刻）で行います。
+
+## 通知をチャットに届ける（M4）
+
+上の手順のあとに行います。構成と確かめた結果は [docs/design.md の17章](docs/design.md) にあります。
+
+```bash
+# 1. Cosmos DB の outbox と chat、Service Bus の outbox キュー、dispatcher を足す（変更の予測を見てから）
+azd provision --preview && azd provision
+
+# 2. worker を先に、そのあと dispatcher をデプロイし、投稿のツールが増えた hosted agent の version を作り直す
+azd deploy worker && azd deploy dispatcher
+uv run python scripts/deploy_agent.py
+
+# 3. 確認用のプロジェクト（連絡する時間帯の制約がない charter）を memory に置く
+uv run python scripts/seed_memory.py
+```
+
+完了条件の確認は `uv run python scripts/verify_m4.py wake`（起こすイベントで、通知がチャットのスレッドに届くこと）、`related`（続報が同じスレッドに返るか）、`reply`（メンバーの書き込みにエージェントが同じスレッドで返事すること）、`dispatch`（合成した outbox の行を dispatcher に配信させる。dispatcher の環境変数 `DISPATCH_FAULTS` に `transient=2` や `crash_after_deliver=1` を付けると、再試行と、落ちたあとの再配信が1件で済むことを確かめられる）で行います。`DISPATCH_FAULTS` は確認のための障害の注入で、既定は無効です。確認のあとは必ず外してください。運用コンソールには、outbox の状態とチャットのスレッドが出ます。
 
 ## ローカルでの開発
 
