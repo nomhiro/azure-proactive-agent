@@ -3,14 +3,19 @@
 自分の Entra ID（az login）で Cosmos DB、Service Bus、Key Vault に入る。待つ時間が長いので、
 出力を `tee` でファイルに残す。
 
-  wake      Ingest に「main の CI が失敗」を送り（ルールで wake）、エージェントの通知が chat に
-            スレッドとして届くことを見る（完了条件 1）
+  wake      確認用プロジェクト verify-m4 の inbox に kind=source のイベントを直接送り、
+            エージェントの通知が chat にスレッドとして届くことを見る（完了条件 1）。
+            --ingest を付けると Ingest 経由（署名つきの webhook と Triage を通る。
+            担当があるのは VERIFY_PROJECT=checkout-demo のときだけ）
   related   同じ話題の続報を送り、エージェントが同じ thread_key を選ぶかを見る。
             選ぶかはモデルしだいなので、結果を出すだけで NG にはしない（完了条件 2）
   reply     メンバーの書き込みを chat に書き（チャットアプリと同じ手順）、inbox に member_message を
             送って、エージェントが同じスレッドに返事することを見る（完了条件 3）
   dispatch  合成した outbox の行を直接作って dispatcher に配信させる。DISPATCH_FAULTS を付けた
             dispatcher で、再試行と落ちたあとの再配信が1回だけ届くことを見る（完了条件 4）
+  resend    すでに処理した event_id のイベントを、別の MessageId でもう一度 inbox に送る（再配信の
+            代わり）。エージェントが呼ばれず、配信の依頼だけが送り直され、dispatcher が sent の行を
+            飛ばすことを見る
   status    outbox の行とチャットのスレッドを一覧する
   cleanup   このスクリプトの実行でエージェントが作ったフォローアップを取り消す
 
@@ -62,7 +67,7 @@ from proactive_agent.triage import inbox_event_id
 
 # 確認用のプロジェクト。charter.md に連絡する時間帯の制約がない（demo/memory/contoso/verify-m4）。
 # checkout-demo の charter は「平日の 9 時から 19 時」だけ連絡してよいので、時間外のエージェントは
-# 投稿しない（17章）。--project checkout-demo で、本物の経路（Ingest と Triage）を通せる。
+# 投稿しない（17章）。環境変数 VERIFY_PROJECT=checkout-demo で、Ingest と Triage の経路を通せる。
 PROJECT = os.environ.get("VERIFY_PROJECT", "verify-m4")
 TENANT = "contoso"
 MARKER = "verify-m4"
@@ -310,6 +315,72 @@ def cmd_related(env: Env, args: argparse.Namespace) -> None:
     report({"投稿が届いた（status=sent）": bool(rows)}, informational=True)
 
 
+# ---- resend ----
+
+
+def cmd_resend(env: Env, args: argparse.Namespace) -> None:
+    """処理済みのイベントを、別の MessageId で送り直す。inbox の重複検出（窓 1 時間）を越えて、
+    worker の受領証による抑止を確かめる。"""
+    runs_before = env.runs_of_event(args.event_id)
+    receipt = env.containers.outbox.receipts_for(PROJECT, [args.event_id])
+    if not receipt:
+        sys.exit(f"event {args.event_id} の受領証がない（処理済みのイベントを指定する）")
+    outbox_ids = receipt[0].outbox_ids
+    before = env.outbox_rows(outbox_ids)
+    say(
+        f"送り直す前: run {[r.id for r in runs_before]}、"
+        f"outbox {[(r.id, r.status, r.attempts) for r in before]}"
+    )
+    event = InboxEvent(
+        event_id=args.event_id,
+        tenant_id=TENANT,
+        project_id=PROJECT,
+        kind="source",
+        source="verify_m4",
+        received_at=datetime.now(UTC),
+        text="resend（受領証の確認用。エージェントには渡らないはず）",
+    )
+    message = ServiceBusMessage(
+        event.model_dump_json(exclude_none=True),
+        message_id=f"{args.event_id}-resend-{uuid.uuid4().hex[:6]}",
+        session_id=PROJECT,
+        content_type="application/json",
+    )
+    with env.sb.get_queue_sender(INBOX_QUEUE) as sender:
+        sender.send_messages(message)
+    say(f"inbox に送り直した（MessageId は別）。event_id={args.event_id}")
+
+    wait = args.settle_seconds
+    say(f"worker と dispatcher が起きて処理する時間として {wait} 秒待つ")
+    time.sleep(wait)
+    runs_after = env.runs_of_event(args.event_id)
+    after = env.outbox_rows(outbox_ids)
+    messages = [
+        m
+        for row in after
+        for m in env.containers.chat.recent_messages(
+            PROJECT, thread_id_for(PROJECT, row.thread_key), 200
+        )
+        if m.id == row.id
+    ]
+    say(
+        f"送り直したあと: run {[r.id for r in runs_after]}、"
+        f"outbox {[(r.id, r.status, r.attempts) for r in after]}"
+    )
+    say(f"チャットにある該当メッセージ: {len(messages)} 件")
+    report(
+        {
+            "run が増えていない（エージェントは呼ばれていない）": len(runs_after)
+            == len(runs_before),
+            "outbox の行の attempts が増えていない（dispatcher は sent の行を飛ばした）": [
+                r.attempts for r in after
+            ]
+            == [r.attempts for r in before],
+            "チャットのメッセージは行ごとに 1 件": len(messages) == len(after),
+        }
+    )
+
+
 # ---- reply ----
 
 
@@ -432,7 +503,7 @@ def report(checks: dict[str, bool], informational: bool = False) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "command", choices=["wake", "related", "reply", "dispatch", "status", "cleanup"]
+        "command", choices=["wake", "related", "reply", "dispatch", "resend", "status", "cleanup"]
     )
     parser.add_argument("--note", default="", help="wake / related: workflow の名前に足す印")
     parser.add_argument("--ingest", action="store_true", help="wake / related: Ingest 経由で送る")
@@ -440,6 +511,8 @@ def main() -> None:
     parser.add_argument("--text", default="いまの CI の状況を、短く教えてください。")
     parser.add_argument("--thread-key", default="verify-m4-dispatch")
     parser.add_argument("--label", default="")
+    parser.add_argument("--event-id", default="", help="resend: 処理済みのイベントの event_id")
+    parser.add_argument("--settle-seconds", type=int, default=150, help="resend: 処理を待つ秒数")
     parser.add_argument("--expect-attempts", type=int, default=1)
     parser.add_argument("--timeout-minutes", type=float, default=8)
     parser.add_argument("--limit", type=int, default=10)
@@ -455,6 +528,7 @@ def main() -> None:
             "related": cmd_related,
             "reply": cmd_reply,
             "dispatch": cmd_dispatch,
+            "resend": cmd_resend,
             "status": cmd_status,
             "cleanup": cmd_cleanup,
         }[args.command](env, args)

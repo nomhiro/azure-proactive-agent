@@ -570,7 +570,7 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 | M1（済。14章） | Inbox、Worker、hosted agent（memory の読み書き、関数呼び出しの往復） | 最初に、関数呼び出しで止めて後から再開できることを確かめる。2件のイベントが1回の run にまとまる。worker を落としてもイベントが再処理される |
 | M2（済。15章） | Event Gateway、Triage、運用コンソール（イベント送信とタイムライン） | 運用コンソールから GitHub の webhook と同じ形の CloudEvent を送ると、ルールで決まるものは決まり、決まらないものはモデルが判断する。GitHub の署名検証が通る。同じイベントを2回送っても1回しか処理されない。判断ログに全件が残る |
 | M3（済。16章） | Timers（Follow-up、Schedule） | 毎朝の brief が届き、保留イベントがまとめて報告される。フォローアップが期限どおりに起きる |
-| M4（済。17章。ユーザーの決定 2026-12-12 で、Teams ボットから専用のチャットアプリに変えた。9章 D5） | Outbox、Dispatcher、チャットの保存先（`chat`）。単位 a。チャットアプリは単位 b | (1) 起こすイベントで、エージェントの通知がチャットのスレッドに届く。(2) メンバーがスレッドに書くと、エージェントが同じスレッドに返事する。(3) 一時的な配信の失敗は再試行で届き、配信の直後にプロセスが落ちても、チャットのメッセージは 1 件のまま。(4) 受領証により、再配信やバッチが大きくなった再配信でも、同じ通知を 2 回出さない |
+| M4（済。17章。ユーザーの決定 2026-12-12 で、Teams ボットから専用のチャットアプリに変えた。9章 D5） | Outbox、Dispatcher、チャットの保存先（`chat`）。単位 a。チャットアプリは単位 b | (1) プロジェクトのチャットのチャネルに、エージェントの通知が届く。(2) 同じ話題の続報は、同じスレッドに返る（エージェントが同じ `thread_key` を選ぶかはモデルしだい。17.4）。(3) メンバーがスレッドに書くと、エージェントが同じスレッドに返事する。(4) 配信が一時的に失敗しても（429 相当を N 回注入）、配信の途中で dispatcher が落ちても（配信の直後、`sent` を書く前）、再試行で 1 回だけ届く。429 は外から来ないので、障害を注入して確かめる。受領証により、再配信されたバッチでも同じ通知を 2 回出さないことも、この条件の一部として単体テストで確かめた |
 | M5 | 承認の流れ（deferred tool call） | 承認者のロールを持つ人が承認カードを押すと、保留していた操作が1回だけ実行される。ロールのない人が押しても実行されない。運用コンソールからの承認も同じ |
 | M6 | ルールの更新（提案、影の評価、版と切り戻し） | 判断ログを再生して、新しいルールで判断が変わるイベントの一覧が出る。前の版に戻すと判断も戻る |
 | M7 | ユースケース（開発プロジェクトの進行管理）の実装とブログ | デモ用リポジトリで12.1のシナリオがすべて動く。12.7の評価で、Triage とエージェントそれぞれの適合率と再現率を出す |
@@ -585,7 +585,7 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 | D2 | エージェントの実行方式 | Foundry の hosted agent を worker から呼ぶ | 頭脳は hosted agent、手足は worker に分ける（4.9） |
 | D3 | モデルとリージョン | Japan East、Global Standard | Japan East の Global Standard では gpt-6.2-sol と gpt-6.2-astra が使える（[出典](https://learn.microsoft.com/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure-region-availability)、抜粋）。Global Standard では推論が Japan East 以外のリージョンで処理されることがある。データの所在に要件がある顧客向けには Data Zone Standard に切り替えられるよう、デプロイの種類は Bicep のパラメーターにする |
 | D4 | Timers の実装 | 自前の Timer ストアと、Service Bus の scheduled message（起こす時計） | 理由は 4.4。**注記（2026-12-11、ユーザーの決定）: 当初の決定は「自前の Timer ストアと、1分ごとにストアを見る Scheduler」だったが、Service Bus の scheduled message に変えた。理由は、待機中の料金がかからないこと（Scheduler は毎分コンテナーを起こす）、期限からの遅れが秒単位になること、動かすプロセスが1つ減ること。ストアは正本のまま残し、scheduled message は起こすだけにする。代わりに、arm が失われたとき（キューの作り直しなど）にその回が起きない弱点があり、`timers sync`（冪等）で arm し直す（16.5）** |
-| D5 | 通知と承認の経路 | 専用のチャットアプリ（Cosmos DB の `chat` を読み書きする Web 画面。Entra ID でサインイン）。Teams ボットは `ChannelAdapter` の裏に足せる形で残す。**注記（2026-12-12、ユーザーの決定）: 当初の決定は「Teams ボット（M365 Agents SDK）」だった。Teams は、アプリを事前にインストールする管理者の作業と、チャネルの会話の仕組み（4.8）が要るので、M4 では専用のチャットアプリにした。Dispatcher は `ChannelAdapter` を通して配信するので、Teams のアダプターは、チャット以外のチャネルとして後から足せる** | 承認カードは M5 で、同じチャットアプリに出す。Teams のアダプターは at-least-once になる（4.8） |
+| D5 | 通知と承認の経路 | 専用のチャットアプリ（Cosmos DB の `chat` を読み書きする Web 画面。Entra ID でサインイン）。Teams ボットは `ChannelAdapter` の裏に足せる形で残す。**注記（2026-12-12、ユーザーの決定）: 当初の決定は「Teams ボット（M365 Agents SDK）」で、補足は「アプリを事前にインストールする管理者の作業が要る」だった。Azure のテナント（既定のディレクトリ）に Microsoft 365 のライセンスがなく Teams を使えないため、配信先を専用のチャットアプリにした。Dispatcher は `ChannelAdapter` を通して配信するので、Teams のアダプターは、チャット以外のチャネルとして後から足せる** | Teams のアダプターは、配信の直後に落ちる窓の中では at-least-once になる（4.8）。承認の経路（M5）は、チャットアプリでどう出すかをそのとき決める |
 | D6 | 下流 API を呼ぶ ID | 読み取りは hosted agent の Entra Agent ID、それ以外は worker の Managed Identity | D2 の決定に合わせて決めた（4.9） |
 | D7 | 実行基盤のホスティング | Container Apps | KEDA の azure-servicebus スケーラーでスケールし、認証に Managed Identity を使う |
 | D8 | Event Gateway の前段 | API Management + Ingest Function | 社内向けの Entra 認証と送り元ごとの流量制限は API Management、SaaS ごとの署名検証と正規化は Function で行う。**注記（2026-12-11、ユーザーの決定）: M2 では API Management を後回しにし、Ingest は Azure Functions ではなく Container Apps（worker と同じイメージと環境）で動かして GitHub の webhook を直接受ける。API Management を前に置くのは、社内システムをつなぐとき** |
@@ -617,7 +617,7 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 
 | UI | 役割 | 使う場面 |
 |---|---|---|
-| 専用のチャットアプリ（本番の画面。M4 の単位 b で作る） | エージェントがプロジェクトのスレッドに知らせ、承認カードを出す（M5）。メンバーはスレッドに書いて頼みごとをする。Teams は ChannelAdapter の裏に足せる | 本番、ブログのデモ |
+| 専用のチャットアプリ（本番の画面。M4 の単位 b で作る） | エージェントがプロジェクトのスレッドに知らせる。メンバーはスレッドに書いて頼みごとをする。承認の出し方は M5 で決める。Teams は ChannelAdapter の裏に足せる | 本番、ブログのデモ |
 | 運用コンソール（自作の Web 画面） | テスト用のイベントを送る。Triage の判断と確率、run の流れ、outbox、承認待ち、ルールの版を時系列で見る | 開発、デバッグ、ブログの図 |
 | Microsoft 365 Agents Playground（ローカル） | Teams のテナントなしで、ボットの応答と Adaptive Card をブラウザーで試す | 開発中の Teams ボットの確認 |
 
@@ -1334,23 +1334,24 @@ M4 では、エージェントの投稿を outbox に溜めて配信する Dispa
 | 確かめたこと | 結果 | 証拠 |
 |---|---|---|
 | 起こすイベントで、エージェントの通知がチャットのスレッドに届く | `verify-m4` プロジェクトに「main の CI が失敗」を送った。run `53244c34b25d87fb` は 17 秒（18:11:49 から 18:12:06）、往復 2 回で `list_threads`、`post_message` を呼び、outbox に 1 行を書いた。dispatcher は 0 レプリカから KEDA で起き、18:12:24 に `sent`、`attempts=1`、チャットのスレッド `ci-checkout-web-main` に `author.kind=agent` のメッセージが 1 件入った。run の終わりから届くまでは約 19 秒で、dispatcher が 0 から起きる時間を含む | `11-wake.txt`、`24-dispatcher-console-all.txt` |
-| 同じ話題の続報 | 続報を送ると、エージェントは `list_threads` を呼んで、既存の `ci-checkout-web-main` に投稿した（同じ key を選んだ）。run は 21 秒。dispatcher が起きている間は、受信から `sent` まで 0.1 秒だった。これは 1 回の観察で、モデルが毎回同じ key を選ぶとは言えない | `12-related.txt` |
-| メンバーの書き込みにエージェントが同じスレッドで返事する | スクリプトが（チャットアプリと同じ手順で）`chat` にメンバーのメッセージを書き、その ID を `event_id` にして inbox へ `member_message` を送った。run は 22 秒、往復 1 回で `post_message` を呼び、同じ `thread_key` に返事を書いて、約 0.1 秒で `sent`。スレッドにはメンバー 1 件とエージェント 1 件が入った | `13-reply.txt` |
+| 同じ話題の続報 | 続報を送ると、エージェントは `list_threads` を呼んで、既存の `ci-checkout-web-main` に投稿した（同じ key を選んだ）。run は 21 秒。dispatcher が起きている間は、受信から `sent` まで約 0.2 秒だった。これは 1 回の観察で、モデルが毎回同じ key を選ぶとは言えない | `12-related.txt` |
+| メンバーの書き込みにエージェントが同じスレッドで返事する | スクリプトが（チャットアプリと同じ手順で）`chat` にメンバーのメッセージを書き、その ID を `event_id` にして inbox へ `member_message` を送った。run は 22 秒、往復 1 回で `post_message` を呼び、同じ `thread_key` に返事を書いて、受信から約 0.2 秒で `sent`。スレッドにはメンバー 1 件とエージェント 1 件が入った | `13-reply.txt` |
 | 一時的な失敗（`DISPATCH_FAULTS=transient=2`）の再試行 | 合成した行は `status=sent`、`attempts=3`、チャットのメッセージは 1 件。dispatcher のログに、1 回目と 2 回目が「一時的な失敗（429 相当）」、1 秒後の再試行、3 回目の成功が出た（18:18:02 から 18:18:05）。ロックを持ったままの再試行で、abandon はなし | `15-fault-transient.txt`、`24-dispatcher-console-all.txt` |
 | 配信の直後にプロセスが落ちる（`crash_after_deliver=1`） | 合成した行は `status=sent`、`attempts=2`、チャットのメッセージは 1 件。1 回目の配信でメッセージを書いた直後にプロセスを落とし、コンテナーが再起動して同じメッセージを受け取り（落ちた 18:28:48 の約 13 秒後の 18:29:02）、「チャットにすでにある（conflict）。二重には書かない」とログに出して、`sent` にして完了した。ただし再配信は**セッションロックの期限切れを待たずに**、プロセスが落ちた直後に起きた（17.5 の（b）） | `18-fault-crash.txt`、`24-dispatcher-console-all.txt`（`verify-709ab716e2`） |
 | 落ち続ける場合でも二重にならない | 最初の実施では、落とす条件を `delivery_count == 0` にしていたため、再起動のたびに落ちた（`delivery_count` が増えないため。17.5 の（b））。同じ行が 5 回配信され、そのたびに「すでにある」の経路を通り、6 回目（障害を外したあと）に `sent` になった。チャットのメッセージは 1 件のまま。条件を `attempts` に変えて再実施したのが上の行 | `18a-fault-crash-loop-with-delivery_count-condition.txt`、`24-dispatcher-console-all.txt` |
+| 処理済みのイベントの再配信（受領証） | 処理済みの `ad32808f-…`（上の `wake` のイベント）を、別の `MessageId` で inbox に送り直した（同じ `MessageId` は inbox の重複検出に弾かれるため）。worker のログに「1 件は受領証がある（処理済み）。エージェントを呼ばずに配信の依頼を送り直す」と出て、run は増えず（`53244c34b25d87fb` のまま）、dispatcher は「`53244c34b25d87fb-01` は sent なので何もしない（二重の依頼）」とログに出して飛ばした。outbox の行は `sent`、`attempts=1` のまま、チャットのメッセージは 1 件。inbox と outbox キューは空になった | `26-resend.txt`、`27-worker-console-resend.txt`、`27-dispatcher-console-resend.txt` |
 | 後始末 | 障害の注入（`DISPATCH_FAULTS`）を外した。このスクリプトの実行でエージェントが設定したフォローアップ 2 件（`checkout-demo`）を取り消し、active のフォローアップは 0 件。worker は 0 レプリカ、dispatcher は最後の配信（18:29:02）の約 6 分半後（18:35）に 0 になった。triage も 0 | `22-cleanup-verify-m4.txt`、`22-cleanup-checkout-demo.txt`、`23-status-final.txt` |
 
-Ingest と Triage を通る経路（`checkout-demo` に「main の CI が失敗」と「P0 の Issue」を署名つきで送った。18:07 と 18:09）では、どちらも run は `completed` で outbox は 0 件、受領証だけが書かれた。`checkout-demo` の charter が「連絡してよい時間は平日の 9 時から 19 時」で、実行が日本時間の土曜の未明だったためで、エージェントは投稿せず、次の営業日 9 時にフォローアップを設定した（「最初は黙る」の指示どおり）。通知が出る確認は、時間帯の制約がない `verify-m4` プロジェクトで行った。この 2 回の証拠は `08-wake.txt`、`09-wake-p0.txt`。
+Ingest と Triage を通る経路（`checkout-demo` に「main の CI が失敗」と「P0 の Issue」を署名つきで送った。18:07 と 18:09）では、どちらも run は `completed` で outbox は 0 件、受領証（`rcpt-f25d594fbe098192`、`rcpt-235a91e40ea7d877`。どちらも `outbox_ids` が空。`25-state-after.txt`）だけが書かれた。`checkout-demo` の charter が「連絡してよい時間は平日の 9 時から 19 時」で、実行が日本時間の土曜の未明だったためで、エージェントは投稿せず、次の営業日 9 時にフォローアップを設定した（「最初は黙る」の指示どおり）。通知が出る確認は、時間帯の制約がない `verify-m4` プロジェクトで行った。この 2 回の証拠は `08-wake.txt`、`09-wake-p0.txt`。この 2 回の run は memory も書いた（17.6）。
 
-**単体テストで確かめたこと（Azure では再現していない）。** 342 件が通る。そのうち、受領証が run のやり直しを止めること（`tests/test_outbox_flow.py`）として、受領証が書かれたあとの再配信は agent を呼ばず二重に投稿しない、バッチが大きくなって再配信されても新しいイベントだけを run する、受領証の検索に失敗したらバッチ全体を abandon する、がある。これらは、worker を「outbox を書いたあと、inbox の完了の前」の約 100 ミリ秒の間に落とす必要があり、Azure では狙って再現できないので単体テストにした。dispatcher（`tests/test_dispatcher.py`）は、再試行（`Retry-After` と指数バックオフ）、`sent` の行を飛ばすこと、落ちたあとの再配信、恒久的な失敗が `failed` と dead-letter になることを確かめた。`thread_key` の検証は `tests/test_chat.py`。
+**単体テストで確かめたこと。** 342 件が通る。そのうち、受領証が run のやり直しを止めること（`tests/test_outbox_flow.py`）として、受領証が書かれたあとの再配信は agent を呼ばず二重に投稿しない、バッチが大きくなって再配信されても新しいイベントだけを run する、受領証の検索に失敗したらバッチ全体を abandon する、がある。「outbox を書いたあと、inbox の完了の前」に worker が落ちる状況は、約 100 ミリ秒の窓なので Azure では狙って再現できない。代わりに、処理済みのイベントを送り直して、受領証が見つかる側の経路を Azure で通した（上の「処理済みのイベントの再配信」）。バッチが大きくなる場合（新しいイベントが加わる）は単体テストだけ。dispatcher（`tests/test_dispatcher.py`）は、再試行（`Retry-After` と指数バックオフ）、`sent` の行を飛ばすこと、落ちたあとの再配信、恒久的な失敗が `failed` と dead-letter になることを確かめた。`thread_key` の検証は `tests/test_chat.py`。
 
 ### 17.5 設計から変えたところ
 
 承認済みの形（outbox と dispatcher、`chat` を読むチャットアプリ。D5 の変更）のうえで、次の点を変えた、または決めた。
 
 - **（a）Change Feed ではなく Service Bus のキューにした。**これは選んだのであって、Learn で確かめた事実ではない。Azure Functions on Container Apps では Cosmos DB のトリガー（KEDA）が 0 からのスケールに対応する（[出典](https://learn.microsoft.com/azure/azure-functions/functions-container-apps-hosting#event-driven-scaling)）ので、Change Feed でも 0 から起こせる。Python の SDK にチェンジフィードプロセッサー相当があるかは確かめられなかった。キューにした理由は、worker と triage と同じ KEDA の形で動かせること、再配信と dead-letter が Service Bus の機能で足りること、`project_id` の session で順序が保てること、lease コンテナーが要らないこと。`infra/resources.bicep` のキューの定義にも同じ説明を書いた。
-- **（b）落とす障害の条件は、`delivery_count` ではなく行の `attempts` にした。**最初は Python SDK の `delivery_count` が最初の配信で 0 であることを使い、0 のときだけ落とした。ところが、プロセスが落ちて接続が切れると、未確定のメッセージは解放されて直ちに戻り、`delivery_count` は増えない（Learn にも、接続が切れたときは `delivery count isn't incremented` とある。17.7）。0 のままなので再起動のたびに落ち続けた。行に残した `attempts`（配信の前に増やす）なら再起動をまたいで正しく働くので、「`transient` の失敗を使い切った次の試行で 1 回だけ落とす」に変えた。
+- **（b）落とす障害の条件は、`delivery_count` ではなく行の `attempts` にした。**スケッチは「`delivery_count` が 1 のとき」と書いていたが、Python SDK では最初の配信が 0 なので、0 のときだけ落とすことにした。ところが、プロセスが落ちて接続が切れると、メッセージは直ちに戻り、`delivery_count` は 0 のまま増えなかった（5 回続けて 0）。再起動のたびに落ち続けた。Learn の 2 つのページはこの点で食い違っている（接続が切れたときは増えない、と書くページと、ロックの期限が切れてから増える、と書くページ。17.7）ので、この主張は Azure での実測だけを根拠にする。行に残した `attempts`（配信の前に増やす）なら再起動をまたいで正しく働くので、「`transient` の失敗を使い切った次の試行で 1 回だけ落とす」に変えた。
 - **（b'）落ちたあとの再配信は、ロックの期限切れではなく解放で起きる。**依頼文は「セッションロックの期限切れのあとに再配信される」を想定していたが、Azure では、プロセスが落ちた約 13 秒後（コンテナーの再起動の時間）に、ロックの期限を待たずに戻った。アダプターが冪等なので結果は同じ。ロックの期限切れ（`lockDuration` は 1 分）を経由する再配信は Azure では確かめていない。
 - **（c）`mark_read`（brief の既読）は、受領証を書く前に行う。**受領証を見つけて戻ってきたバッチは、brief が読んだ保留イベントの束を作り直せないため。
 - **（d）worker に `outbox` キューの Sender のロールは足していない。**worker はすでに名前空間の Data Owner を持つ。
@@ -1363,7 +1364,10 @@ Ingest と Triage を通る経路（`checkout-demo` に「main の CI が失敗�
 
 ### 17.6 まだ確かめていないこと
 
-- **受領証による再配信の抑止を Azure で。**17.4 のとおり単体テストだけ。
+- **受領証が、大きくなったバッチで効くこと。**受領証が見つかって全部が処理済みの側は Azure で通した（17.4）。処理済みと未処理が混ざったバッチ（処理済みを飛ばして、新しいイベントだけを run する）は単体テストだけ。
+- **Ingest、Triage、worker、outbox、dispatcher、チャットを1本で通した、投稿のある run。**Ingest と Triage を通した 2 回の run（`checkout-demo`）は連絡の時間帯の外で投稿しなかった。投稿のある run は、`verify-m4` に inbox へ直接送ったイベントだった。
+- **`checkout-demo` の memory に、この確認の run が書いたものが残っている。**18:07 と 18:09 の run が `notes/checkout-api-main-ci.md`（18:07 の失敗イベントを足した）、`notes/issue31-duplicate-charge.md`（18:09 の通知を足した）、`index.md` を更新した。どちらも M2 と M3 の確認で送ったデモのイベントと同じ話題で、M3 の確認の run が書いたものも同じ index にある。戻していない（`index.md` を seed し直すと、これまでの全部のメモが目次から消えるため）。2026-12-14 00:00 UTC の本物の brief は、この memory を読むので、これらの話題を `brief-2026-12-14` に書く可能性がある。
+- **テスト用の行が残っている。**`outbox` と `chat` に `verify-m4` の行（outbox の行 7 件と受領証 7 件、チャットのメッセージ 8 件とスレッド 4 件）と、memory の `contoso/verify-m4/`（charter と index）。消していない。
 - **ロックの期限切れを経由する再配信。**17.5 の（b'）。ロックを長く持つ処理（遅い配信先）を作っていない。
 - **Teams アダプター。**作っていない。将来の Teams のアダプターは、配信の直後に落ちると同じメッセージが 2 回出る（at-least-once）。チャットは「なければ作る」で冪等だから、1 回だけになる。Teams に足すときは、この窓をどう扱うかを決める必要がある。
 - **レート制限（429）の実機。**注入した一時的な失敗で再試行の動きは確かめたが、本物のチャネルが返す 429 と `Retry-After` は試していない。
@@ -1379,7 +1383,7 @@ Ingest と Triage を通る経路（`checkout-demo` に「main の CI が失敗�
 |---|---|---|
 | トランザクショナルバッチは同じパーティションキーの項目に限り、100 操作まで、2 MB まで、実行 5 秒まで。失敗した操作以外は 424、すでにある項目の作成は 409 | [Transactional batch operations in Azure Cosmos DB](https://learn.microsoft.com/azure/cosmos-db/transactional-batch#limitations)、[Service quotas and default limits](https://learn.microsoft.com/azure/cosmos-db/concepts-limits#per-request-limits) | 済 |
 | Functions on Container Apps では、Cosmos DB（KEDA）、Service Bus などのトリガーが 0 からスケールする。Cosmos DB のトリガーは lease コンテナーを使う | [Azure Container Apps hosting of Azure Functions](https://learn.microsoft.com/azure/azure-functions/functions-container-apps-hosting#event-driven-scaling)、[Cosmos DB と Functions](https://learn.microsoft.com/azure/cosmos-db/change-feed-functions) | 済（17.5 の（a）の根拠） |
-| 配信回数（delivery count）は、ロックの期限切れか abandon で増える。接続が切れてロックを失ったときは増えない。設定した回数を超えると dead-letter になる | [Message transfers, locks, and settlement](https://learn.microsoft.com/azure/service-bus-messaging/message-transfers-locks-settlement#settling-receive-operations)、[Dead-letter queues（最大配信回数）](https://learn.microsoft.com/azure/service-bus-messaging/service-bus-dead-letter-queues#maximum-delivery-count) | 済。解放で戻ることは Azure で実測（17.4） |
+| 配信回数（delivery count）は、ロックの期限切れか abandon で増え、設定した回数を超えると dead-letter になる。接続が切れてロックを失ったときの数え方は、ページによって食い違う（settlement のページは「増えない」、dead-letter のページは「ロックの期限が切れてから増える」） | [Message transfers, locks, and settlement](https://learn.microsoft.com/azure/service-bus-messaging/message-transfers-locks-settlement#settling-receive-operations)、[Dead-letter queues（最大配信回数）](https://learn.microsoft.com/azure/service-bus-messaging/service-bus-dead-letter-queues#maximum-delivery-count) | 食い違いあり。落ちた直後に、`delivery_count` が増えないまま戻ることは Azure で実測（17.4） |
 | メッセージの冪等な処理は `message-id` で重複を見分ける | [Message transfers, locks, and settlement](https://learn.microsoft.com/azure/service-bus-messaging/message-transfers-locks-settlement#settling-receive-operations) | 済 |
 | session つきのキューで、abandon したメッセージは最大配信回数まで同じ受け手に戻る | [Message sessions](https://learn.microsoft.com/azure/service-bus-messaging/message-sessions#maximum-delivery-count-in-sessions) | 済 |
 | Teams のレート制限、プロアクティブなメッセージ（将来の Teams アダプターの前提） | 4.8 の出典 | 4.8 のまま |
