@@ -15,10 +15,12 @@ import uvicorn
 from azure.identity import DefaultAzureCredential
 from azure.keyvault.secrets import SecretClient
 
+from proactive_agent.chat import ChatMessage, ChatThread
 from proactive_agent.config import CosmosSettings, configure_logging, load_azd_env
 from proactive_agent.console.app import Console, create_app
 from proactive_agent.gateway import GITHUB_SOURCE
 from proactive_agent.ingest_app import KeyVaultSecret
+from proactive_agent.outbox import OutboxMessage
 from proactive_agent.registry import config_dir_from_env, load_config
 from proactive_agent.store import Containers, RunRecord
 from proactive_agent.timers import Timer
@@ -50,6 +52,15 @@ class CosmosTimeline:
 
     def recent_runs(self, limit: int) -> list[RunRecord]:
         return self._containers.runs.recent(limit)
+
+    def recent_outbox(self, limit: int) -> list[OutboxMessage]:
+        return self._containers.outbox.recent(limit)
+
+    def recent_threads(self, limit: int) -> list[ChatThread]:
+        return self._containers.chat.recent_threads(None, limit)
+
+    def thread_messages(self, project_id: str, thread_id: str, limit: int) -> list[ChatMessage]:
+        return self._containers.chat.recent_messages(project_id, thread_id, limit)
 
 
 def main() -> None:

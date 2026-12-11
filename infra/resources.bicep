@@ -18,6 +18,7 @@ param modelCapacity int
 param workerImage string
 param ingestImage string
 param triageImage string
+param dispatcherImage string
 
 // 命名: 略称 + リソーストークン。
 var abbrs = {
@@ -33,6 +34,7 @@ var abbrs = {
   containerApp: 'ca-worker-'
   ingestApp: 'ca-ingest-'
   triageApp: 'ca-triage-'
+  dispatcherApp: 'ca-dispatcher-'
   foundryAccount: 'aif-'
   foundryProject: 'proj-'
 }
@@ -40,6 +42,7 @@ var abbrs = {
 var workerIdentityName = '${abbrs.managedIdentity}${resourceToken}'
 var ingestIdentityName = '${abbrs.managedIdentity}ingest-${resourceToken}'
 var triageIdentityName = '${abbrs.managedIdentity}triage-${resourceToken}'
+var dispatcherIdentityName = '${abbrs.managedIdentity}dispatcher-${resourceToken}'
 var keyVaultName = '${abbrs.keyVault}${resourceToken}'
 var storageAccountName = '${abbrs.storageAccount}${resourceToken}'
 var cosmosAccountName = '${abbrs.cosmosAccount}${resourceToken}'
@@ -50,6 +53,7 @@ var foundryProjectName = '${abbrs.foundryProject}${resourceToken}'
 var workerAppName = '${abbrs.containerApp}${resourceToken}'
 var ingestAppName = '${abbrs.ingestApp}${resourceToken}'
 var triageAppName = '${abbrs.triageApp}${resourceToken}'
+var dispatcherAppName = '${abbrs.dispatcherApp}${resourceToken}'
 
 // 固定の名前。後のマイルストーンのコードがこの名前を前提にする。
 var memoryContainerName = 'memory'
@@ -71,6 +75,11 @@ var ingestPrincipal = {
 }
 var triagePrincipal = {
   principalId: triageIdentity.outputs.principalId
+  principalType: 'ServicePrincipal'
+}
+// M4。Dispatcher（outbox を読んで配信する）も別の ID にする。
+var dispatcherPrincipal = {
+  principalId: dispatcherIdentity.outputs.principalId
   principalType: 'ServicePrincipal'
 }
 var developerPrincipals = empty(principalId)
@@ -147,6 +156,16 @@ module triageIdentity 'br/public:avm/res/managed-identity/user-assigned-identity
   name: 'triage-identity'
   params: {
     name: triageIdentityName
+    location: location
+    tags: tags
+  }
+}
+
+// Dispatcher の ID（M4）。
+module dispatcherIdentity 'br/public:avm/res/managed-identity/user-assigned-identity:0.6.0' = {
+  name: 'dispatcher-identity'
+  params: {
+    name: dispatcherIdentityName
     location: location
     tags: tags
   }
@@ -263,13 +282,24 @@ module cosmos 'br/public:avm/res/document-db/database-account:0.21.2' = {
             name: 'timers'
             paths: ['/project_id']
           }
+          {
+            // Outbox（M4）。run の OutboxMessage と RunReceipt を、同じパーティション（プロジェクト）の
+            // 1回の transactional batch で書く。配信の状態は dispatcher が書く。
+            name: 'outbox'
+            paths: ['/project_id']
+          }
+          {
+            // チャットのスレッドとメッセージ（M4）。dispatcher のチャットアダプターと、チャットアプリが書く。
+            name: 'chat'
+            paths: ['/project_id']
+          }
         ]
       }
     ]
     // Cosmos DB のデータプレーンのロールは ARM の RBAC ではなく、アカウント内の SQL ロール。
-    // Triage には decisions と pending への書き込みが要る。コンテナーのスコープに狭めると SDK の
+    // Triage には decisions と pending への書き込みが、Dispatcher には outbox と chat への書き込みが要る。コンテナーのスコープに狭めると SDK の
     // メタデータの読み出しが通らないおそれがあるので、アカウントのスコープにした（15章）。
-    sqlRoleAssignments: map(concat(dataPlanePrincipals, [triagePrincipal]), p => {
+    sqlRoleAssignments: map(concat(dataPlanePrincipals, [triagePrincipal, dispatcherPrincipal]), p => {
       roleDefinitionId: 'Cosmos DB Built-in Data Contributor'
       principalId: p.principalId
     })
@@ -291,6 +321,23 @@ module serviceBus 'br/public:avm/res/service-bus/namespace:0.17.2' = {
     disableLocalAuth: true
     publicNetworkAccess: 'Enabled'
     queues: [
+      {
+        // Dispatcher への配信の依頼（M4）。session = プロジェクト ID で、1プロジェクトの配信は直列になる。
+        // 重複検出は付けない。worker は再配信のたびに同じ依頼を送り直す（dispatcher が sent の行を飛ばす）。
+        // 書くのは worker だけで、worker はこの namespace の Data Owner を持つので、送信のロールは足さない。
+        //
+        // Change Feed でなくキューにした理由。outbox の行を Change Feed で拾う案（Functions の Cosmos DB
+        // トリガー）もあり、Container Apps 上の Functions は Cosmos DB（KEDA 接続）で 0 から起きると
+        // Learn にある。それでもキューにしたのは、(1) worker と triage と同じ KEDA の型で動かせる、
+        // (2) 再配信の回数と DLQ を Service Bus が持つ、(3) session で1プロジェクトの配信順を守れる、
+        // (4) リースのコンテナーが要らない、ため。Change Feed が劣るという意味ではなく、選択（17章）。
+        name: 'outbox'
+        requiresSession: true
+        lockDuration: 'PT1M'
+        maxDeliveryCount: 10
+        // Dispatcher は読むだけ。KEDA も同じ ID でキューの長さを読む。
+        roleAssignments: assignRole([dispatcherPrincipal], 'Azure Service Bus Data Receiver')
+      }
       {
         // session = プロジェクト ID。同じプロジェクトの run が同時に1つしか走らないようにする。
         name: 'inbox'
@@ -332,7 +379,10 @@ module containerRegistry 'br/public:avm/res/container-registry/registry:0.13.3' 
     publicNetworkAccess: 'Enabled'
     networkRuleSetDefaultAction: 'Allow'
     // イメージを引くのは worker の ID だけ。
-    roleAssignments: assignRole([workerPrincipal, ingestPrincipal, triagePrincipal], 'AcrPull')
+    roleAssignments: assignRole(
+      [workerPrincipal, ingestPrincipal, triagePrincipal, dispatcherPrincipal],
+      'AcrPull'
+    )
   }
 }
 
@@ -647,6 +697,67 @@ module triageApp 'br/public:avm/res/app/container-app:0.23.1' = {
   dependsOn: [foundry]
 }
 
+// Dispatcher（M4）。outbox キューの長さで 0 から起き、チャットに配信する。インバウンドの通信は受けない。
+// DISPATCH_FAULTS は確認のための障害の注入で、ここには書かない（確認のときだけ az containerapp update で足す）。
+module dispatcherApp 'br/public:avm/res/app/container-app:0.23.1' = {
+  name: 'dispatcher-app'
+  params: {
+    name: dispatcherAppName
+    location: location
+    tags: union(tags, { 'azd-service-name': 'dispatcher' })
+    environmentResourceId: containerAppsEnvironment.outputs.resourceId
+    workloadProfileName: 'Consumption'
+    disableIngress: true
+    activeRevisionsMode: 'Single'
+    managedIdentities: {
+      userAssignedResourceIds: [dispatcherIdentity.outputs.resourceId]
+    }
+    registries: [
+      {
+        server: containerRegistry.outputs.loginServer
+        identity: dispatcherIdentity.outputs.resourceId
+      }
+    ]
+    containers: [
+      {
+        name: 'dispatcher'
+        image: dispatcherImage
+        resources: {
+          cpu: json('0.25')
+          memory: '0.5Gi'
+        }
+        env: [
+          { name: 'PROACTIVE_ROLE', value: 'dispatcher' }
+          { name: 'AZURE_CLIENT_ID', value: dispatcherIdentity.outputs.clientId }
+          { name: 'AZURE_SERVICEBUS_ENDPOINT', value: serviceBus.outputs.serviceBusEndpoint }
+          { name: 'AZURE_COSMOS_ENDPOINT', value: cosmos.outputs.endpoint }
+          { name: 'AZURE_COSMOS_DATABASE_NAME', value: cosmosDatabaseName }
+        ]
+      }
+    ]
+    scaleSettings: {
+      minReplicas: 0
+      maxReplicas: 2
+      pollingInterval: 15
+      rules: [
+        {
+          name: 'outbox-messages'
+          custom: {
+            type: 'azure-servicebus'
+            metadata: {
+              queueName: 'outbox'
+              namespace: serviceBusNamespaceName
+              messageCount: '1'
+            }
+            // KEDA が Dispatcher の Managed Identity で outbox の長さを読む（Data Receiver を付けてある）。
+            identity: dispatcherIdentity.outputs.resourceId
+          }
+        }
+      ]
+    }
+  }
+}
+
 // 出力。エンドポイント、名前、Managed Identity の clientId だけ。
 output workerIdentityName string = workerIdentity.outputs.name
 output workerIdentityClientId string = workerIdentity.outputs.clientId
@@ -671,6 +782,8 @@ output triageIdentityName string = triageIdentity.outputs.name
 output ingestAppName string = ingestApp.outputs.name
 output ingestUrl string = 'https://${ingestApp.outputs.fqdn}'
 output triageAppName string = triageApp.outputs.name
+output dispatcherIdentityName string = dispatcherIdentity.outputs.name
+output dispatcherAppName string = dispatcherApp.outputs.name
 output foundryOpenAiEndpoint string = 'https://${foundryAccountName}.openai.azure.com'
 output foundryAccountName string = foundry.outputs.name
 output foundryEndpoint string = foundry.outputs.endpoint

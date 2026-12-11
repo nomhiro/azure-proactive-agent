@@ -23,9 +23,11 @@ from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
+from proactive_agent.chat import ChatMessage, ChatThread
 from proactive_agent.console.samples import BY_KEY, SAMPLES
 from proactive_agent.console.timeline import TimelineRow, TimelineSource, build_timeline
 from proactive_agent.gateway import sign
+from proactive_agent.outbox import OutboxMessage
 from proactive_agent.store import RunRecord
 from proactive_agent.timers import Timer
 
@@ -144,6 +146,19 @@ class Console:
     def recent_runs(self, limit: int = 15) -> list[RunRecord]:
         return self.timeline.recent_runs(limit)
 
+    def outbox(self, limit: int = 20) -> list[OutboxMessage]:
+        """配信の状態（status、attempts、last_error）。新しい順。"""
+        return self.timeline.recent_outbox(limit)
+
+    def chat(
+        self, limit: int = 8, messages: int = 10
+    ) -> list[tuple[ChatThread, list[ChatMessage]]]:
+        """最近のスレッドと、それぞれの最近のメッセージ（古い順）。"""
+        return [
+            (t, self.timeline.thread_messages(t.project_id, t.id, messages))
+            for t in self.timeline.recent_threads(limit)
+        ]
+
 
 def _public(s: Sent) -> dict[str, object]:
     return {
@@ -182,6 +197,8 @@ def create_app(console: Console) -> FastAPI:
                 "rows": console.rows(),
                 "timers": console.timers(),
                 "runs": console.recent_runs(),
+                "outbox": console.outbox(),
+                "chat": console.chat(),
                 "ingest_url": console.ingest_url,
             },
         )
@@ -226,6 +243,20 @@ def create_app(console: Console) -> FastAPI:
     @app.get("/api/runs")
     def api_runs(limit: int = 15):
         return [r.model_dump(mode="json") for r in console.recent_runs(limit)]
+
+    @app.get("/api/outbox")
+    def api_outbox(limit: int = 20):
+        return [m.model_dump(mode="json") for m in console.outbox(limit)]
+
+    @app.get("/api/chat")
+    def api_chat(limit: int = 8, messages: int = 10):
+        return [
+            {
+                "thread": thread.model_dump(mode="json"),
+                "messages": [m.model_dump(mode="json") for m in found],
+            }
+            for thread, found in console.chat(limit, messages)
+        ]
 
     def _known(sample: str) -> None:
         if sample not in BY_KEY:

@@ -33,6 +33,9 @@ param ingestImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld
 @description('triage のイメージ。worker と同じ扱い（SERVICE_TRIAGE_IMAGE_NAME）。')
 param triageImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
 
+@description('dispatcher のイメージ。worker と同じ扱い（SERVICE_DISPATCHER_IMAGE_NAME）。')
+param dispatcherImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+
 // 同じサブスクリプションで別のテンプレートが同じ環境名を使っても衝突しないよう、
 // リソースグループ名とトークンにこのリポジトリの名前を入れる。
 // 衝突すると、azd は既存のリソースグループのリソースを上書きする。
@@ -69,6 +72,7 @@ module resources 'resources.bicep' = {
     workerImage: workerImage
     ingestImage: ingestImage
     triageImage: triageImage
+    dispatcherImage: dispatcherImage
   }
 }
 
@@ -100,6 +104,8 @@ output AZURE_TRIAGE_IDENTITY_NAME string = resources.outputs.triageIdentityName
 output AZURE_INGEST_APP_NAME string = resources.outputs.ingestAppName
 output AZURE_INGEST_URL string = resources.outputs.ingestUrl
 output AZURE_TRIAGE_APP_NAME string = resources.outputs.triageAppName
+output AZURE_DISPATCHER_IDENTITY_NAME string = resources.outputs.dispatcherIdentityName
+output AZURE_DISPATCHER_APP_NAME string = resources.outputs.dispatcherAppName
 output AZURE_FOUNDRY_OPENAI_ENDPOINT string = resources.outputs.foundryOpenAiEndpoint
 output AZURE_FOUNDRY_ACCOUNT_NAME string = resources.outputs.foundryAccountName
 output AZURE_FOUNDRY_ENDPOINT string = resources.outputs.foundryEndpoint

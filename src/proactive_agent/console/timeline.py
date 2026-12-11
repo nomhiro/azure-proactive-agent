@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
 
+from proactive_agent.chat import ChatMessage, ChatThread
+from proactive_agent.outbox import OutboxMessage
 from proactive_agent.store import RunRecord
 from proactive_agent.timers import Timer
 from proactive_agent.triage import TriageDecision
@@ -20,6 +22,12 @@ class TimelineSource(Protocol):
     def all_timers(self) -> list[Timer]: ...
 
     def recent_runs(self, limit: int) -> list[RunRecord]: ...
+
+    def recent_outbox(self, limit: int) -> list[OutboxMessage]: ...
+
+    def recent_threads(self, limit: int) -> list[ChatThread]: ...
+
+    def thread_messages(self, project_id: str, thread_id: str, limit: int) -> list[ChatMessage]: ...
 
 
 @dataclass

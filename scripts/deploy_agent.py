@@ -78,7 +78,7 @@ def main() -> int:
         ),
         code=("agent-code.zip", data, "application/zip"),
         code_zip_sha256=hashlib.sha256(data).hexdigest(),
-        description="M3: memory とフォローアップのツールを worker に返す進行管理エージェント",
+        description="M4: memory、フォローアップ、チャット投稿のツールを worker に返すエージェント",
     )
     print(f"version {created.version} を作った。ビルドを待つ")
     while True:

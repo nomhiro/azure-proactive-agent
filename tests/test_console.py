@@ -5,6 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from fakes import NOW, real_config
+from fakes_outbox import FakeChat
 from proactive_agent.console.app import Console, create_app
 from proactive_agent.console.samples import SAMPLES
 from proactive_agent.console.timeline import build_timeline
@@ -33,8 +34,10 @@ class FakePoster:
 
 
 class FakeTimeline:
-    def __init__(self, decisions=(), runs=(), timers=()) -> None:
+    def __init__(self, decisions=(), runs=(), timers=(), outbox=()) -> None:
         self.decisions, self.runs, self.timers = list(decisions), list(runs), list(timers)
+        self.outbox = list(outbox)
+        self.chat = FakeChat()
 
     def recent_decisions(self, limit):
         return self.decisions[:limit]
@@ -47,6 +50,15 @@ class FakeTimeline:
 
     def recent_runs(self, limit):
         return sorted(self.runs, key=lambda r: r.started_at, reverse=True)[:limit]
+
+    def recent_outbox(self, limit):
+        return sorted(self.outbox, key=lambda m: m.created_at, reverse=True)[:limit]
+
+    def recent_threads(self, limit):
+        return self.chat.recent_threads(None, limit)
+
+    def thread_messages(self, project_id, thread_id, limit):
+        return self.chat.recent_messages(project_id, thread_id, limit)
 
 
 def decision(event_key="k1", *, id=None, at=NOW, by="rule", seq=1, **kw) -> TriageDecision:
@@ -193,3 +205,40 @@ def test_page_lists_timers_next_first_and_shows_the_final_text_of_runs_escaped()
     assert "<script>alert(1)</script>" not in page
     assert [t["id"] for t in client.get("/api/timers").json()][0] == "sched-morning-brief"
     assert client.get("/api/runs").json()[0]["final_text"].startswith("PR が2件")
+
+
+def test_page_shows_outbox_status_and_chat_threads_escaped():
+    from proactive_agent.chat import AGENT_AUTHOR
+    from proactive_agent.outbox import OutboxMessage
+
+    row = OutboxMessage(
+        id="run1-01",
+        tenant_id="contoso",
+        project_id="checkout-demo",
+        run_id="run1",
+        seq=1,
+        channel="chat",
+        thread_key="ci-main",
+        text="<b>CI</b> が落ちた",
+        status="pending",
+        attempts=2,
+        last_error="429 相当",
+        created_at=NOW,
+    )
+    timeline = FakeTimeline(outbox=[row])
+    timeline.chat.add_message(
+        "checkout-demo",
+        "ci-main",
+        message_id="run1-01",
+        author=AGENT_AUTHOR,
+        text="CI が落ちた",
+        at=NOW,
+    )
+    client, _, _ = make(timeline)
+
+    page = client.get("/").text
+    assert "run1-01" in page and "429 相当" in page and "ci-main" in page
+    assert "<b>CI</b>" not in page
+    assert client.get("/api/outbox").json()[0]["attempts"] == 2
+    (thread,) = client.get("/api/chat").json()
+    assert thread["thread"]["key"] == "ci-main" and thread["messages"][0]["text"] == "CI が落ちた"

@@ -22,6 +22,9 @@
     },
     "triageImage": {
       "value": "${SERVICE_TRIAGE_IMAGE_NAME=mcr.microsoft.com/azuredocs/containerapps-helloworld:latest}"
+    },
+    "dispatcherImage": {
+      "value": "${SERVICE_DISPATCHER_IMAGE_NAME=mcr.microsoft.com/azuredocs/containerapps-helloworld:latest}"
     }
   }
 }

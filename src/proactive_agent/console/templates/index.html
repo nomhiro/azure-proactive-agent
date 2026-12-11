@@ -117,5 +117,36 @@
   <tr><td colspan="5" class="muted">run はまだない</td></tr>
   {% endfor %}
 </table>
+
+<h2>Outbox（配信の状態）</h2>
+<p class="muted">run が書いた投稿。dispatcher が配信し、試した回数（attempts）と最後の失敗を残す。</p>
+<table>
+  <tr><th>作成（UTC）</th><th>message</th><th>thread</th><th>状態</th><th>attempts</th><th>本文</th></tr>
+  {% for m in outbox %}
+  <tr>
+    <td>{{ m.created_at.strftime("%m-%d %H:%M:%S") }}</td>
+    <td><code>{{ m.id }}</code><br>{{ m.project_id }}</td>
+    <td><code>{{ m.thread_key }}</code></td>
+    <td>{{ m.status }}{% if m.sent_at %}<br><span class="muted">{{ m.sent_at.strftime("%H:%M:%S") }}</span>{% endif %}{% if m.last_error %}<br>{{ m.last_error }}{% endif %}</td>
+    <td>{{ m.attempts }}</td>
+    <td><pre class="final">{{ m.text }}</pre></td>
+  </tr>
+  {% else %}
+  <tr><td colspan="6" class="muted">outbox はまだ空</td></tr>
+  {% endfor %}
+</table>
+
+<h2>チャット（スレッドと最近のメッセージ）</h2>
+<p class="muted">専用のチャットアプリ（単位 b）ができるまでの、中身を見る口。</p>
+{% for thread, messages in chat %}
+<h3>{{ thread.title }} <span class="muted"><code>{{ thread.key }}</code> {{ thread.project_id }} 最後 {{ thread.last_message_at.strftime("%m-%d %H:%M:%S") }}</span></h3>
+<table>
+  {% for m in messages %}
+  <tr><td>{{ m.created_at.strftime("%H:%M:%S") }}</td><td>{{ m.author.kind }}<br>{{ m.author.name }}</td><td><pre class="final">{{ m.text }}</pre></td></tr>
+  {% endfor %}
+</table>
+{% else %}
+<p class="muted">スレッドはまだない</p>
+{% endfor %}
 </body>
 </html>
