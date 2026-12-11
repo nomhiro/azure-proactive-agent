@@ -1,6 +1,6 @@
-"""コンテナーの入口。PROACTIVE_ROLE（worker、ingest、triage）で、どのプロセスを動かすかを決める。
+"""コンテナーの入口。PROACTIVE_ROLE（worker、ingest、triage、dispatcher）で、どのプロセスを動かすかを決める。
 
-3つのアプリは同じイメージを使う。Container App の定義で command を上書きしない（最初の provision で
+4つのアプリは同じイメージを使う。Container App の定義で command を上書きしない（最初の provision で
 仮のイメージを載せても、定義が壊れないようにする）。
 """
 
@@ -13,6 +13,7 @@ ROLES = {
     "worker": "proactive_agent.worker",
     "ingest": "proactive_agent.ingest_app",
     "triage": "proactive_agent.triage_worker",
+    "dispatcher": "proactive_agent.dispatcher",
 }
 
 

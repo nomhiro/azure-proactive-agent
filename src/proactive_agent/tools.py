@@ -1,6 +1,7 @@
 """worker 側ツールの表。分岐ではなく、名前で引く表にする。
 
-ハンドラーには ToolContext（memory とタイマー）を渡す。ツールが触れるものを、渡したものだけにする。
+ハンドラーには ToolContext（memory、タイマー、チャットの読み口、投稿の入れ物）を渡す。
+ツールが触れるものを、渡したものだけにする。
 権限ポリシー（allow / require_approval）は M5 で、この表に列を足す。
 """
 
@@ -8,14 +9,50 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from proactive_agent.chat import ChatReader, is_valid_thread_key
 from proactive_agent.memory import Memory, MemoryAccessError, MemoryScope
 from proactive_agent.timer_service import TimerError, TimerService
 from proactive_agent.tool_schemas import TOOL_SCHEMAS
 from proactive_agent.turns import ToolCall
+
+MAX_POSTS_PER_RUN = 10
+MAX_POST_CHARS = 4000
+DEFAULT_THREAD_LIST = 10
+MAX_THREAD_LIST = 30
+
+
+class ToolArgumentError(Exception):
+    """モデルが渡した引数が定義に合わない。モデルに理由を返して直させる。"""
+
+
+@dataclass(frozen=True)
+class Post:
+    thread_key: str
+    text: str
+
+
+@dataclass
+class PostBuffer:
+    """run の間に溜める投稿。run が成功したときだけ、worker が outbox に書く。"""
+
+    posts: list[Post] = field(default_factory=list)
+
+    def add(self, thread_key: str, text: str) -> None:
+        if not is_valid_thread_key(thread_key):
+            raise ToolArgumentError(
+                "thread_key は小文字の英数字とハイフンの 1 から 64 文字で、英数字で始める"
+                "（例: ci-checkout-web-main）"
+            )
+        text = text.strip()
+        if not text or len(text) > MAX_POST_CHARS:
+            raise ToolArgumentError(f"text は 1 から {MAX_POST_CHARS} 文字")
+        if len(self.posts) >= MAX_POSTS_PER_RUN:
+            raise ToolArgumentError(f"1 回の run で投稿できるのは {MAX_POSTS_PER_RUN} 件まで")
+        self.posts.append(Post(thread_key, text))
 
 
 @dataclass(frozen=True)
@@ -24,6 +61,8 @@ class ToolContext:
 
     memory: Memory
     timers: TimerService
+    chat: ChatReader
+    posts: PostBuffer
 
     @property
     def scope(self) -> MemoryScope:
@@ -31,10 +70,6 @@ class ToolContext:
 
 
 Handler = Callable[[ToolContext, dict[str, Any]], str]
-
-
-class ToolArgumentError(Exception):
-    """モデルが渡した引数が定義に合わない。モデルに理由を返して直させる。"""
 
 
 @dataclass(frozen=True)
@@ -96,6 +131,25 @@ def _followup_list(ctx: ToolContext, args: dict[str, Any]) -> str:
     )
 
 
+def _post_message(ctx: ToolContext, args: dict[str, Any]) -> str:
+    ctx.posts.add(_string_arg(args, "thread_key"), _string_arg(args, "text"))
+    return f"キューに入れた（この run で {len(ctx.posts.posts)} 件目。run が成功したあとに届く）"
+
+
+def _list_threads(ctx: ToolContext, args: dict[str, Any]) -> str:
+    limit = args.get("limit", DEFAULT_THREAD_LIST)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_THREAD_LIST:
+        raise ToolArgumentError(f"limit は 1 から {MAX_THREAD_LIST} の整数で指定する")
+    threads = ctx.chat.recent_threads(ctx.scope.project_id, limit)
+    return json.dumps(
+        [
+            {"key": t.key, "title": t.title, "last_message_at": _iso(t.last_message_at)}
+            for t in threads
+        ],
+        ensure_ascii=False,
+    )
+
+
 def _iso(value: datetime | None) -> str | None:
     return value.astimezone(UTC).isoformat(timespec="seconds") if value else None
 
@@ -107,6 +161,8 @@ _HANDLERS: dict[str, Handler] = {
     "followup_set": _followup_set,
     "followup_cancel": _followup_cancel,
     "followup_list": _followup_list,
+    "post_message": _post_message,
+    "list_threads": _list_threads,
 }
 
 TOOLS: dict[str, ToolSpec] = {

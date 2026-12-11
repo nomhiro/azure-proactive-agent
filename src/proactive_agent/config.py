@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 DEFAULT_AGENT_NAME = "proactive-agent"
 INBOX_QUEUE = "inbox"
 EVENTS_QUEUE = "events"
+OUTBOX_QUEUE = "outbox"
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,16 @@ class IngestSettings:
             _require(env, "AZURE_KEY_VAULT_ENDPOINT"),
             int(env.get("PORT", "8080")),
         )
+
+
+@dataclass(frozen=True)
+class DispatcherSettings:
+    servicebus_fqdn: str
+    cosmos: CosmosSettings
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] = os.environ) -> DispatcherSettings:
+        return cls(_servicebus_fqdn(env), CosmosSettings.from_env(env))
 
 
 @dataclass(frozen=True)

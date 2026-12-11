@@ -1,6 +1,5 @@
 import json
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import pytest
 
@@ -14,6 +13,7 @@ from fakes import (
     make_event,
     make_timer_harness,
 )
+from fakes_outbox import FakeChat, FakeDispatchQueue, FakeMessage, FakeOutbox, FakeReceiver
 from proactive_agent import worker
 from proactive_agent.events import InboxEvent
 from proactive_agent.schedules import Schedules, ScheduleSpec
@@ -40,30 +40,6 @@ def test_unreadable_body_is_poison(body: bytes):
         parse_event(body, "demo")
 
 
-@dataclass
-class FakeMessage:
-    message_id: str
-    body: list[bytes]
-    delivery_count: int = 0
-    enqueued_time_utc: datetime | None = None
-
-
-@dataclass
-class FakeReceiver:
-    """決済の結果（complete / abandon / dead-letter）だけを記録する。"""
-
-    settled: dict[str, str] = field(default_factory=dict)
-
-    def complete_message(self, m: FakeMessage) -> None:
-        self.settled[m.message_id] = "complete"
-
-    def abandon_message(self, m: FakeMessage) -> None:
-        self.settled[m.message_id] = "abandon"
-
-    def dead_letter_message(self, m: FakeMessage, reason: str, error_description: str) -> None:
-        self.settled[m.message_id] = f"dead-letter:{reason}"
-
-
 def message_for(event_id: str, project: str = "demo") -> FakeMessage:
     event = make_event(event_id, project_id=project, text=f"text {event_id}")
     return FakeMessage(event_id, [event.model_dump_json().encode()])
@@ -79,6 +55,9 @@ def make_deps(
     runs: FakeRuns | None = None,
     timers: TimerHarness | None = None,
     pending: FakePending | None = None,
+    outbox: FakeOutbox | None = None,
+    dispatch: FakeDispatchQueue | None = None,
+    chat: FakeChat | None = None,
 ) -> WorkerDeps:
     return WorkerDeps(
         store=InMemoryStore(),
@@ -87,6 +66,9 @@ def make_deps(
         timers=(timers or make_timer_harness()).service,
         pending=pending or FakePending(),
         schedules=Schedules([], {"demo": "Asia/Tokyo"}),
+        outbox=outbox or FakeOutbox(),
+        dispatch=dispatch or FakeDispatchQueue(),
+        chat=chat or FakeChat(),
         clock=lambda: NOW,
     )
 

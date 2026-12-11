@@ -6,6 +6,8 @@
 | pending | /project_id | Triage（record の保留イベント）。worker の brief が読んで既読にする |
 | runs | /project_id | worker（run の記録） |
 | timers | /project_id | worker（フォローアップ、起きた回の記録）、`timers sync`（schedule） |
+| outbox | /project_id | worker（行と受領証）、dispatcher（配信の状態）。outbox.py |
+| chat | /project_id | dispatcher のチャットアダプター、チャットアプリ。chat.py |
 
 認証は Entra ID のみ（ローカル認証は無効）。
 """
@@ -26,7 +28,9 @@ from azure.cosmos.exceptions import (
 )
 from pydantic import BaseModel, ConfigDict
 
+from proactive_agent.chat import CHAT, CosmosChatStore
 from proactive_agent.config import CosmosSettings
+from proactive_agent.outbox import OUTBOX, CosmosOutboxStore
 from proactive_agent.timers import Timer, TimerConflict, TimerKind
 from proactive_agent.triage import PendingEvent, TriageDecision
 
@@ -52,10 +56,12 @@ class RunRecord(BaseModel):
     round_trips: int | None = None
     tool_names: list[str] = []
     error: str | None = None
-    # エージェントの最後の応答。brief が「届いた」ことを、Teams（M4）の前にここで見る。
+    # エージェントの最後の応答。チャットに出たものとは別に、診断のために残す。
     final_text: str | None = None
     # この run のプロンプトに入れた保留イベント（brief だけ）。二度渡していないことの証拠。
     pending_event_ids: list[str] = []
+    # この run が outbox に書いたメッセージの ID（0件のこともある）
+    outbox_ids: list[str] = []
 
 
 def _dump(model: BaseModel) -> dict[str, Any]:
@@ -256,3 +262,5 @@ class Containers:
         self.pending = CosmosPendingStore(database.get_container_client(PENDING))
         self.runs = CosmosRunStore(database.get_container_client(RUNS))
         self.timers = CosmosTimerStore(database.get_container_client(TIMERS))
+        self.outbox = CosmosOutboxStore(database.get_container_client(OUTBOX))
+        self.chat = CosmosChatStore(database.get_container_client(CHAT))

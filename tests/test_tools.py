@@ -3,17 +3,22 @@ import json
 import pytest
 
 from fakes import InMemoryStore, TimerHarness, make_timer_harness
+from fakes_outbox import FakeChat
 from proactive_agent.memory import Memory, MemoryScope
 from proactive_agent.tool_schemas import TOOL_SCHEMAS
-from proactive_agent.tools import TOOLS, ToolContext, execute
+from proactive_agent.tools import TOOLS, PostBuffer, ToolContext, execute
 from proactive_agent.turns import ToolCall
 
 
 def make_context(
-    files: dict[str, str] | None = None, harness: TimerHarness | None = None
+    files: dict[str, str] | None = None,
+    harness: TimerHarness | None = None,
+    chat: FakeChat | None = None,
 ) -> ToolContext:
     memory = Memory(MemoryScope("contoso", "demo"), InMemoryStore(files))
-    return ToolContext(memory, (harness or make_timer_harness()).service)
+    return ToolContext(
+        memory, (harness or make_timer_harness()).service, chat or FakeChat(), PostBuffer()
+    )
 
 
 def run(name: str, args: dict | str, ctx: ToolContext) -> str:

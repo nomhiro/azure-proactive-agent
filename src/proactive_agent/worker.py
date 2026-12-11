@@ -3,9 +3,11 @@
 1. 次の session（= 次のプロジェクト）のロックを取る。持つ間は同じプロジェクトの run が他に走らない
 2. その時点で溜まっているメッセージを空になるまで受信する
 3. タイマーのメッセージは Timer ストアと照らし、正しい回だけを残す（古い回、取り消しは捨てる）
-4. 1回の run_batch に渡す。brief（include_pending のタイマー）なら未読の保留イベントも渡す
-5. 成功したら brief の既読と回の完了を記録して、全部 complete する。失敗したら abandon して、
-   同じイベントでやり直す
+4. run の前に outbox の受領証を引く。受領証にある event は処理済みなので、エージェントを呼ばずに
+   配信の依頼だけを送り直して complete する（17章）
+5. 残りを1回の run_batch に渡す。brief（include_pending のタイマー）なら未読の保留イベントも渡す
+6. 成功したら brief の既読、outbox の行と受領証（1つのトランザクション）、配信の依頼、回の完了の
+   順に記録して、全部 complete する。失敗したら abandon して、同じイベントでやり直す
 
 状態の持ち主は Service Bus のロック1つにしてある。worker が落ちるとロックが切れ、
 同じメッセージが delivery_count を増やして再配信される。run は途中からではなく最初からやり直す。
@@ -37,6 +39,7 @@ from azure.storage.blob import BlobServiceClient
 from pydantic import ValidationError
 
 from proactive_agent.agent_client import HostedAgentClient
+from proactive_agent.chat import ChatReader
 from proactive_agent.config import (
     INBOX_QUEUE,
     CosmosSettings,
@@ -47,12 +50,20 @@ from proactive_agent.config import (
 from proactive_agent.events import InboxEvent, run_id_for
 from proactive_agent.inbox_scheduler import ServiceBusInboxScheduler
 from proactive_agent.memory import BlobStore, MemoryStore
+from proactive_agent.outbox import (
+    OutboxMessage,
+    RunReceipt,
+    ServiceBusDispatchQueue,
+    message_id_for,
+    receipt_id_for,
+)
 from proactive_agent.registry import config_dir_from_env
 from proactive_agent.run import (
     AgentPort,
     InvalidBatch,
     PendingBrief,
     RunLimitExceeded,
+    RunResult,
     run_batch,
 )
 from proactive_agent.schedules import Schedules, load_schedules
@@ -77,6 +88,16 @@ class RunLog(Protocol):
     def record(self, run: RunRecord) -> None: ...
 
 
+class OutboxLog(Protocol):
+    def receipts_for(self, project_id: str, event_ids: Sequence[str]) -> list[RunReceipt]: ...
+
+    def commit_run(self, messages: Sequence[OutboxMessage], receipt: RunReceipt) -> None: ...
+
+
+class DispatchQueue(Protocol):
+    def enqueue(self, project_id: str, message_ids: Sequence[str]) -> None: ...
+
+
 class PendingReader(Protocol):
     def unread_for_brief(
         self, project_id: str, brief_event_id: str, limit: int
@@ -97,6 +118,9 @@ class WorkerDeps:
     timers: TimerService
     pending: PendingReader
     schedules: Schedules
+    outbox: OutboxLog
+    dispatch: DispatchQueue
+    chat: ChatReader
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
 
@@ -190,6 +214,20 @@ def _handle(
     if not runnable:
         return
 
+    try:
+        runnable, admitted, handled = _skip_handled(runnable, admitted, session_id, deps)
+    except Exception:
+        # 受領証を引けないまま run すると、処理済みのイベントを二重に投稿するおそれがある。
+        log.exception("session %s: 受領証の確認に失敗した。abandon して再配信に任せる", session_id)
+        for m, _ in runnable:
+            receiver.abandon_message(m)
+        time.sleep(FAILURE_BACKOFF_SECONDS)
+        return
+    for m in handled:
+        receiver.complete_message(m)
+    if not runnable:
+        return
+
     events = [event for _, event in runnable]
     log.info(
         "session %s: %d 件を1回の run にまとめる event_ids=%s",
@@ -218,11 +256,16 @@ def _handle(
             timers=deps.timers,
             timezone=deps.schedules.timezone_of(session_id),
             pending=pending,
+            chat=deps.chat,
             clock=deps.clock,
         )
         # 記録はどれも冪等。ここで落ちたら abandon して、同じ束でやり直す。
+        # 既読は受領証より前に付ける。受領証のあとの再配信では、brief が読んだ集合を引き直せない。
+        # 受領証の前に落ちた再配信は、同じ brief の印がある保留も読むので、同じ束になる。
         if brief_id is not None and pending is not None:
             deps.pending.mark_read(pending.items, brief_id, deps.clock())
+        outbox_ids = _commit_outbox(deps, run, events, result)
+        deps.dispatch.enqueue(session_id, outbox_ids)
         deps.timers.complete(admitted)
     except (RunLimitExceeded, InvalidBatch) as e:
         _record(deps.runs, _finished(run, "failed", error=f"{type(e).__name__}: {e}"))
@@ -249,17 +292,77 @@ def _handle(
             tool_names=list(result.tool_names),
             final_text=result.final_text[:FINAL_TEXT_MAX_CHARS],
             pending_event_ids=[p.id for p in pending.items] if pending else [],
+            outbox_ids=outbox_ids,
         ),
     )
     for m, _ in runnable:
         receiver.complete_message(m)
     log.info(
-        "session %s: run %s の %d 件を complete した（保留イベント %d 件）",
+        "session %s: run %s の %d 件を complete した（保留イベント %d 件、投稿 %d 件）",
         session_id,
         result.run_id,
         len(runnable),
         len(pending.items) if pending else 0,
+        len(outbox_ids),
     )
+
+
+def _skip_handled(
+    runnable: Sequence[Received], admitted: Sequence[Admitted], project_id: str, deps: WorkerDeps
+) -> tuple[list[Received], list[Admitted], list[ServiceBusReceivedMessage]]:
+    """受領証のある event を run から外す。(run する分、その回、complete する処理済みのメッセージ)。
+
+    処理済みの event は、エージェントを呼ばない。受領証の outbox_ids の配信の依頼を送り直し
+    （dispatcher は sent の行を飛ばす）、タイマーの完了を記録する。どちらも冪等。
+    """
+    receipts = deps.outbox.receipts_for(project_id, [e.event_id for _, e in runnable])
+    done_ids = {event_id for r in receipts for event_id in r.event_ids}
+    if not done_ids:
+        return list(runnable), list(admitted), []
+    fresh = [(m, e) for m, e in runnable if e.event_id not in done_ids]
+    handled = [m for m, e in runnable if e.event_id in done_ids]
+    log.info(
+        "session %s: %d 件は受領証がある（処理済み）。エージェントを呼ばずに配信の依頼を送り直す "
+        "receipts=%s",
+        project_id,
+        len(handled),
+        [r.id for r in receipts],
+    )
+    for receipt in receipts:
+        deps.dispatch.enqueue(project_id, receipt.outbox_ids)
+    deps.timers.complete([a for a in admitted if a.event.event_id in done_ids])
+    return fresh, [a for a in admitted if a.event.event_id not in done_ids], handled
+
+
+def _commit_outbox(
+    deps: WorkerDeps, run: RunRecord, events: Sequence[InboxEvent], result: RunResult
+) -> list[str]:
+    """run の投稿を outbox の行にして、受領証と一緒に1回のトランザクションで書く。ID を返す。"""
+    now = deps.clock()
+    messages = [
+        OutboxMessage(
+            id=message_id_for(result.run_id, seq),
+            tenant_id=run.tenant_id,
+            project_id=run.project_id,
+            run_id=result.run_id,
+            seq=seq,
+            channel="chat",
+            thread_key=post.thread_key,
+            text=post.text,
+            created_at=now,
+        )
+        for seq, post in enumerate(result.posts, start=1)
+    ]
+    receipt = RunReceipt(
+        id=receipt_id_for(result.run_id),
+        project_id=run.project_id,
+        run_id=result.run_id,
+        event_ids=sorted({e.event_id for e in events}),
+        outbox_ids=[m.id for m in messages],
+        created_at=now,
+    )
+    deps.outbox.commit_run(messages, receipt)
+    return receipt.outbox_ids
 
 
 def _admit_timer_events(
@@ -368,6 +471,9 @@ def main() -> None:
             timers=TimerService(containers.timers, ServiceBusInboxScheduler(client)),
             pending=containers.pending,
             schedules=schedules,
+            outbox=containers.outbox,
+            dispatch=ServiceBusDispatchQueue(client),
+            chat=containers.chat,
         )
         serve_forever(client, deps, run_max_seconds=run_max_seconds)
 

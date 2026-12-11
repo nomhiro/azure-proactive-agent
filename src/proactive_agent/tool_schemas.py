@@ -98,4 +98,47 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         ),
         "parameters": {"type": "object", "properties": {}},
     },
+    "post_message": {
+        "description": (
+            "Post a message to the project's chat channel, in the thread named by thread_key. "
+            "Use it only when the members should hear something; finishing a run without posting "
+            "is normal. The message is queued and delivered after this run succeeds, so you do not "
+            "see it in the thread yet. Up to 10 posts per run. Executed by the worker."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "thread_key": {
+                    "type": "string",
+                    "description": (
+                        "Topic key, 1 to 64 characters of lowercase letters, digits and hyphens, "
+                        "starting with a letter or digit, such as ci-checkout-web-main or "
+                        "pr-checkout-web-142. The same key continues the same thread. "
+                        "Call list_threads first and reuse an existing key for a follow-up."
+                    ),
+                },
+                "text": {
+                    "type": "string",
+                    "description": "The message for the members, in the language of charter.md",
+                },
+            },
+            "required": ["thread_key", "text"],
+        },
+    },
+    "list_threads": {
+        "description": (
+            "List the project's recent chat threads, newest activity first, with key, title and "
+            "last_message_at. Use it to find the key of an existing topic before post_message. "
+            "Executed by the worker."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "How many threads to return (default 10, at most 30)",
+                },
+            },
+        },
+    },
 }

@@ -157,6 +157,7 @@ class Env:
             source="verify_m3",
             received_at=datetime.now(UTC),
             text=text,
+            thread_key="verify-m3",  # member_message には thread_key が要る（M4）
         )
         message = ServiceBusMessage(
             event.model_dump_json(exclude_none=True),

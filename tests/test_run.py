@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from fakes import NOW, InMemoryStore, ScriptedAgent, make_event, make_timer_harness
+from fakes_outbox import FakeChat
 from proactive_agent.run import InvalidBatch, RunLimitExceeded
 from proactive_agent.run import run_batch as run_batch_with
 from proactive_agent.turns import Final, NeedsTools, ToolCall
@@ -13,6 +14,7 @@ CHARTER = "contoso/demo/charter.md"
 
 def run_batch(events, store, agent, **kwargs):
     kwargs.setdefault("timers", make_timer_harness().service)
+    kwargs.setdefault("chat", FakeChat())
     kwargs.setdefault("clock", lambda: NOW)
     return run_batch_with(events, store, agent, **kwargs)
 

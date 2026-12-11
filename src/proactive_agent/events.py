@@ -9,6 +9,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from proactive_agent.chat import is_valid_thread_key
+
 EventKind = Literal["source", "timer", "member_message", "approval_result"]
 Urgency = Literal["high", "normal", "low"]
 
@@ -35,6 +37,20 @@ class InboxEvent(BaseModel):
     timer_id: str | None = None
     arm_token: str | None = None
     due_at: datetime | None = None
+    # kind=member_message のときだけ（必須）。メンバーが書いたスレッドの key。
+    # エージェントは同じ key で返事する。
+    thread_key: str | None = None
+
+    @model_validator(mode="after")
+    def _member_message_fields(self) -> InboxEvent:
+        if self.kind == "member_message":
+            if not (self.actor_id and self.text and self.thread_key):
+                raise ValueError("kind=member_message には actor_id、text、thread_key が要る")
+            if not is_valid_thread_key(self.thread_key):
+                raise ValueError("thread_key は ^[a-z0-9][a-z0-9-]{0,63}$ の形にする")
+        elif self.thread_key is not None:
+            raise ValueError("thread_key は kind=member_message のときだけ使う")
+        return self
 
     @model_validator(mode="after")
     def _timer_fields_match_kind(self) -> InboxEvent:
