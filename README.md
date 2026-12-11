@@ -2,7 +2,7 @@
 
 エンタープライズの業務で使う、プロアクティブ（always-on）なエージェントを Azure 上に構築するリファレンス実装です。人が話しかけなくても、イベントや時刻をきっかけに自分で起きて仕事をし、人の判断が必要なときだけ知らせてきます。設計は Anthropic の「Building always-on agents」の5要素（inbox、timers、memory、permissions、outbox）を下敷きにしており、言語は Python、モデルは Microsoft Foundry の GPT 系を使います。設計の全体は [docs/design.md](docs/design.md) にあります。
 
-現在は M2 まで進んでいます。GitHub の webhook を受けて署名を検証する Ingest（Container Apps）、ルールとモデル（Foundry の Decisions API）でイベントの行き先を決める Triage、イベントを送って判断を見る運用コンソール（ローカル）を足しました。判断された起こすイベントは、M1 の inbox、worker、hosted agent の run にそのまま流れます。次は M3（Timers）です。
+現在は M3 まで進んでいます。GitHub の webhook を受けて署名を検証する Ingest（Container Apps）、ルールとモデル（Foundry の Decisions API）でイベントの行き先を決める Triage、イベントを送って判断を見る運用コンソール（ローカル）を足しました。判断された起こすイベントは、M1 の inbox、worker、hosted agent の run にそのまま流れます。M3 では Timers を足しました。朝の brief（`config/schedules.yaml`）と、エージェント自身が設定するフォローアップが、Service Bus の予約メッセージで期限に起きます。次は M4（Outbox と Teams ボット）です。
 
 ## 必要なもの
 
@@ -77,6 +77,25 @@ uv run python -m proactive_agent.console
 コンソールの画面で雛形のイベントを選んで送ると、Key Vault の秘密で署名して Ingest の公開 URL に POST します。署名を壊して送る、同じイベントをもう一度送る、もできます。送ったイベントが、ルールで決まったか、モデルが決めたか、重複として捨てられたかは、同じ画面のタイムラインに出ます（判断と、起こした場合の run が `event_key` でつながります）。判断のルールは `config/rules.yaml`、受け付ける送り元は `config/sources.yaml`、リポジトリとプロジェクトの対応は `config/assignments.yaml` にあります。
 
 通しの確認は、コンソールを動かしたまま `uv run python scripts/verify_m2.py batch --state <JSON のパス>` で行います（`wait`、`late`、`report` が続きます。窓の外の重複は 12 分以上あけて `late` で送ります）。
+
+## 決まった時刻と期限に起きる（M3）
+
+上の手順のあとに行います。構成と確かめた結果は [docs/design.md の16章](docs/design.md) にあります。
+
+```bash
+# 1. Cosmos DB に timers を足す（変更の予測を見てから）
+azd provision --preview && azd provision
+
+# 2. worker、triage をデプロイし、ツールが増えた hosted agent の version を作り直す
+azd deploy worker && azd deploy triage
+uv run python scripts/deploy_agent.py
+
+# 3. config/schedules.yaml（平日の朝9時の brief）を Timer ストアに反映して、次の回を予約する。何度実行してもよい
+uv run python scripts/timers_sync.py sync
+uv run python scripts/timers_sync.py list     # ストアの内容と、inbox に予約されているメッセージ
+```
+
+完了条件の確認は `uv run python scripts/verify_m3.py brief`（短い cron の仮の schedule で、brief が続けて2回起き、保留イベントが1回目だけに渡ること）、`followup`（フォローアップが期限に起き、取り消したものは起きないこと）、`scale`（予定の間は worker が 0 のままで、期限に起きること）、`arm`（本番の brief の予約時刻）で行います。
 
 ## ローカルでの開発
 

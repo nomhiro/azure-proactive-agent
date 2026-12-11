@@ -1,4 +1,5 @@
 import json
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -149,3 +150,31 @@ def test_events_of_different_projects_are_rejected():
 def test_empty_batch_is_rejected():
     with pytest.raises(InvalidBatch):
         run_batch([], InMemoryStore(), ScriptedAgent([]))
+
+
+def test_agent_can_set_a_followup_through_a_tool_round_trip():
+    harness = make_timer_harness()
+    agent = ScriptedAgent(
+        [
+            tool_turn(
+                ("c1", "followup_set", {"due_at": "2026-12-11T10:00:00+00:00", "note": "PR #12"})
+            ),
+            Final("明日見る", "s1"),
+        ]
+    )
+
+    result = run_batch([make_event("e1")], InMemoryStore(), agent, timers=harness.service)
+
+    assert result.tool_names == ("followup_set",)
+    timer = harness.store.only()
+    assert (timer.project_id, timer.note, timer.status) == ("demo", "PR #12", "active")
+    assert harness.scheduler.events()[0].timer_id == timer.id
+    assert timer.id in agent.inputs[1][0]["output"]
+
+
+def test_prompt_has_the_current_time_and_no_pending_section_outside_a_brief():
+    agent = ScriptedAgent([Final("ok", None)])
+    run_batch([make_event("e1")], InMemoryStore(), agent, timezone=ZoneInfo("Asia/Tokyo"))
+    prompt = agent.inputs[0]
+    assert "Current time: 2026-12-11T09:00:00Z (UTC), 2026-12-11T18:00:00+09:00" in prompt
+    assert "pending events" not in prompt

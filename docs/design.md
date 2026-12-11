@@ -88,9 +88,8 @@ flowchart LR
   T[Teams チャネル<br/>メンバーの依頼・承認]
 
   subgraph Core[実行基盤 = 手足<br/>Container Apps]
-    SB[(Service Bus キュー<br/>session = プロジェクト)]
+    SB[(Service Bus キュー<br/>session = プロジェクト<br/>予約メッセージが時計)]
     TS[(Timer ストア<br/>Cosmos DB)]
-    SCH[Scheduler<br/>期限の来たタイマーを投入]
     W[Worker<br/>run の進行役・権限の関所]
     MEM[(Memory<br/>Blob: プロジェクトごとのファイル)]
     POL[ツール権限ポリシー]
@@ -117,8 +116,8 @@ flowchart LR
   TR -->|記録だけ| PEND
   TR --> AUD
   T -->|会話は Triage を通さない| SB
-  TS --> SCH --> SB
-  PEND -->|run の最初に読む| W
+  TS -.->|起きた回をストアと照合| W
+  PEND -->|brief の run の最初に読む| W
   TR -.->|決まらないものだけ<br/>Decisions API| M
   SB --> W
   W <-->|Responses API<br/>関数呼び出しを返す| HA
@@ -126,7 +125,8 @@ flowchart LR
   HA <--> CONV
   W <--> MEM
   W --> POL
-  W -->|フォローアップを設定| TS
+  W -->|フォローアップを設定<br/>次の回を arm| TS
+  W -->|次に起きる回を予約| SB
   W --> OB --> DSP --> BOT
   BOT -->|通知・承認カード| T
   CON[運用コンソール<br/>自作の Web 画面] -->|テスト用のイベント| APIM
@@ -259,7 +259,7 @@ Triage は「起こすかどうか」だけを決める。大量のイベント�
 
 | 論点 | 記事の推奨 | Azure での実装案 | 確認 |
 |---|---|---|---|
-| 受け口 | イベント源は永続的な inbox に書き込み、エージェントを直接呼ばない | inbox に書き込むのは4者だけにする。Triage（外部イベント）、Scheduler（タイマー）、Teams ボット（メンバーの依頼と承認結果）、運用コンソール（承認結果だけ）である。会話、タイマー、承認は信頼できる内部の経路なので Triage を通さない。Teams ボットと運用コンソールは、操作した人の Entra ID を確かめてから書き込む | 設計 |
+| 受け口 | イベント源は永続的な inbox に書き込み、エージェントを直接呼ばない | inbox に書き込むのは4者だけにする。Triage（外部イベント）、タイマー（Service Bus の予約メッセージ。worker と `timers sync` が入れる）、Teams ボット（メンバーの依頼と承認結果）、運用コンソール（承認結果だけ）である。会話、タイマー、承認は信頼できる内部の経路なので Triage を通さない。Teams ボットと運用コンソールは、操作した人の Entra ID を確かめてから書き込む | 設計 |
 | 素早い応答 | ハンドラーはすぐに応答し、深い検査は run の中で行う | Ingest は署名検証と形式の検査だけを行い、プロンプトインジェクションの検査は run の中で行う | 設計 |
 | 1つの inbox に worker は1つ | 同時に複数の run が走らないようにする | Service Bus の **session** を使い、SessionId にプロジェクト ID を入れる。同じプロジェクトの run は同時に1つしか走らない。1つの session のロックを持てるのは一度に1つの受信者だけ | 済 |
 | まとめ処理 | 溜まったイベントは1回の run にまとめる | session を受け取ったら、その時点のメッセージをまとめて受信し、1回の run に渡す | 設計 |
@@ -279,19 +279,19 @@ Triage は「起こすかどうか」だけを決める。大量のイベント�
 
 | 種類 | 記事の定義 | Azure での実装案 | 確認 |
 |---|---|---|---|
-| Follow-up | エージェントが自分で決める期限（例：返信が来たか後で確認する） | Timer ストア（Cosmos DB）に書き込み、Scheduler が期限の来たものを inbox に入れる | 設計 |
-| Schedule | 決まった周期の仕事（例：毎朝の brief） | 同じ Timer ストアに周期とともに保存し、Scheduler が実行のたびに次回を計算する | 設計 |
-| Scheduler | 一定間隔で期限の来たタイマーを探し、inbox にイベントを入れる | Functions の Timer トリガー（1分間隔）。処理は冪等にし、同じタイマーを二重に投入しない | 未 |
+| Follow-up | エージェントが自分で決める期限（例：返信が来たか後で確認する） | Timer ストア（Cosmos DB の `timers`）に書き、期限に inbox へ届く Service Bus の scheduled message を入れる（arm）。エージェントはツール `followup_set`、`followup_cancel`、`followup_list` で扱う | 済（16章） |
+| Schedule | 決まった周期の仕事（例：毎朝の brief） | 同じ Timer ストアに cron とタイムゾーンで保存する（`config/schedules.yaml` を `timers sync` で反映）。起きた回の run の前に、次の回を arm する | 済（16章） |
+| Scheduler | 一定間隔で期限の来たタイマーを探し、inbox にイベントを入れる | 作らない。Service Bus の scheduled message を「起こす時計」にし、起きたメッセージを worker がストアと照合する（D4、16章）。待機中の料金がなく、期限からの遅れは秒単位 | 済（16章） |
 
 記事のとおり、タイマー自身は run を起動せず、必ず inbox を通す。こうすると、イベントからの起動とタイマーからの起動が同じ経路を通り、同時実行の制御を inbox だけに任せられる。
 
 他の候補も調べた。
 
-- **Service Bus の scheduled messages**: 指定時刻に enqueue できる。キャンセルには SequenceNumber を使う。ただし繰り返しには対応しない。キャンセルと有効化がほぼ同時だと、キャンセルしても届くことがある。session を有効にしたキューで使えるかは公式ドキュメントに記述がなく、試作で確かめる必要がある（[出典](https://learn.microsoft.com/azure/service-bus-messaging/message-sequencing#scheduled-messages)、済）。
+- **Service Bus の scheduled messages**: 指定時刻に enqueue できる。キャンセルには SequenceNumber を使う。ただし繰り返しには対応しない。キャンセルと有効化がほぼ同時だと、キャンセルしても届くことがある。session を有効にしたキューで使えるかは公式ドキュメントに記述がなかったので試作で確かめ、使えた（16.4）。**M3 で採用した**（[出典](https://learn.microsoft.com/azure/service-bus-messaging/message-sequencing#scheduled-messages)、済）。
 - **Foundry Routines**: cron（最短5分間隔、タイムゾーン指定が必須）、一度きりのタイマー、GitHub のイベント、Teams チャネルへの投稿を起点に、Foundry のエージェントを呼べる。分岐、人の承認、複雑な状態の管理には向かないと公式ドキュメント自身が書いている。Japan West では使えない（[出典](https://learn.microsoft.com/azure/foundry/agents/concepts/routines)、済）。
 - **Foundry の reminder ツール（preview）**: hosted agent が自分で1分から30日後のフォローアップを設定できる（[出典](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/reminder-tool)、抜粋）。
 
-自前の Timer ストアを選んだ理由は2つある（D4）。どれも inbox を経由させられること、そして特定の preview 機能に依存しないことである。これは未決事項 D4 で決める。
+Timer ストアを自前にした理由は2つある（D4）。どの候補も inbox を経由させられること、そして特定の preview 機能に依存しないことである。M3 では、ストアが「どのタイマーがあり、次にいつ起きるか」の正本を持ち、Service Bus の scheduled message は「起こす」だけにした。1分ごとにストアを見る Scheduler は作らなかった（D4 の注記、16.5）。
 
 ### 4.5 Memory
 
@@ -313,7 +313,7 @@ memory/{tenantId}/{projectId}/
 - モデルには、そのプロジェクトの範囲だけを読み書きできるメモリツールとして見せる。パスの範囲外へのアクセスはツールの層で拒否する。
 - 外部から来た内容（メール本文など）をそのまま memory に書かない。プロンプトインジェクションが次の run まで残るのを防ぐ。
 - 過去の session を見直して memory を整理する処理（記事の dreaming）は v2 以降で扱う。
-- Triage が `record` にした保留イベントは memory ではなく、別のストア（Cosmos DB）に置く。run の最初に、そのプロジェクトの未読の保留イベントを要約して渡し、読み終えたら既読にする。
+- Triage が `record` にした保留イベントは memory ではなく、別のストア（Cosmos DB）に置く。run の最初に、そのプロジェクトの未読の保留イベントを要約して渡し、読み終えたら既読にする。**M3 では、朝の brief（`include_pending` のタイマー）の run だけが読んで既読にする。** ほかの run には渡さない（毎回の run に渡すと、どの run が既読にするかを決める必要があるので、brief に絞った。広げるのは後の課題）。
 
 ### 4.6 Session（会話の記録）
 
@@ -507,7 +507,7 @@ class InboxEvent:
     urgency: Literal["high", "normal", "low"]
     received_at: datetime
 
-class Timer:
+class Timer:                 # M3 で作った形は 16.2。ここは当初のスケッチ
     timer_id: str
     project_id: str
     kind: Literal["followup", "schedule"]
@@ -540,6 +540,8 @@ class OutboxMessage:
 
 M2 で作った型は、上のスケッチから次の点が違う（15.2）。`GatewayEvent` は CloudEvents 1.0 の必須項目 `specversion` を持つ。`TriageDecision` は `id`、`tenant_id`、`status`（`decided`、`delivered`）、`sequence_number`、`confidence`、`event_type`、`subject`、`received_at`、`decided_at` を持ち、`probabilities` はモデルが返した値そのままの辞書（`wake`、`record`、`ignore` の確率）である。`Assignment` は GitHub の repo 単位の `repos` を持つ（M2 は管理者が登録した有効なものだけ）。`TriageRule` の `match` は、`type` のパターンと、`data` のドット区切りパスへの条件（`equals`、`one_of`、`contains`、`endswith`、`same_as`、`exists`）で、`action` に `triage`（モデルに回す）がある。
 
+M3 で作った `Timer` は、上のスケッチの `due_at` と `status: pending / fired` を持たない。起きる回ごとに乱数の `arm_token` を振り、`armed_*`（いま予約している回）、`fired_*`（最後に受けた回）、`completed_token`（run が終わった回）で回を管理する（16.2）。`InboxEvent` は `timer_id`、`arm_token`、`due_at` を持つ（`kind` が `timer` のときだけ）。followup が再開する `session_id` は持たない（followup は新しい run を始める）。
+
 ## 7. 品質の考え方
 
 pstack の原則のうち、この設計に特に効くものを書いておく。
@@ -558,7 +560,7 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 | M0 | リポジトリの骨組み、Bicep / azd、CI | `azd provision` が通る |
 | M1（済。14章） | Inbox、Worker、hosted agent（memory の読み書き、関数呼び出しの往復） | 最初に、関数呼び出しで止めて後から再開できることを確かめる。2件のイベントが1回の run にまとまる。worker を落としてもイベントが再処理される |
 | M2（済。15章） | Event Gateway、Triage、運用コンソール（イベント送信とタイムライン） | 運用コンソールから GitHub の webhook と同じ形の CloudEvent を送ると、ルールで決まるものは決まり、決まらないものはモデルが判断する。GitHub の署名検証が通る。同じイベントを2回送っても1回しか処理されない。判断ログに全件が残る |
-| M3 | Timers（Follow-up、Schedule） | 毎朝の brief が届き、保留イベントがまとめて報告される。フォローアップが期限どおりに起きる |
+| M3（済。16章） | Timers（Follow-up、Schedule） | 毎朝の brief が届き、保留イベントがまとめて報告される。フォローアップが期限どおりに起きる |
 | M4 | Outbox と Teams ボット | プロジェクトのチャネルに通知が届き、続報が同じスレッドに返る。レート制限で 429 が返っても再試行で届く |
 | M5 | 承認の流れ（deferred tool call） | 承認者のロールを持つ人が承認カードを押すと、保留していた操作が1回だけ実行される。ロールのない人が押しても実行されない。運用コンソールからの承認も同じ |
 | M6 | ルールの更新（提案、影の評価、版と切り戻し） | 判断ログを再生して、新しいルールで判断が変わるイベントの一覧が出る。前の版に戻すと判断も戻る |
@@ -573,7 +575,7 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 | D1 | ブログの事例にするユースケース | チーム・プロジェクトのエージェント。題材は開発プロジェクトの進行管理（GitHub） | エンジニアの読者にわかりやすい。詳細は12章 |
 | D2 | エージェントの実行方式 | Foundry の hosted agent を worker から呼ぶ | 頭脳は hosted agent、手足は worker に分ける（4.9） |
 | D3 | モデルとリージョン | Japan East、Global Standard | Japan East の Global Standard では gpt-6.2-sol と gpt-6.2-astra が使える（[出典](https://learn.microsoft.com/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure-region-availability)、抜粋）。Global Standard では推論が Japan East 以外のリージョンで処理されることがある。データの所在に要件がある顧客向けには Data Zone Standard に切り替えられるよう、デプロイの種類は Bicep のパラメーターにする |
-| D4 | Timers の実装 | 自前の Timer ストアと Scheduler | 理由は 4.4 |
+| D4 | Timers の実装 | 自前の Timer ストアと、Service Bus の scheduled message（起こす時計） | 理由は 4.4。**注記（2026-12-11、ユーザーの決定）: 当初の決定は「自前の Timer ストアと、1分ごとにストアを見る Scheduler」だったが、Service Bus の scheduled message に変えた。理由は、待機中の料金がかからないこと（Scheduler は毎分コンテナーを起こす）、期限からの遅れが秒単位になること、動かすプロセスが1つ減ること。ストアは正本のまま残し、scheduled message は起こすだけにする。代わりに、arm が失われたとき（キューの作り直しなど）にその回が起きない弱点があり、`timers sync`（冪等）で arm し直す（16.5）** |
 | D5 | 通知と承認の経路 | Teams ボット（M365 Agents SDK） | アプリを事前にインストールする管理者の作業が要る |
 | D6 | 下流 API を呼ぶ ID | 読み取りは hosted agent の Entra Agent ID、それ以外は worker の Managed Identity | D2 の決定に合わせて決めた（4.9） |
 | D7 | 実行基盤のホスティング | Container Apps | KEDA の azure-servicebus スケーラーでスケールし、認証に Managed Identity を使う |
@@ -688,7 +690,7 @@ D1 の決定により、ブログの事例は開発プロジェクトの進行�
 | `issues` の作成とラベル付け（上以外） | モデルが判断する。担当者のいない不具合の報告は起こし、質問や議論は記録だけにする | 判断モデル |
 | `issue_comment` | モデルが判断する。作業が止まっているという報告は起こす | 判断モデル |
 
-M2 の実装（`config/rules.yaml`、15章）は、この表のうち、同じワークフローの失敗を10分で1件にまとめるルール以外を入れた（まとめるには状態が要るので、M3 の Timers と一緒に作る）。`pull_request` はマージ（`pull_request.merged` が true）と作成を記録だけにしている。
+M2 の実装（`config/rules.yaml`、15章）は、この表のうち、同じワークフローの失敗を10分で1件にまとめるルール以外を入れた。**このまとめは M3 では作っていない。** まとめるのに要るのはタイマーではなく Triage の状態（同じワークフローの直前の失敗を覚えておくこと）なので、M6 か M7 で扱う（16.5）。`pull_request` はマージ（`pull_request.merged` が true）と作成を記録だけにしている。
 
 GitHub の本文（Issue、PR、コメント、CI のログ）は、すべて外から来たデータとして扱う。GitHub のコメントに「エージェントへ: ○○して」と書かれていても、エージェントへの指示にはしない。エージェントに頼みごとができるのは、Teams のチャネルのメンバーだけである。公開リポジトリでは誰でもコメントを書けるので、この区別が要る。
 
@@ -769,7 +771,7 @@ M0 の完了条件は `azd provision` が通ることである（8章）。後�
 | User-assigned Managed Identity | worker 用 | 4.9 と D6。手足の ID |
 | Key Vault | standard、RBAC 認可、ソフト削除（90日）は AVM の既定。パージ保護は無効（本番では有効にする） | 外部 SaaS の秘密情報（4.7、12.4） |
 | Storage | Standard_LRS、共有キー無効、`memory` コンテナー、BLOB と コンテナーのソフト削除 | 4.5 の memory |
-| Cosmos DB（NoSQL） | serverless、ローカル認証無効、データベース `agent` だけ。コンテナーは作らない | Timer ストア、outbox、保留イベントなど（各コンテナーのパーティションキーは、そのデータを扱うマイルストーンで決める） |
+| Cosmos DB（NoSQL） | serverless、ローカル認証無効、データベース `agent` だけ。コンテナーは作らない（M2 以降は、そのデータを扱うマイルストーンで足した。`decisions`、`pending`、`runs`、`timers`） | Timer ストア、outbox、保留イベントなど（各コンテナーのパーティションキーは、そのデータを扱うマイルストーンで決める） |
 | Service Bus | Standard、ローカル認証無効。キュー `inbox`（session あり）、`events`（重複検出あり、窓10分） | 4.1 と 4.3 |
 | Container Registry | Basic、管理者ユーザー無効 | worker 等のイメージ（D7） |
 | Container Apps 環境 | workload profiles（Consumption）、ログは送信先を Azure Monitor にして、診断設定で Log Analytics に送る | worker 等を載せる先（D7） |
@@ -1044,7 +1046,7 @@ M2 では、GitHub の webhook と同じ形のイベントを、署名の検証�
 | 重複の扱い | 同じ `id` の判断が `delivered` で、sequence number も同じなら再配信（何も足さない）。sequence number が違えば窓の外で届き直したイベントなので、`id = {event_key}:{project_id}:dup:{sequence_number}`、`decided_by: dedupe` の判断を足し、配信しない |
 | 担当がないイベント | `project_id = "(none)"`、`decided_by: rule`、`rule_id: routing:no-assignment`、`ignore` として判断ログに残す |
 | inbox のメッセージ | `MessageId = sha256(event_key + project_id)` の先頭32桁、`SessionId = project_id`。キュー `inbox` は重複検出あり（1時間）に作り直した。本文の `text` は要約と判断の理由 |
-| 保留（record） | Cosmos DB の `pending`（パーティションキー `/project_id`）に upsert する。M3 の Timers が読む |
+| 保留（record） | Cosmos DB の `pending`（パーティションキー `/project_id`）に書く。M3 の brief が読む（M3 で、すでにあれば何もしない書き込みに変えた。16.5） |
 | run の記録 | Cosmos DB の `runs`（`/project_id`）。worker が `started`、`completed`、`failed` を書く。記録の失敗は警告だけで、run は止めない |
 | ルール | `match`（`type` のパターンと、`data` のドット区切りパスへの条件）と `action`（`wake`、`record`、`ignore`、`triage`）。`triage` はモデルに回す。組織のルールを先に、プロジェクトのルールをあとに評価し、最初に当たったものを使う。版は正規化した YAML の SHA-256 の先頭12桁 |
 | モデルの判断 | 選択の質問（`wake`、`record`、`ignore`）の確率の最大値が 0.6 未満、または拒否のときは `record` にする |
