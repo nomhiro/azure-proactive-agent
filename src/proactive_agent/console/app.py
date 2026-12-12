@@ -10,6 +10,9 @@ Entra ID のサインインと Azure へのデプロイは M2 に入れていな
 承認待ち（M5）の一覧と、承認・却下のボタンも持つ。押すと、az login の本人の oid を actor_id にして
 approval_result を inbox に送るだけで、ロールはここでは見ない。確かめるのは worker の関所
 （gate.py）で、チャットアプリからの承認と同じ経路を通る（設計書 4.7、18章）。
+
+ルールの画面（M6、console/rules.py）も持つ。有効な版、案と影の評価を見せ、影の評価、有効化、
+切り戻しは rule_admin の関数を呼ぶ（設計書 4.2、19章）。
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ from fastapi.templating import Jinja2Templates
 
 from proactive_agent.approvals import Decision, Suspension
 from proactive_agent.chat import ChatMessage, ChatThread
+from proactive_agent.console.rules import RuleDesk, rules_router
 from proactive_agent.console.samples import BY_KEY, SAMPLES
 from proactive_agent.console.timeline import TimelineRow, TimelineSource, build_timeline
 from proactive_agent.events import InboxEvent
@@ -118,6 +122,7 @@ class Console:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         *,
         approvals: ApprovalDesk | None = None,
+        rules: RuleDesk | None = None,
     ) -> None:
         self.ingest_url = ingest_url.rstrip("/")
         self._secret = secret
@@ -127,6 +132,7 @@ class Console:
         self.sent: list[Sent] = []
         self.decided: list[Decided] = []
         self._approvals: ApprovalDesk = approvals or NoApprovals()
+        self.rules = rules
 
     def waiting_approvals(self) -> list[Suspension]:
         """承認待ち（古い順）。保存した引数がそのまま見える。"""
@@ -266,6 +272,9 @@ def create_app(console: Console) -> FastAPI:
     templates = Jinja2Templates(directory=str(TEMPLATES))
     templates.env.filters["fromjson"] = json.loads
 
+    if console.rules is not None:
+        app.include_router(rules_router(console.rules, templates))
+
     @app.middleware("http")
     async def same_origin_only(request: Request, call_next):
         # ブラウザーの別のページから、この画面の POST を呼ばれないようにする。
@@ -294,6 +303,7 @@ def create_app(console: Console) -> FastAPI:
                 "approvals": console.waiting_approvals(),
                 "decided": list(reversed(console.decided)),
                 "ingest_url": console.ingest_url,
+                "has_rules": console.rules is not None,
             },
         )
 

@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ルール - 運用コンソール</title>
+<style>
+  body { font-family: system-ui, "Yu Gothic UI", sans-serif; margin: 1.5rem; color: #1b1b1b; }
+  h1 { font-size: 1.3rem; } h2 { font-size: 1.05rem; margin-top: 2rem; } h3 { font-size: .95rem; margin: 0 0 .4rem; }
+  table { border-collapse: collapse; width: 100%; font-size: .88rem; margin: .4rem 0; }
+  th, td { border-bottom: 1px solid #ddd; padding: .35rem .5rem; text-align: left; vertical-align: top; }
+  th { background: #f3f3f3; }
+  code { font-size: .82rem; }
+  .tag { display: inline-block; padding: 0 .4rem; border-radius: .6rem; font-size: .8rem; background: #e0e0e0; }
+  .wake { background: #ffe0b2; } .record { background: #cfe8fc; } .ignore { background: #e0e0e0; }
+  .ok { color: #1a7f37; } .ng { color: #b3261e; } .muted { color: #666; }
+  .banner { padding: .5rem .8rem; border-radius: .3rem; margin: .8rem 0; }
+  .banner.error { background: #fde7e9; border: 1px solid #b3261e; color: #7a1b15; }
+  .banner.done { background: #e3f4e8; border: 1px solid #1a7f37; }
+  .proposal { border: 1px solid #ccc; border-radius: .4rem; padding: .8rem; margin: 1rem 0; }
+  .caution { background: #fde7e9; } .quieting { background: #fff4d6; }
+  form { display: inline-block; margin: .2rem .6rem .2rem 0; } button { cursor: pointer; }
+  input[type=text] { width: 22rem; }
+</style>
+</head>
+<body>
+<p><a href="/">運用コンソール</a> / <a href="/rules">ルール</a></p>
+
+{% if projects is defined %}
+<h1>ルール</h1>
+<p class="muted">プロジェクトのルール（project と learned の層）は版で持つ。組織のルールは Git の <code>config/rules.yaml</code> で、ここでは扱わない。</p>
+<table>
+  <tr><th>プロジェクト</th><th>有効な版</th></tr>
+  {% for project, active in projects %}
+  <tr>
+    <td><a href="/rules/{{ project }}">{{ project }}</a></td>
+    <td>{% if active %}<code>{{ active.version }}</code>{% else %}<span class="muted">有効な版の印がない（プロジェクトのルールなし）</span>{% endif %}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="2" class="muted">担当の割り当てがあるプロジェクトがない</td></tr>
+  {% endfor %}
+</table>
+
+{% else %}
+<h1>ルール: {{ project_id }}</h1>
+{% if done %}<div class="banner done">{{ done }}</div>{% endif %}
+{% if error %}<div class="banner error">断られた。何も変わっていない。<br>{{ error }}</div>{% endif %}
+
+<h2>有効な版</h2>
+{% if view.active %}
+<p>版 <code>{{ view.active.version }}</code>（ルール {{ view.rules | length }} 件）</p>
+{% else %}
+<p class="muted">有効な版の印がない（プロジェクトのルールなし。組織のルールとモデルだけで判断する）。</p>
+{% endif %}
+{% if view.rules_error %}<div class="banner error">有効な版の内容が読めない: {{ view.rules_error }}</div>{% endif %}
+{% if view.rules %}
+<table>
+  <tr><th>層</th><th>rule_id</th><th>match</th><th>action</th><th>urgency</th><th>期限（UTC）</th></tr>
+  {% for r in view.rules %}
+  <tr>
+    <td>{{ r.layer }}</td>
+    <td><code>{{ r.rule_id }}</code></td>
+    <td><code>{{ r | match }}</code></td>
+    <td><span class="tag {{ r.action }}">{{ r.action }}</span></td>
+    <td>{{ r.urgency }}</td>
+    <td>{{ r.expires_at.strftime("%Y-%m-%d %H:%M") if r.expires_at else "-" }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+<h2>履歴（有効化と切り戻し）</h2>
+<table>
+  <tr><th>時刻（UTC）</th><th>種類</th><th>版</th><th>実行者</th><th>理由</th><th>案</th></tr>
+  {% if view.active %}{% for h in view.active.history | reverse %}
+  <tr>
+    <td>{{ h.at.strftime("%Y-%m-%d %H:%M:%S") }}</td>
+    <td>{{ h.kind }}</td>
+    <td><code>{{ h.from_version or "-" }}</code> → <code>{{ h.to_version }}</code></td>
+    <td>{{ h.by | actor }}</td>
+    <td>{{ h.reason }}</td>
+    <td>{% if h.proposal_id %}<code>{{ h.proposal_id }}</code>{% else %}-{% endif %}</td>
+  </tr>
+  {% endfor %}{% else %}
+  <tr><td colspan="6" class="muted">履歴はない</td></tr>
+  {% endif %}
+</table>
+
+{% if view.rollback_targets %}
+<form method="post" action="/rules/{{ project_id }}/rollback">
+  戻す版:
+  <select name="to_version">
+    {% for v in view.rollback_targets %}<option value="{{ v }}">{{ v }}</option>{% endfor %}
+  </select>
+  理由: <input type="text" name="reason" required>
+  <button>切り戻す（影の評価は通さない）</button>
+</form>
+{% else %}
+<p class="muted">戻せる前の版はない。</p>
+{% endif %}
+
+<h2>案と影の評価</h2>
+<p class="muted">影の評価は、いまの有効な版（base）と候補を、判断ログの期間で再生して比べる。モデルは呼び直さない。</p>
+{% for v in view.proposals %}
+{% set p = v.proposal %}
+{% set s = p.shadow %}
+<div class="proposal">
+  <h3><code>{{ p.id }}</code> <span class="tag">{{ p.status }}</span> <span class="tag">{{ p.origin }}</span></h3>
+  <p>base <code>{{ p.base_version or "-" }}</code> → 候補 <code>{{ p.candidate_version }}</code>（ルール {{ p.rules | length }} 件）、作成 {{ p.created_at.strftime("%Y-%m-%d %H:%M") }}
+    {% if v.added %}<br>足す: {% for i in v.added %}<code>{{ i }}</code> {% endfor %}{% endif %}
+    {% if v.removed %}<br>外す: {% for i in v.removed %}<code>{{ i }}</code> {% endfor %}{% endif %}
+  </p>
+  {% if view.active and p.base_version != view.active.version and p.status != "activated" %}
+  <p class="ng">この案の base はいまの有効な版ではない。有効にできない（案を作り直す）。</p>
+  {% endif %}
+  {% if p.evidence %}
+  <table>
+    <tr><th>根拠（集計）</th><th>判断</th><th>件数</th><th>確率の平均</th><th>数えなかった</th><th>期間（UTC）</th></tr>
+    {% for e in p.evidence %}
+    <tr><td><code>{{ e.event_type }}</code></td><td><span class="tag {{ e.decision }}">{{ e.decision }}</span></td><td>{{ e.count }}</td><td>{{ e.mean_probability }}</td><td>{{ e.excluded }}</td><td>{{ e.since.strftime("%m-%d") }}〜{{ e.until.strftime("%m-%d") }}</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+
+  {% if s %}
+  <p>影の評価（{{ s.computed_at.strftime("%Y-%m-%d %H:%M") }} UTC、{{ s.since.strftime("%m-%d") }} 以降）: base <code>{{ s.base_version or "-" }}</code> / 候補 <code>{{ s.candidate_version }}</code>
+    {% if view.active and s.base_version != view.active.version %}<span class="ng">（いまの有効な版と別の base。評価し直す）</span>{% endif %}</p>
+  <p>
+    再生 {{ s.replayed }} 件、再生できない {{ s.unreplayable }} 件、判断が変わる {{ s.changed | length }} 件 /
+    モデル→ルール {{ s.model_to_rule }} 件、ルール→未定 {{ s.rule_to_model }} 件 /
+    静かになる {{ s.quieting }} 件、うち要注意 <strong class="{{ 'ng' if s.caution else '' }}">{{ s.caution }}</strong> 件
+  </p>
+  {% if s.changed %}
+  <table>
+    <tr><th>イベント</th><th>記録</th><th>base</th><th>候補</th><th></th></tr>
+    {% for row in s.changed %}
+    <tr class="{{ 'caution' if row.caution else ('quieting' if row.quieting else '') }}">
+      <td><code>{{ row.event_key[:8] }}</code><br>{{ row.event_type }}<br>{{ row.subject or "" }}<br><span class="muted">{{ row.received_at.strftime("%m-%d %H:%M") }}</span></td>
+      <td>{{ row.recorded | verdict }}</td>
+      <td>{{ row.base | verdict }}</td>
+      <td>{{ row.candidate | verdict }}</td>
+      <td>{% if row.caution %}<strong class="ng">要注意</strong>{% elif row.quieting %}静かになる{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p class="muted">判断が変わるイベントはない。</p>
+  {% endif %}
+  {% else %}
+  <p class="muted">影の評価はまだない。</p>
+  {% endif %}
+
+  {% if p.status != "activated" %}
+  <form method="post" action="/rules/{{ project_id }}/evaluate">
+    <input type="hidden" name="proposal_id" value="{{ p.id }}">
+    期間 <input type="number" name="days" value="{{ days }}" min="1" max="365" style="width:4rem"> 日
+    <button>影の評価をやり直す</button>
+  </form>
+  <form method="post" action="/rules/{{ project_id }}/activate">
+    <input type="hidden" name="proposal_id" value="{{ p.id }}">
+    理由: <input type="text" name="reason" required>
+    {% if s and s.caution %}
+    <label class="ng"><input type="checkbox" name="accept_quieting" value="1"> 緊急度の高い wake が静かになる {{ s.caution }} 件を確認した</label>
+    {% endif %}
+    <button>有効にする</button>
+  </form>
+  {% endif %}
+</div>
+{% else %}
+<p class="muted">案はない。<code>scripts/rules.py propose-from-yaml</code> か <code>propose-from-log</code> で作る。</p>
+{% endfor %}
+{% endif %}
+</body>
+</html>

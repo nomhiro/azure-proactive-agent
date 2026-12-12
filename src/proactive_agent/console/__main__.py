@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import os
 from collections.abc import Sequence
+from datetime import UTC, datetime
 
 import httpx
 import uvicorn
@@ -17,10 +18,12 @@ from azure.identity import DefaultAzureCredential
 from azure.keyvault.secrets import SecretClient
 from azure.servicebus import ServiceBusClient
 
+from proactive_agent.approvals import load_approvals
 from proactive_agent.chat import ChatMessage, ChatThread
 from proactive_agent.config import CosmosSettings, Settings, configure_logging, load_azd_env
 from proactive_agent.console.app import Console, create_app
 from proactive_agent.console.approvals import ServiceBusApprovalDesk
+from proactive_agent.console.rules import RuleDesk
 from proactive_agent.gateway import GITHUB_SOURCE
 from proactive_agent.identity import signed_in_oid
 from proactive_agent.ingest_app import KeyVaultSecret
@@ -28,6 +31,7 @@ from proactive_agent.outbox import OutboxMessage
 from proactive_agent.registry import config_dir_from_env, load_config
 from proactive_agent.store import Containers, RunRecord
 from proactive_agent.timers import Timer
+from proactive_agent.tools import GATED_TOOLS
 from proactive_agent.triage import TriageDecision
 
 
@@ -70,7 +74,19 @@ class CosmosTimeline:
 def build_console(credential: TokenCredential, servicebus: ServiceBusClient) -> Console:
     """本物のコンソール。環境変数（azd の出力）を読んでいる前提。確認の script も、これで組む。"""
     containers = Containers(CosmosSettings.from_env(), credential)
-    secret_name = load_config(config_dir_from_env()).sources.sources[GITHUB_SOURCE].secret_name
+    config = load_config(config_dir_from_env())
+    secret_name = config.sources.sources[GITHUB_SOURCE].secret_name
+    rules = RuleDesk(
+        containers.rules,
+        containers.members,
+        containers.decisions,
+        containers.archive,
+        config.ruleset.org,
+        load_approvals(config_dir_from_env(), GATED_TOOLS).rules_activate,
+        lambda: signed_in_oid(credential),
+        sorted({a.project_id for a in config.assignments}),
+        lambda: datetime.now(UTC),
+    )
     return Console(
         os.environ["AZURE_INGEST_URL"],
         KeyVaultSecret(
@@ -81,6 +97,7 @@ def build_console(credential: TokenCredential, servicebus: ServiceBusClient) -> 
         approvals=ServiceBusApprovalDesk(
             containers.outbox, servicebus, lambda: signed_in_oid(credential)
         ),
+        rules=rules,
     )
 
 

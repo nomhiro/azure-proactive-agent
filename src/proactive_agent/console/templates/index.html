@@ -21,6 +21,7 @@
 </head>
 <body>
 <h1>運用コンソール</h1>
+{% if has_rules %}<p><a href="/rules">ルール（版、案、影の評価、有効化と切り戻し）</a></p>{% endif %}
 <p class="muted">送り先: <code>{{ ingest_url }}/github</code>（GitHub の webhook と同じ形で、署名して送る）</p>
 
 <h2>イベントを送る</h2>
