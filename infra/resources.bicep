@@ -327,6 +327,18 @@ module cosmos 'br/public:avm/res/document-db/database-account:0.21.2' = {
             name: 'github_sim'
             paths: ['/repo']
           }
+          {
+            // プロジェクトのルールの版、有効な版の印（etag で更新）、変更案（M6）。scripts/rules.py が書き、Triage が読む。
+            name: 'rulesets'
+            paths: ['/project_id']
+          }
+          {
+            // 担当のあるイベントの本文の控え（M6）。影の評価が過去の判断を再生するために読む。
+            // 90 日（7,776,000 秒）で消える。TTL は最後に書いた時刻からの秒数（Learn: time-to-live）。
+            name: 'event_archive'
+            paths: ['/event_key']
+            defaultTtl: 7776000
+          }
         ]
       }
     ]
