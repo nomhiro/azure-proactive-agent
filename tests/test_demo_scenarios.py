@@ -309,3 +309,23 @@ def test_the_declared_dependency_is_a_pinned_manifest_ci_does_not_install(tmp_pa
 def test_patched_version_reads_none_when_no_fix_exists():
     assert ds.patched_version(advisory(patched=None), "certifi") is None
     assert ds.patched_version(advisory(), "CERTIFI") == "2026.10.18"
+
+
+# ---- gh の応答の読み取り ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [
+        ('HTTP/2.0 200 OK\r\nX: y\r\n\r\n[{"number": 1}]', (200, "")),  # 警告の一覧は配列
+        ("HTTP/2.0 204 No Content\r\nX: y\r\n\r\n", (204, "")),
+        (
+            'HTTP/2.0 422 Unprocessable\r\nX: y\r\n\r\n{"message": "Review cannot be requested."}',
+            (422, "Review cannot be requested."),
+        ),
+    ],
+)
+def test_gh_status_reads_arrays_empty_bodies_and_error_messages(monkeypatch, stdout, expected):
+    done = subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
+    monkeypatch.setattr(ds.subprocess, "run", lambda *a, **kw: done)
+    assert ds.gh_status("GET", "repos/x/y") == expected

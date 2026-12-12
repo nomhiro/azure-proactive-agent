@@ -171,10 +171,11 @@ def gh_status(method: str, path: str, body: dict[str, Any] | None = None) -> tup
     head, _, payload = done.stdout.replace("\r\n", "\n").partition("\n\n")
     status = int(head.split()[1]) if head.startswith("HTTP/") else 0
     try:
-        message = str(json.loads(payload).get("message", ""))[:200]
+        body = json.loads(payload)
     except ValueError:
-        message = ""
-    return status, message
+        return status, ""
+    # 成功の応答は配列のこともある（警告の一覧）。message を持つのは失敗の応答だけ
+    return status, str(body.get("message", ""))[:200] if isinstance(body, dict) else ""
 
 
 def gh_pages(path: str) -> list[Any]:
@@ -632,7 +633,9 @@ def cmd_status(args: argparse.Namespace) -> None:
         )
     code, message = gh_status("GET", f"repos/{REPO}/dependabot/alerts?state=open")
     if code == 200:
-        for a in gh_api("GET", f"repos/{REPO}/dependabot/alerts?state=open"):
+        alerts = gh_api("GET", f"repos/{REPO}/dependabot/alerts?state=open")
+        say(f"open の警告 {len(alerts)} 件")
+        for a in alerts:
             adv = a["security_advisory"]
             fixed = (a["security_vulnerability"].get("first_patched_version") or {}).get(
                 "identifier"
@@ -643,7 +646,9 @@ def cmd_status(args: argparse.Namespace) -> None:
             )
     else:
         say(f"警告を読めない（HTTP {code} {message}）")
-    runs = gh_api("GET", f"repos/{REPO}/actions/runs?branch={BASE}&per_page=1")["workflow_runs"]
+    runs = gh_api("GET", f"repos/{REPO}/actions/workflows/ci.yml/runs?branch={BASE}&per_page=1")[
+        "workflow_runs"
+    ]
     for r in runs:
         say(f"main の最新の CI: run {r['id']} {r['status']}/{r['conclusion']} {r['head_sha'][:7]}")
 

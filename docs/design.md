@@ -793,7 +793,7 @@ GitHub のアカウントと Teams のユーザーの対応はこの表で持つ
 読者が手元で同じ動きを見られるように、2段構えにする。
 
 1. **GitHub なしで試す**: 運用コンソールから、GitHub の webhook と同じ形の CloudEvent を送る。シナリオごとの雛形（CI の失敗、P0 の Issue、止まった PR）を用意する。
-2. **GitHub で試す**: デモ用のリポジトリを作るスクリプトを用意する。PR を作る、CI をわざと落とす、P0 の Issue を立てる、といった操作をスクリプトで起こし、エージェントの反応を Teams か運用コンソールで見る。
+2. **GitHub で試す**: デモ用のリポジトリを作るスクリプトを用意する。PR を作る、CI をわざと落とす、P0 の Issue を立てる、といった操作をスクリプトで起こし、エージェントの反応を Teams か運用コンソールで見る。M7 のスクリプトは `scripts/demo_scenarios.py`（20.14）。
 
 ### 12.7 評価
 
@@ -1900,11 +1900,11 @@ Azure の `rulesets` へのこの単位の書き込みは、案 `prop-1c1f8780c1
 - **画面を開いたあとに有効な版が変わったとき。**ボタンを押した時点で `rule_admin` が確かめるので、古い画面から押しても断られるだけで、黙って上書きはしない（単体テストの古い base のとおり）。画面を自動では更新しない。
 - **Teams、チャットアプリからの有効化。**この画面だけ。
 
-## 20. M7 の実装（単位 A1、A2: GitHub とつなぐ）
+## 20. M7 の実装（単位 A1、A2: GitHub とつなぐ。B1: 場面を起こす道具）
 
 M7 は、デモ用の公開リポジトリで 12.1 のシナリオを動かし、12.7 の評価を出すマイルストーンである。4 つの単位に分けた。単位 A は「GitHub とつなぐ」で、GitHub App を作る前後で A1 と A2 に割った。単位 B はシナリオを動かし、単位 C は評価、単位 D はブログの下書きである。
 
-A1 は、GitHub App を作る前にできる準備である。GitHub のプロジェクトごとの実行先、Key Vault の絞り込み、App を作って鍵を Key Vault に入れる script、デモ用リポジトリ、プロジェクト `demo` の骨組みを作った。App の作成とインストールはブラウザーの操作を含むので、A1 の外で、主担当が 20.3 の手順で行う。A2 は、webhook の受信、読み取りのツール、本物の書き込み、`demo` を有効にすることで、実際の Azure と公開リポジトリで確かめた（20.8 から 20.11）。20.1 から 20.7 は A1 の記録で、A2 で変わった所はその場に注記を入れた。
+A1 は、GitHub App を作る前にできる準備である。GitHub のプロジェクトごとの実行先、Key Vault の絞り込み、App を作って鍵を Key Vault に入れる script、デモ用リポジトリ、プロジェクト `demo` の骨組みを作った。App の作成とインストールはブラウザーの操作を含むので、A1 の外で、主担当が 20.3 の手順で行う。A2 は、webhook の受信、読み取りのツール、本物の書き込み、`demo` を有効にすることで、実際の Azure と公開リポジトリで確かめた（20.8 から 20.11）。20.1 から 20.7 は A1 の記録で、A2 で変わった所はその場に注記を入れた。単位 B は、場面を起こす道具を作って材料を置く B1（20.13 から 20.18）と、場面を動かす B2 に割った。
 
 ### 20.1 作ったもの
 
@@ -1988,7 +1988,7 @@ App を作ってインストールしたあとに、次を順に行う。A2 で�
 - **GitHub の manifest のキーの名前（未確認）。** `default_permissions` に、REST の installation token の `permissions` の名前（`vulnerability_alerts` など）を使った。manifest の説明のページには、権限の名前の一覧がない。GitHub の作成の画面に出る権限の一覧で、主担当が目で確かめる。違っていれば `PERMISSIONS`（`github_app.py`）を直す。
 - **`redirect_url` に `http://localhost:<port>/...` を使ってよいか（未確認）。** ページには書いていない。動かなければ 20.3 の 4 の手順（URL の `code` を読む）に落とす。
 - **`hook_attributes` を省いた manifest（未確認）。** 書き込み用の App は webhook を持たないので省いた。ページは必須とも省略可とも明記していない。
-- **PR の作者は自分をレビュアーにできない（ドキュメントに記述なし）。** ドキュメントにない。GitHub の issue では「Review cannot be requested from pull request author」の 422 が報告されている。デモのアカウントが 1 つなので、「止まったレビュー」と「レビュアーの付け替え」は 1 アカウントでは起こせない。単位 B で場面を言い換える（App で PR を作り、ユーザーをレビュアーにする）。A2 では確かめていない（20.11）。
+- **PR の作者は自分をレビュアーにできない（ドキュメントに記述なし）。** ドキュメントにない。GitHub の issue では「Review cannot be requested from pull request author」の 422 が報告されている。デモのアカウントが 1 つなので、「止まったレビュー」と「レビュアーの付け替え」は 1 アカウントでは起こせない。単位 B で場面を言い換える（App で PR を作り、ユーザーをレビュアーにする）。**B1 で、422 になること（`Review cannot be requested from pull request author.`）と、App で作った PR で持ち主を頼めることを確かめた（20.16 の a と b）。** 場面の言い換えは 20.15。
 - **個人のリポジトリで担当者にできる人（記述なし）。** ドキュメントには「`GET /repos/{owner}/{repo}/assignees` が割り当てられる人の一覧」と「push の権限がない人は無視される」とあるが、個人のリポジトリ向けの記述はない。担当者は `allowed_logins`（持ち主だけ）に絞るので、A1 の範囲では影響しない。A2 で確かめた。持ち主（`nomhiro`）を担当者にできた（20.10）。
 - **担当者の追加をやり直しても結果が同じか。** 「すでに割り当てられている人は置き換えられない」とあるが、エラーにならないとは書いていない。A2 で確かめた。すでにいる持ち主を、承認の再実行で 5 回付け直しても、エラーにならず、担当者は 1 人のままだった（20.10）。
 - **`author_association` の payload 上の位置。** REST の説明のページには、フィールドと値（OWNER、MEMBER、COLLABORATOR、CONTRIBUTOR、FIRST_TIMER、FIRST_TIME_CONTRIBUTOR、MANNEQUIN、NONE）がある。webhook の説明のページに、ネストした位置の記述はない。`issue.author_association`、`comment.author_association`、`pull_request.author_association`、`review.author_association` は、octokit/webhooks のサンプルの payload から読んだ（docs.github.com ではない）。A2 で確かめたのは `issue.author_association` だけ（持ち主が作った Issue でルールが当たった）。コメント、PR、レビューの位置は確かめていない（20.11）。
@@ -2086,11 +2086,11 @@ Dependabot の警告の読み取りは作っていない（20.11）。
 ### 20.11 A2 で確かめていないこと
 
 - **読み取り用の token で書き込むと 403 になること。** A1 で、書き込みの権限つきの token を求めると断られることは確かめた（`--probe-write`）。A2 では、読み取りの token で実際に書き込みを試していない。
-- **PR の作者が自分をレビュアーにできないこと（422）。** 試していない。単位 B。
+- **PR の作者が自分をレビュアーにできないこと（422）。** A2 では試していない。B1 で確かめた（20.16 の b）。
 - **コメント、PR、レビューの `author_association` の位置。** 確かめたのは `issue.author_association` だけ。
 - **コメントの作成の再実行が、2 ページ以上のコメントでも印を見つけること。** 全ページの取得は、テストで確かめた（フェイクの GitHub）。実機は 1 ページだけ。
 - **token の期限切れと 401 のやり直し。** 実機では起きなかった。テストだけ。
-- **Dependabot の警告の読み取り。** 作っていない。単位 B で場面を決める。
+- **Dependabot の警告の読み取り。** 作っていない。B1 で、警告のイベントの要約に依存と修正版を入れた（20.14）。場面は 20.15。
 - **Ingest のコールドスタートで GitHub の 10 秒を超える問題。** 直していない（利用者の決定）。`redeliver` で再送できる。テストの前に `/healthz` で温めた。
 - **直す前に作った承認待ち `susp-f86ad992fa47ea70`。** 再開できないまま残る。配信の上限を超えると dead-letter になる。期限は 12-15。
 - **ホスト型エージェントの ID から Key Vault を読む経路。** 確かめていない（20.2 のまま）。
@@ -2108,6 +2108,94 @@ Dependabot の警告の読み取りは作っていない（20.11）。
 | Issue、PR、コミット、レビューの読み取りの各エンドポイントの形 | [REST: Issues](https://docs.github.com/en/rest/issues/issues)、[Pull requests](https://docs.github.com/en/rest/pulls/pulls)、[Commits](https://docs.github.com/en/rest/commits/commits) | 実機で動いたことだけ確かめた。ページの再読は A2 ではしていない |
 | 応答の鎖（`previous_response_id`）が、深いターンからの分岐でも動くこと。conversation で進めた深いターンからの分岐は `server_error` | Learn に記述なし。20.9 の 1 の実測だけ | 実測 |
 | コンテナーの異常終了（137）、再起動、revision の切り替え | `az containerapp logs show --type system` の出力 | 実測 |
+
+### 20.13 単位 B の計画（B1 と B2）
+
+単位 B は、12.1 の 6 つの場面がデモ用リポジトリ `nomhiro/proactive-agent-demo`（プロジェクト `demo`）で動くことを確かめる。2 つに割った。
+
+- **B1（この節から 20.18）。場面を起こす道具を作り、朝の brief の材料を置く。** `scripts/demo_scenarios.py`、Dependabot の警告の要約、GitHub の事実の確認、seed。場面の実行はしない。
+- **B2。場面を動かす。** 2026-12-14（月）の 00:12Z（日本時間 9:12）から 10:00Z（19:00）まで。charter の「連絡してよい時間」（平日の 9 時から 19 時）の中でないと、エージェントは投稿せず follow-up にする（20.11）。B2 の順は 20.15 の表のとおり。
+
+朝の brief は、月曜 00:00Z（日本時間 9:00）に `checkout-demo` と `demo` の両方が自動で動く。B1 はこの 2 つの予約を変えない（20.16）。charter の連絡してよい時間と brief のスケジュールは B1 では変えていない。
+
+### 20.14 B1 で作ったもの
+
+| 場所 | 役割 |
+|---|---|
+| `src/proactive_agent/gateway.py` | `summarize` が Dependabot の警告の助言の ID（GHSA、CVE）、パッケージ名、エコシステム、manifest のパス、影響を受ける範囲、修正版を要約に入れる。修正版が `null` のときは `first_patched: none (no fixed version has been released yet)` と書く。項目そのものがないときは何も書かない（「修正版がない」と言い切らないため）。パスは、REST の Dependabot alert のスキーマ（`alert.dependency.package.name`、`alert.dependency.package.ecosystem`、`alert.dependency.manifest_path`、`alert.security_advisory.ghsa_id`、`alert.security_advisory.cve_id`、`alert.security_vulnerability.vulnerable_version_range`、`alert.security_vulnerability.first_patched_version.identifier`）による。**webhook の説明は、`alert` を「A Dependabot alert」とだけ書いていて、中の項目は書いていない（20.18）。実際の配信での形は未確認（20.17）** |
+| `scripts/demo_scenarios.py` | 場面を起こす道具。下の表 |
+| `tests/test_demo_scenarios.py`、`tests/test_gateway.py` | 上の 2 つのテスト。seed と ci-fail の変更は、デモ用リポジトリ（`demo/github-repo`）のテストを実際に動かして、通る・落ちることを確かめる |
+
+`summarize` を呼ぶのは `triage.py` だけで（イベントの要約をモデルへの質問と、wake の `InboxEvent` に入れる）、Container App は `triage` の 1 つ。同じイメージの worker、ingest、dispatcher、chat は、この関数を呼ばない。デプロイが要るのは `triage` だけで、B1 では**まだデプロイしていない**（20.17）。
+
+`scripts/demo_scenarios.py` のサブコマンド。持ち主の操作は `gh`（開発者本人）で、ボットの操作は書き込み用 App の installation token で行う。鍵は Key Vault（`kva-`）から開発者自身の ID で読み、メモリだけに置く。token は `GitHubClient` の中に閉じていて、表示も保存もしない。操作できるのは `nomhiro/proactive-agent-demo` だけ（repo は定数で、引数にない）。`gh` のログインが `nomhiro` でなければ止まる（`gh` には別のアカウントも入っている）。コミットの作者は `<id>+nomhiro@users.noreply.github.com`。
+
+| サブコマンド | 内容 |
+|---|---|
+| `seed-brief` | 朝の brief の材料。マージ済みの PR、ボットが作った PR（持ち主がレビュー待ち）、期限が近いマイルストーンと open の Issue、担当者のいない P0。ブランチ名と題名で探して、あれば作らない（冪等） |
+| `ci-fail` | `apply_discount` を `price * (100 - percent) // 100` に変える PR を作ってマージする。`test_discount_rounds_down` が落ち、main の CI が失敗する。main がすでに壊れていれば止まる |
+| `ci-revert` | 直近にマージした ci-fail の PR を、`git revert` の PR で戻してマージする |
+| `p0` | 担当者のいない P0 の Issue を作る。題名に日時を入れる。同じ題名があれば止まる |
+| `dependabot` | 助言 DB で、指定した版（既定は `certifi==2026.9.1`）に当たる critical の助言があるか確かめ（なければ何も変えずに止まる）、脆弱性の警告を有効にし、`requirements.txt` で依存を宣言する PR をマージする。Dependabot の security update は有効にしない（すでに有効なら止まる）。`--remove` で宣言を外す（警告は fixed になる） |
+| `ask` | チャットのスレッドにメンバーの依頼を送る。`verify_demo.py` の `ask` を呼ぶ（同じ経路） |
+| `status` | open の PR（作者、レビュー待ち、作成からの分）、Issue、マイルストーン、警告、main の最新の CI（`ci.yml`） |
+| `probe-reviewers` | 使い捨ての PR で、作者が自分をレビュアーに頼む（20.16 の事実 b）。閉じてブランチを消す |
+
+**デモ用リポジトリへの影響。** `ci-fail` と `ci-revert` の PR の CI は、PR のブランチで動く（`ci-default-branch-failed` は `head_branch` が既定ブランチのときだけ起こすので、PR のブランチの失敗は起こさない）。マージのあと main で動く CI の結果が wake になる。
+
+### 20.15 12.1 の場面を、アカウントが 1 つのリポジトリで起こす方法
+
+アカウントは持ち主の `nomhiro` だけで、他の人はいない。`demo` のメンバーも `nomhiro` 1 人。場面ごとに、起こし方と、確かめられること、確かめられないことを書く。B2 の順は、先に朝の brief（00:00Z に自動）、そのあと 00:12Z から表の順。
+
+| 場面 | 起こし方 | 確かめられること | 確かめられないこと |
+|---|---|---|---|
+| 朝の brief | `seed-brief`（B1 で実行済み、20.16）。月曜 00:00Z の予約が自動で動く | マージされた PR（#3）、レビュー待ち（#4）、main の CI の状態、期限が近いマイルストーン（v0.2、期限 12-15）と open の Issue（#5）、担当者のいない P0（#6）を、1 本の要約にするか | 「間に合いそうにない」の判断は、期限と open の Issue の数だけで、進み具合の指標はない。前日の動きは 1 つのマージ済み PR だけなので、「前の brief と重ならない」ことは見られない |
+| main の CI が落ちた | `ci-fail`。そのあと `ci-revert` | 失敗のイベントで wake、ログを読んで原因（`test_discount_rounds_down`、`apply_discount(999, 10)` が 899）と、落とした変更を挙げ、直前の PR の作者をメンションするか。連絡してよい時間の中で投稿するか（20.11 の最後の項目） | 作者は `nomhiro` だけなので、「複数人から作者を選ぶ」は見られない。**12.3 の「同じワークフローの失敗が 10 分以内に続いたら 1 件にまとめる」は、まだ決めていない。月曜の CI の実行（B2）で、失敗 1 回あたりの wake の件数を見てから決める。** A2 では、同じ run を再実行すると 2 回目の wake になった（20.10 の 11）ので、再実行は別の失敗として数える |
+| P0 の Issue に担当者がいない | `p0` | wake、Issue と履歴の読み取り、チャットへの報告、担当の案のカード。承認すると本物の担当者が付く（A2 で確かめた） | 「詳しそうなメンバー」は、メンバーが 1 人で、`nomhiro` しか挙がらない。担当者にできるのは `allowed_logins`（`nomhiro` だけ） |
+| レビューが止まっている | `seed-brief` が作った PR #4（作者は書き込み用 App のボット、レビュアーは `nomhiro`）。charter のしきい値は 30 分 | 朝の brief が、レビュー待ちが 30 分を超えた PR を挙げ、レビュアー（`nomhiro`）をメンションするか | **レビュアーの付け替えは確かめない。** 付け替えの書き込みのツールがなく（M5 で作ったのは担当者の設定とコメントだけ。12.4）、付け替える相手になるアカウントもない。この場面が見るのは「止まった PR を挙げて、レビュアーをチャットでメンションする」まで。ボットが作った PR のイベントは `ignore-bot-sender-type` で捨てられるので、brief は `github_list_pulls` で見つけるしかない |
+| 重大な脆弱性の警告 | `dependabot`（`certifi==2026.9.1`、GHSA-6q48-6c7w-9gw2 / CVE-2026-144304、critical、修正版は 2026.10.18） | 組織の必須ルール `org-dependabot-critical` で wake、影響する依存（パッケージ名、manifest、範囲）と修正版の有無を報告するか | 本物の警告が出なければ確かめられない。**出なかったときは、運用コンソールの雛形（12.6 の 1）で代える。** 代えたときは、ブログにも「本物の警告ではなく雛形」と書く。待つ時間は、PR のマージから 30 分とする（依存グラフの更新にかかる時間はドキュメントにない）。修正版がない場合の見せ方は、`python-jose==3.5.0`（GHSA-3qf3-8w2g-rqmx、critical、修正版なし）で別に起こせるが、B2 で 1 つ目が動いてからにする。組織のルールは action を問わない（`dependabot_alert.*`）ので、critical の警告の `dismissed`、`fixed`、`reopened` も wake になるはず（規則から読んだ。実測していない）。`--remove` のあとにも wake が来うる |
+| メンバーからの依頼 | `ask` | 「今週のリリースに入りそうな PR は？」のような問いに、GitHub を読んで答えるか。「この PR の様子を明日も見ておいて」で follow-up を設定するか | 依頼するのは `verify_demo` の確認用のメンバーで、実際のチャットアプリの利用者ではない（チャットアプリの経路は M4 で確かめた） |
+
+### 20.16 B1 で確かめたこと
+
+2026-12-12（UTC）の 21:13 から 21:25 に、`rg-proagent-m0` と `nomhiro/proactive-agent-demo` で実測した。時刻は UTC。証拠は、実行した場所の `m7-evidence`（`b1-` から始まる名前）に保存した。このリポジトリには入れていない。
+
+| # | 確かめたこと | 結果 |
+|---|---|---|
+| a | 書き込み用 App（Issues と Pull requests の write、Contents の write なし）で、持ち主が push したブランチから PR を作り、持ち主をレビュアーに頼めるか | **できた。** PR #4（作者 `proagent-write-nomhiro[bot]`、種類 Bot、`author_association` は NONE）を作り、`requested_reviewers` は `nomhiro`。`pull_request.review_requested` の依頼者もボット。ドキュメントも、`POST /repos/{owner}/{repo}/pulls` と `.../requested_reviewers` は Pull requests の write だけで、Contents は要らないと書いている（20.18） |
+| b | PR の作者が自分をレビュアーに頼むと 422 か（20.11 の項目） | **422、`Review cannot be requested from pull request author.`** 使い捨ての PR #2（作者 `nomhiro`）で 1 回試し、PR を閉じてブランチを消した。ドキュメントには、この条件の記述がない |
+| c | `github_list_pulls` と `github_get_pull` で、レビュー待ちが 30 分を超えたと分かるか | **分かる。ただし 2 通りで、精度が違う。** `github_list_pulls` は、`created_at` と `requested_reviewers`（誰が待たれているか）を返すが、依頼の時刻は返さない。`github_get_pull` は `review_events`（`review_requested`、時刻、依頼者）と `reviews` を返す。読み取り用 App で PR #4 に実行して、`review_requested` が `2026-12-12T21:19:01Z`、`reviews` が空と返ることを確かめた。**時間線のツールは作らない。** 一覧の `created_at` だけだと、作成の後に依頼した PR の待ち時間を長く見積もる。PR ごとに `github_get_pull` を呼ぶと、brief の往復が PR の数だけ増える（上限 8、`DEFAULT_MAX_ROUND_TRIPS`）。デモは 1 件なので足りる。レビュー待ちの PR が何件もあるプロジェクトでは、足りなくなりうる |
+| d | seed | `seed-brief` を実行（21:18:30 から 21:19:07）。マージ済み PR #3（作者とマージした人は `nomhiro`、main の CI は成功）、ボットの PR #4（レビュー待ち、`seed/brief-stale-review`）、マイルストーン #1「v0.2」（期限 2026-12-15）、その中の open の Issue #5（担当 `nomhiro`）、担当者のいない P0 の Issue #6。もう一度実行して何も増えないこと（冪等）を確かめた |
+| e | seed で起きた webhook | 配信 30 件のうち 28 件が 202、500 が 2 件（Ingest のコールドスタート、21:18:34 の `push` と 21:18:38 の `workflow_run.in_progress`。どちらも捨てる種類で、この 2 件の欠落は brief に影響しない）。PR #3 の作成とマージは record。PR #4 の作成、レビュー依頼、CI はすべて `ignore-bot-sender-type`（20.15）。Issue #5 の 7 件はモデルが record（確率 0.49 から 0.71。0.49 はしきい値 0.6 に届かず record）。Issue #6 の `status_changed` はモデルが ignore を選んだが確率 0.39 で record。Issue #6 は `issue-p0-opened` と `issue-p0-labeled` の 2 件が wake |
+| f | 週末の wake（ノイズ） | 2 件の wake は 1 つの run（`28ae117e2241ac52`）にまとまった。**1 回目（21:19:44）と 2 回目（21:21:08）は、エージェントの応答が `server_error`（`An internal server error occurred.`）で失敗し、abandon して再配信に任せた。3 回目（21:22:20 から 21:23:12）で完了した（往復 3 回）。** 原因は調べていない（20.17）。読んだのは Issue #6 と最近のコミットで、投稿はしなかった（日本時間の日曜 6 時台は連絡してよい時間の外）。最終の文は「連絡可能時間外なので投稿や割り当て依頼は行わず、平日 9 時に再確認する既存のフォローアップを確認した」。2 回目の途中で follow-up `fu-4481bf09bf93`（月曜 00:00Z）を作っていて、3 回目はそれを見つけて作り直さなかった |
+| g | 予約が変わっていない | `checkout-demo/sched-morning-brief` は、B1 の前後で `armed_due=2026-12-14 00:00:00+00:00`、token `f5ace2be851d895b`、seq 13 で同じ。`demo/sched-morning-brief` は同じ時刻で、token `ed19e05039b237d5`、seq 88 で同じ。Service Bus の予約の一覧にも、両方の `sched-morning-brief:<token>` が 00:00:00 UTC である。**ただし、週末の wake が `demo` に follow-up `fu-4481bf09bf93`（token `977904d76c19e342`、seq 113）を 00:00Z に足した。** 月曜 00:00Z に、`demo` の brief と、P0 #6 の follow-up が同時に届く |
+| h | 脆弱性の警告の有効化 | `PUT /repos/{owner}/{repo}/vulnerability-alerts` が 204（それまでは 404）。`automated-security-fixes` は有効にしていない（有効化の前後で `enabled: false`）。警告は 0 件。有効にしたら、依存グラフの更新の run（`Graph Update: pip in /.`、event は `dynamic`、main）が走った。送信者がボットなので `ignore-bot-sender-type` で捨てられた。`scripts/demo_scenarios.py status` の「main の最新の CI」は、この run を拾わないよう `ci.yml` だけを見る |
+| i | テスト | `pytest` 738 件（A2 の 708 件から 30 件増えた）、ruff の check と format が通る。テストを壊して、落ちることを確かめた（コミットの作者の noreply、レビュー依頼の重複、security update の検査） |
+
+`dependabot`、`ci-fail`、`ci-revert`、`p0`、`ask` は、本物のリポジトリでは実行していない。B2 の場面そのもので、起こすと週末の wake と、月曜の場面の材料を使ってしまうため。`ask` と `status` の経路は A2 で確かめた。
+
+### 20.17 B1 で確かめていないこと、決めていないこと
+
+- **`triage` をデプロイしていない。** Dependabot の警告の要約の新しい項目は、デプロイするまで本番に入らない。デプロイの前に、このコミットを持つ場所で `azd deploy triage` を実行する（`azd provision` は要らない）。デプロイしたら、`checkout-demo` と `demo` の `sched-morning-brief` の予約が、`armed_due=2026-12-14 00:00:00+00:00`、token、seq のままであることを確かめる（B1 の前の値は 20.16 の g）。
+- **webhook の `dependabot_alert` の本物の payload の形。** REST のスキーマに沿って書いた。`alert.security_advisory.severity`（組織の必須ルールが使っている）も、本物の配信では確かめていない。B2 で警告が出たら、`github_app.py deliveries` で配信を見て、要約に依存と修正版が入ることを確かめる。
+- **`requirements.txt` で本物の警告が立つか、立つまでの時間。** 依存グラフの対応する pip のファイルは `requirements.txt` と `pipfile.lock`（ほかに `pipfile`、`setup.py`）で、静的な推移的依存は対象外（20.18）。警告が立つまでの時間の記述はない。`certifi==2026.9.1` に当たる critical の助言は GitHub Advisory DB にある（1 件）が、リポジトリの警告になるかは、実行するまで分からない。
+- **週末の run の `server_error`（20.16 の f）。** 3 回のうち 2 回が失敗した。20.9 の 1 と同じ文言だが、あのときは conversation から分岐する形が原因だった。今回は往復を応答の鎖にした後で、深さ 3 の再試行でも起きた。原因は調べていない。再配信で完了したが、月曜 00:00Z の brief で起きると、遅れる。配信の上限（8 回）を超えると dead-letter になる。
+- **月曜 00:00Z に `demo` で 2 つのイベントが同時に届くこと。** brief と P0 #6 の follow-up を、1 つの run にまとめて処理するか、別々か。見られない。
+- **brief が PR #4 を見つけるか。** PR #4 はボットが作ったので、イベントは pending にない。`github_list_pulls` を呼び、`github_get_pull` で依頼の時刻を見るかは、エージェント次第。月曜の結果で分かる。
+- **12.3 の「10 分以内に続いたら 1 件にまとめる」。** 未決（20.15）。
+
+### 20.18 B1 の出典
+
+| 確かめたこと | 出典 | 済 / 抜粋 |
+|---|---|---|
+| webhook の `dependabot_alert` の action（`assignees_changed`、`auto_dismissed`、`auto_reopened`、`created`、`dismissed`、`fixed`、`reintroduced`、`reopened`、`withdrawn`）、`alert` は「A Dependabot alert」、購読は Dependabot alerts の read | [Webhook events and payloads（dependabot_alert）](https://docs.github.com/en/webhooks/webhook-events-and-payloads#dependabot_alert) | 済（2026-12-12）。`alert` の中の項目は書いていない。`withdrawn` は完全な警告ではない |
+| 警告の項目（`dependency.package.ecosystem`、`dependency.package.name`、`dependency.manifest_path`、`security_advisory.ghsa_id`、`cve_id`、`summary`、`severity`、`vulnerabilities[]`、`security_vulnerability.vulnerable_version_range`、`first_patched_version`（object か null）、`first_patched_version.identifier`、`html_url`） | [REST: Dependabot alerts](https://docs.github.com/en/rest/dependabot/alerts) | 済。応答のスキーマ。webhook の `alert` が同じ形かは未確認（20.17） |
+| PR の作成とレビュアーの依頼は、App の Pull requests の write だけ（Contents は要らない） | [Permissions required for GitHub Apps（Pull requests）](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps) | 済。表の行 `POST /repos/{owner}/{repo}/pulls`、`POST .../pulls/{pull_number}/requested_reviewers` |
+| PR の作成は、head のブランチへの書き込み権限が要る（公開リポジトリ）。レビュー依頼は、コラボレーターでない人に 422 | [REST: Pulls](https://docs.github.com/en/rest/pulls/pulls)、[REST: Review requests](https://docs.github.com/en/rest/pulls/review-requests) | 済。PR の作者が自分を頼むと 422 になる条件は、どちらにも記述なし。実測した（20.16 の b） |
+| 脆弱性の警告の有効化（`PUT /repos/{owner}/{repo}/vulnerability-alerts`。「dependency alerts and the dependency graph」を有効にする。管理者の権限。204 か 202）、確認（`GET`。204 か 404）、Dependabot security updates は別（`PUT .../automated-security-fixes`） | [REST: Repositories](https://docs.github.com/en/rest/repos/repos) | 済 |
+| 依存グラフの pip の対応。推奨は `requirements.txt` と `pipfile.lock`、ほかに `pipfile` と `setup.py`。静的な推移的依存は非対応 | [Dependency graph supported package ecosystems](https://docs.github.com/en/code-security/reference/supply-chain-security/dependency-graph-supported-package-ecosystems) | 済。Dependabot の警告の対応の記述はない。依存グラフが更新される時間の記述もない |
+| 助言 DB の一覧は `ecosystem`、`severity`、`affects`（`package@version`）、`type`（既定は reviewed）で絞れる | [REST: Global security advisories](https://docs.github.com/en/rest/security-advisories/global-advisories) | 済。実機で、`certifi@2026.9.1` と `severity=critical` に 1 件（GHSA-6q48-6c7w-9gw2）、`python-jose@3.5.0` に critical が 1 件（GHSA-3qf3-8w2g-rqmx、修正版なし） |
+| 依存グラフの更新が、`dynamic` の workflow の run として main に出ること | Learn にも GitHub のドキュメントにも読んでいない。20.16 の h の実測だけ | 実測 |
 
 ## 参考
 
