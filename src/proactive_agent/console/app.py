@@ -6,6 +6,10 @@
 
 Entra ID のサインインと Azure へのデプロイは M2 に入れていない。127.0.0.1 だけで待ち受け、
 操作する人の az login の権限で Key Vault と Cosmos DB を読む。
+
+承認待ち（M5）の一覧と、承認・却下のボタンも持つ。押すと、az login の本人の oid を actor_id にして
+approval_result を inbox に送るだけで、ロールはここでは見ない。確かめるのは worker の関所
+（gate.py）で、チャットアプリからの承認と同じ経路を通る（設計書 4.7、18章）。
 """
 
 from __future__ import annotations
@@ -23,9 +27,11 @@ from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
+from proactive_agent.approvals import Decision, Suspension
 from proactive_agent.chat import ChatMessage, ChatThread
 from proactive_agent.console.samples import BY_KEY, SAMPLES
 from proactive_agent.console.timeline import TimelineRow, TimelineSource, build_timeline
+from proactive_agent.events import InboxEvent
 from proactive_agent.gateway import sign
 from proactive_agent.outbox import OutboxMessage
 from proactive_agent.store import RunRecord
@@ -53,6 +59,47 @@ class Sent:
     sent_at: datetime
 
 
+class ApprovalDesk(Protocol):
+    """承認待ちを読み、approval_result を inbox に送る口。実体は console/approvals.py。"""
+
+    def waiting(self) -> list[Suspension]: ...
+
+    def get(self, project_id: str, suspension_id: str) -> Suspension | None: ...
+
+    def actor_id(self) -> str:
+        """サインインしている本人の ID。呼ぶたびに引く。"""
+        ...
+
+    def send(self, event: InboxEvent) -> None: ...
+
+
+class NoApprovals:
+    """承認の口がない（テストや、inbox に送れない環境）。"""
+
+    def waiting(self) -> list[Suspension]:
+        return []
+
+    def get(self, project_id: str, suspension_id: str) -> Suspension | None:
+        return None
+
+    def actor_id(self) -> str:
+        raise RuntimeError("承認の口がない")
+
+    def send(self, event: InboxEvent) -> None:
+        raise RuntimeError("承認の口がない")
+
+
+@dataclass
+class Decided:
+    """このコンソールが送った承認の結果。どの event_id で送ったかを残す。"""
+
+    event_id: str
+    suspension_id: str
+    call_id: str
+    decision: Decision
+    sent_at: datetime
+
+
 def broken(signature: str) -> str:
     """署名の最後の1文字を変える。"""
     last = signature[-1]
@@ -69,6 +116,8 @@ class Console:
         poster: Poster,
         timeline: TimelineSource,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        *,
+        approvals: ApprovalDesk | None = None,
     ) -> None:
         self.ingest_url = ingest_url.rstrip("/")
         self._secret = secret
@@ -76,6 +125,37 @@ class Console:
         self.timeline = timeline
         self._clock = clock
         self.sent: list[Sent] = []
+        self.decided: list[Decided] = []
+        self._approvals: ApprovalDesk = approvals or NoApprovals()
+
+    def waiting_approvals(self) -> list[Suspension]:
+        """承認待ち（古い順）。保存した引数がそのまま見える。"""
+        return self._approvals.waiting()
+
+    def decide(
+        self, project_id: str, suspension_id: str, call_id: str, decision: Decision
+    ) -> InboxEvent:
+        """承認か却下を inbox に送る。ロールは見ない（worker の関所が確かめる）。"""
+        suspension = self._approvals.get(project_id, suspension_id)
+        if suspension is None or suspension.call(call_id) is None:
+            raise KeyError(f"{suspension_id}/{call_id}")
+        event = InboxEvent(
+            event_id=f"ap-{uuid.uuid4()}",
+            tenant_id=suspension.tenant_id,
+            project_id=project_id,
+            kind="approval_result",
+            actor_id=self._approvals.actor_id(),
+            source="console",
+            received_at=self._clock(),
+            suspension_id=suspension_id,
+            call_id=call_id,
+            decision=decision,
+        )
+        self._approvals.send(event)
+        self.decided.append(
+            Decided(event.event_id, suspension_id, call_id, decision, self._clock())
+        )
+        return event
 
     def send(self, sample_key: str, *, tamper: bool = False) -> Sent:
         sample = BY_KEY[sample_key]
@@ -173,6 +253,7 @@ def _public(s: Sent) -> dict[str, object]:
 def create_app(console: Console) -> FastAPI:
     app = FastAPI(title="proactive-agent ops console", docs_url=None, redoc_url=None)
     templates = Jinja2Templates(directory=str(TEMPLATES))
+    templates.env.filters["fromjson"] = json.loads
 
     @app.middleware("http")
     async def same_origin_only(request: Request, call_next):
@@ -199,6 +280,8 @@ def create_app(console: Console) -> FastAPI:
                 "runs": console.recent_runs(),
                 "outbox": console.outbox(),
                 "chat": console.chat(),
+                "approvals": console.waiting_approvals(),
+                "decided": list(reversed(console.decided)),
                 "ingest_url": console.ingest_url,
             },
         )
@@ -213,6 +296,30 @@ def create_app(console: Console) -> FastAPI:
     def resend_form(delivery_id: str = Form(...)):
         _resend(delivery_id)
         return RedirectResponse("/", status_code=303)
+
+    @app.post("/approve")
+    def approve_form(
+        project_id: str = Form(...),
+        suspension_id: str = Form(...),
+        call_id: str = Form(...),
+        decision: str = Form(...),
+    ):
+        _decide(project_id, suspension_id, call_id, decision)
+        return RedirectResponse("/", status_code=303)
+
+    @app.get("/api/approvals")
+    def api_approvals():
+        return [s.model_dump(mode="json") for s in console.waiting_approvals()]
+
+    @app.post("/api/approve")
+    def api_approve(payload: dict):
+        event = _decide(
+            payload.get("project_id", ""),
+            payload.get("suspension_id", ""),
+            payload.get("call_id", ""),
+            payload.get("decision", ""),
+        )
+        return {"event_id": event.event_id, "decision": event.decision}
 
     @app.post("/api/send")
     def api_send(payload: dict):
@@ -257,6 +364,14 @@ def create_app(console: Console) -> FastAPI:
             }
             for thread, found in console.chat(limit, messages)
         ]
+
+    def _decide(project_id: str, suspension_id: str, call_id: str, decision: str) -> InboxEvent:
+        if decision not in ("approve", "reject"):
+            raise HTTPException(400, "decision は approve か reject")
+        try:
+            return console.decide(project_id, suspension_id, call_id, decision)
+        except KeyError:
+            raise HTTPException(404, f"承認待ち {suspension_id}/{call_id} はない") from None
 
     def _known(sample: str) -> None:
         if sample not in BY_KEY:

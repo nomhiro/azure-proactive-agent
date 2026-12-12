@@ -316,6 +316,17 @@ module cosmos 'br/public:avm/res/document-db/database-account:0.21.2' = {
             name: 'chat'
             paths: ['/project_id']
           }
+          {
+            // プロジェクトのメンバーとロール（M5）。管理者が scripts/members.py で登録し、worker が承認の関所で読む。
+            name: 'members'
+            paths: ['/project_id']
+          }
+          {
+            // 模擬の GitHub（M5）。承認した書き込みを、id = call_id の「なければ作る」で1回だけ記録する。
+            // 本物の GitHub に書くのは M7。
+            name: 'github_sim'
+            paths: ['/repo']
+          }
         ]
       }
     ]

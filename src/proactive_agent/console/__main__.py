@@ -1,7 +1,7 @@
 """運用コンソールを動かす。使い方: uv run python -m proactive_agent.console [--port 8765]
 
-自分の Entra ID（az login）で、Key Vault の webhook の秘密と Cosmos DB を読む。
-127.0.0.1 だけで待ち受ける。
+自分の Entra ID（az login）で、Key Vault の webhook の秘密と Cosmos DB を読み、Service Bus の
+inbox に承認の結果を送る。127.0.0.1 だけで待ち受ける。
 """
 
 from __future__ import annotations
@@ -12,13 +12,17 @@ from collections.abc import Sequence
 
 import httpx
 import uvicorn
+from azure.core.credentials import TokenCredential
 from azure.identity import DefaultAzureCredential
 from azure.keyvault.secrets import SecretClient
+from azure.servicebus import ServiceBusClient
 
 from proactive_agent.chat import ChatMessage, ChatThread
-from proactive_agent.config import CosmosSettings, configure_logging, load_azd_env
+from proactive_agent.config import CosmosSettings, Settings, configure_logging, load_azd_env
 from proactive_agent.console.app import Console, create_app
+from proactive_agent.console.approvals import ServiceBusApprovalDesk
 from proactive_agent.gateway import GITHUB_SOURCE
+from proactive_agent.identity import signed_in_oid
 from proactive_agent.ingest_app import KeyVaultSecret
 from proactive_agent.outbox import OutboxMessage
 from proactive_agent.registry import config_dir_from_env, load_config
@@ -63,6 +67,23 @@ class CosmosTimeline:
         return self._containers.chat.recent_messages(project_id, thread_id, limit)
 
 
+def build_console(credential: TokenCredential, servicebus: ServiceBusClient) -> Console:
+    """本物のコンソール。環境変数（azd の出力）を読んでいる前提。確認の script も、これで組む。"""
+    containers = Containers(CosmosSettings.from_env(), credential)
+    secret_name = load_config(config_dir_from_env()).sources.sources[GITHUB_SOURCE].secret_name
+    return Console(
+        os.environ["AZURE_INGEST_URL"],
+        KeyVaultSecret(
+            SecretClient(os.environ["AZURE_KEY_VAULT_ENDPOINT"], credential), secret_name
+        ),
+        HttpxPoster(),
+        CosmosTimeline(containers),
+        approvals=ServiceBusApprovalDesk(
+            containers.outbox, servicebus, lambda: signed_in_oid(credential)
+        ),
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, default=8765)
@@ -71,16 +92,9 @@ def main() -> None:
     configure_logging()
     load_azd_env()
     credential = DefaultAzureCredential()
-    secret_name = load_config(config_dir_from_env()).sources.sources[GITHUB_SOURCE].secret_name
-    console = Console(
-        os.environ["AZURE_INGEST_URL"],
-        KeyVaultSecret(
-            SecretClient(os.environ["AZURE_KEY_VAULT_ENDPOINT"], credential), secret_name
-        ),
-        HttpxPoster(),
-        CosmosTimeline(Containers(CosmosSettings.from_env(), credential)),
-    )
-    uvicorn.run(create_app(console), host="127.0.0.1", port=args.port, log_config=None)
+    with ServiceBusClient(Settings.from_env().servicebus_fqdn, credential) as servicebus:
+        console = build_console(credential, servicebus)
+        uvicorn.run(create_app(console), host="127.0.0.1", port=args.port, log_config=None)
 
 
 if __name__ == "__main__":

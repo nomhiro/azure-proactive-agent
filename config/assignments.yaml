@@ -8,3 +8,11 @@ assignments:
     repos:
       - contoso/checkout-web
       - contoso/checkout-api
+  # M5 の確認用。承認が要る GitHub の書き込み（github_comment など）の対象 repo は、プロジェクトの担当にある
+  # ものだけ。どの雛形のイベントにも出ない repo にして、Triage の経路に影響させない。
+  - assignment_id: a-verify-m5-github
+    tenant_id: contoso
+    project_id: verify-m5
+    source: github
+    repos:
+      - contoso/verify-m5-app

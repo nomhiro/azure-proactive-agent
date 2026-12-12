@@ -55,6 +55,35 @@
   {% endfor %}
 </table>
 
+<h2>承認待ち（承認の関所は worker。ここではロールを見ずに送る）</h2>
+<p class="muted">押すと、az login の本人の ID で approval_result を inbox に送る。ロールがなければ worker が拒否して、スレッドに知らせる。</p>
+<table>
+  <tr><th>プロジェクト / 期限（UTC）</th><th>操作（保存した引数）</th><th>承認者</th><th>状態</th><th></th></tr>
+  {% for s in approvals %}
+  {% for c in s.calls %}
+  <tr>
+    <td>{{ s.project_id }}<br><code>{{ s.id }}</code><br>{{ s.expires_at.strftime("%m-%d %H:%M") }}</td>
+    <td><code>{{ c.tool }}</code> <code>{{ c.call_id }}</code><br>{% set a = c.arguments | fromjson %}{{ a.repo }}#{{ a.number }}
+      {% if a.body is defined %}<pre class="final">{{ a.body }}</pre>{% endif %}
+      {% if a.assignees is defined %}担当者: {{ a.assignees | join(", ") }}{% endif %}
+      <br><span class="muted">スレッド: {{ c.thread_key }}</span></td>
+    <td>{{ c.approver_role }}</td>
+    <td>{{ c.status }}{% if c.denials %}（拒否 {{ c.denials | length }} 件）{% endif %}</td>
+    <td>{% if c.status == "pending" %}
+      <form method="post" action="/approve"><input type="hidden" name="project_id" value="{{ s.project_id }}"><input type="hidden" name="suspension_id" value="{{ s.id }}"><input type="hidden" name="call_id" value="{{ c.call_id }}"><input type="hidden" name="decision" value="approve"><button>承認</button></form>
+      <form method="post" action="/approve"><input type="hidden" name="project_id" value="{{ s.project_id }}"><input type="hidden" name="suspension_id" value="{{ s.id }}"><input type="hidden" name="call_id" value="{{ c.call_id }}"><input type="hidden" name="decision" value="reject"><button>却下</button></form>
+    {% endif %}</td>
+  </tr>
+  {% endfor %}
+  {% else %}
+  <tr><td colspan="5" class="muted">承認待ちはない</td></tr>
+  {% endfor %}
+</table>
+{% if decided %}
+<p class="muted">このコンソールが送った承認:
+  {% for d in decided %}<code>{{ d.event_id }}</code> {{ d.decision }} {{ d.call_id }}{% if not loop.last %}、{% endif %}{% endfor %}</p>
+{% endif %}
+
 <h2>タイムライン（判断ログ）</h2>
 <p class="muted"><a href="/">更新</a>。events に入ってから判断までは数秒から数分（Triage が 0 から起きる時間を含む）。</p>
 <table>

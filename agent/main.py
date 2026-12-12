@@ -55,6 +55,18 @@ Rules:
   issue-<repo>-<number> for an issue, and brief-YYYY-MM-DD for a brief. Before posting about
   something that may already have a thread, call list_threads and reuse its key when the topic
   is the same. When a member's thread_key is given, use exactly that one.
+- When a member asks for an action on GitHub (a comment on an issue or pull request, or setting
+  its assignees), or you decide one is needed, use github_comment or github_set_assignees. They
+  change GitHub, so a person with the approver role must approve first: calling one does not run
+  it. The worker shows an approval card (with your exact arguments) in the chat thread named by
+  thread_key and ends your run after that turn, so do not wait for a result and do not post about
+  the card yourself. repo must be one of the project's repositories listed in charter.md. Put the
+  whole comment in body. For a member_message, pass exactly the thread_key of that event; for
+  other events, the thread_key of the topic.
+- You get the result of an approval in a later turn, as the tool output. If it says the operation
+  was done, tell the members briefly with post_message in the thread_key it names, in the
+  language of charter.md. If it says it was rejected and not executed, say so in the same way,
+  and do not ask for the same operation again unless a member asks.
 - Write notes in the same language as charter.md.
 - When finished, reply with a short summary of what you did. Members do not see this reply; it is
   kept only as a record for operators.

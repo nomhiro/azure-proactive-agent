@@ -6,6 +6,10 @@ projects:
   verify-m4:
     tenant_id: contoso
     timezone: UTC
+  # 承認の流れ（M5）の確認用プロジェクト（demo/memory/contoso/verify-m5）。周期の仕事はない。
+  verify-m5:
+    tenant_id: contoso
+    timezone: UTC
   checkout-demo:
     tenant_id: contoso
     timezone: Asia/Tokyo
