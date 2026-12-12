@@ -21,8 +21,8 @@ param principalType string = 'User'
 @allowed(['GlobalStandard', 'DataZoneStandard'])
 param modelSkuName string = 'GlobalStandard'
 
-@description('モデルのデプロイの容量。1 が毎分 1,000 トークン。')
-param modelCapacity int = 10
+@description('モデルのデプロイの容量。1 が毎分 1,000 トークンと 1 リクエスト。10 では、GitHub を読む往復の多い run が 1 分で上限を超える。300 の根拠は design.md 20.19。')
+param modelCapacity int = 300
 
 @description('worker のイメージ。初回の provision は、azd deploy がイメージを押すまでの仮のイメージを使う。azd deploy のあとは azd が SERVICE_WORKER_IMAGE_NAME に入れるので、再度 provision してもイメージは戻らない。')
 param workerImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
