@@ -212,3 +212,64 @@ def test_summary_of_a_workflow_run_carries_the_run_id_for_the_read_tools():
     summary = summarize(result.event)
     assert "run_id: 49023150576" in summary
     assert "head_sha: abc123" in summary
+
+
+def _dependabot_payload(first_patched) -> dict:
+    """REST の Dependabot alert のスキーマに沿った形（webhook の説明は alert としか書かない）。"""
+    vulnerability = {
+        "package": {"ecosystem": "pip", "name": "certifi"},
+        "severity": "critical",
+        "vulnerable_version_range": ">= 2019.03.09, < 2026.10.18",
+        "first_patched_version": first_patched,
+    }
+    return {
+        "action": "created",
+        "alert": {
+            "number": 1,
+            "state": "open",
+            "dependency": {
+                "package": {"ecosystem": "pip", "name": "certifi"},
+                "manifest_path": "requirements.txt",
+                "scope": "runtime",
+            },
+            "security_advisory": {
+                "ghsa_id": "GHSA-6q48-6c7w-9gw2",
+                "cve_id": "CVE-2026-144304",
+                "summary": "certifi の要約",
+                "severity": "critical",
+                "vulnerabilities": [vulnerability],
+            },
+            "security_vulnerability": vulnerability,
+        },
+        "repository": {"full_name": "contoso/checkout-api"},
+        "sender": {"login": "github", "type": "Organization"},
+    }
+
+
+def test_summary_of_a_dependabot_alert_names_the_dependency_and_the_fixed_version():
+    """12.1 の「影響する依存と、修正版の有無」をエージェントが答えるのに要る項目。"""
+    result, _, _ = post(_dependabot_payload({"identifier": "2026.10.18"}), event="dependabot_alert")
+    summary = summarize(result.event)
+    assert "package: certifi" in summary
+    assert "ecosystem: pip" in summary
+    assert "manifest: requirements.txt" in summary
+    assert "vulnerable_range: >= 2019.03.09, < 2026.10.18" in summary
+    assert "first_patched: 2026.10.18" in summary
+    assert "advisory: GHSA-6q48-6c7w-9gw2, CVE-2026-144304" in summary
+    assert "severity: critical" in summary
+
+
+def test_summary_of_a_dependabot_alert_without_a_fix_says_so_instead_of_omitting_the_line():
+    result, _, _ = post(_dependabot_payload(None), event="dependabot_alert")
+    summary = summarize(result.event)
+    assert "first_patched: none (no fixed version has been released yet)" in summary
+
+
+def test_summary_of_a_dependabot_alert_missing_the_version_data_does_not_claim_no_fix():
+    """項目がないだけ（payload の形が違う）なのに「修正版がない」と言うと、誤った安心を与える。"""
+    payload = _dependabot_payload({"identifier": "1"})
+    del payload["alert"]["security_vulnerability"]
+    result, _, _ = post(payload, event="dependabot_alert")
+    summary = summarize(result.event)
+    assert "first_patched" not in summary
+    assert "package: certifi" in summary

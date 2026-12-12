@@ -226,9 +226,28 @@ _SUMMARY_FIELDS = (
     ("run_id", ("workflow_run.id",)),
     ("head_sha", ("workflow_run.head_sha",)),
     ("severity", ("alert.security_advisory.severity",)),
+    # Dependabot の警告。どの依存が、どの範囲で影響を受け、直った版があるか（設計書 20.14）。
+    # パスは REST の Dependabot alert のスキーマによる。webhook の説明は `alert` としか書いていない
+    ("advisory", ("alert.security_advisory.ghsa_id", "alert.security_advisory.cve_id")),
+    ("package", ("alert.dependency.package.name",)),
+    ("ecosystem", ("alert.dependency.package.ecosystem",)),
+    ("manifest", ("alert.dependency.manifest_path",)),
+    ("vulnerable_range", ("alert.security_vulnerability.vulnerable_version_range",)),
+    ("first_patched", ("alert.security_vulnerability.first_patched_version.identifier",)),
     ("sender", ("sender.login",)),
 )
 _BODY_PATHS = ("issue.body", "pull_request.body", "comment.body", "review.body")
+
+
+def _has_null_patched_version(data: Mapping[str, Any]) -> bool:
+    """Dependabot の警告で `first_patched_version` が null（直った版がない）か。"""
+    alert = data.get("alert")
+    vulnerability = alert.get("security_vulnerability") if isinstance(alert, dict) else None
+    return (
+        isinstance(vulnerability, dict)
+        and "first_patched_version" in vulnerability
+        and vulnerability["first_patched_version"] is None
+    )
 
 
 def summarize(event: GatewayEvent, body_limit: int = 1000) -> str:
@@ -239,6 +258,9 @@ def summarize(event: GatewayEvent, body_limit: int = 1000) -> str:
         values = [str(v) for path in paths for v in resolve_path(data, path) if v is not None]
         if values:
             lines.append(f"{label}: {', '.join(dict.fromkeys(values))}")
+    if _has_null_patched_version(data):
+        # 項目がないのと「直った版がまだない」は違う。後者は null で来るので、明示する
+        lines.append("first_patched: none (no fixed version has been released yet)")
     for path in _BODY_PATHS:
         body = next((v for v in resolve_path(data, path) if isinstance(v, str) and v), None)
         if body:
