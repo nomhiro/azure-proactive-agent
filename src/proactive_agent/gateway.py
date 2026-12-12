@@ -222,6 +222,9 @@ _SUMMARY_FIELDS = (
     ("assignees", ("issue.assignees.login",)),
     ("conclusion", ("workflow_run.conclusion",)),
     ("branch", ("workflow_run.head_branch",)),
+    # 読み取りのツールに渡す ID。要約にないと、エージェントは run の ID を知らずに推測する。
+    ("run_id", ("workflow_run.id",)),
+    ("head_sha", ("workflow_run.head_sha",)),
     ("severity", ("alert.security_advisory.severity",)),
     ("sender", ("sender.login",)),
 )

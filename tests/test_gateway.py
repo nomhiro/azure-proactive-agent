@@ -192,3 +192,23 @@ def test_summary_carries_title_labels_sender_and_a_bounded_body():
     assert "labels: bug, P1" in summary
     assert "sender: me" in summary
     assert summary.count("あ") == 1000
+
+
+def test_summary_of_a_workflow_run_carries_the_run_id_for_the_read_tools():
+    """実機（A2）で、要約に run の ID がなく、エージェントが ID を知らずに読み取りを失敗した。"""
+    payload = {
+        "action": "completed",
+        "workflow_run": {
+            "id": 49023150576,
+            "name": "CI",
+            "conclusion": "failure",
+            "head_branch": "main",
+            "head_sha": "abc123",
+        },
+        "repository": {"full_name": "contoso/checkout-api"},
+        "sender": {"login": "someone", "type": "User"},
+    }
+    result, _, _ = post(payload, event="workflow_run")
+    summary = summarize(result.event)
+    assert "run_id: 49023150576" in summary
+    assert "head_sha: abc123" in summary

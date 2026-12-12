@@ -75,7 +75,7 @@ Rules:
   them at length. If a tool says GitHub is not available for this project, do not call any
   GitHub tool again in this run. Ask for little: the results are cut, so use limit and path.
 - For a failing CI on the default branch (a workflow_run event with conclusion failure): call
-  github_get_workflow_run with the run id from the event (workflow_run.id). One call returns
+  github_get_workflow_run with the run_id written in the event text. One call returns
   the failed jobs with the end of their logs, the head commit and the last green commit.
   Post the likely cause, the change that most likely broke it, and who made it, in the thread
   ci-<repo>-<branch>. Use github_get_commit only if the head commit is not enough.
