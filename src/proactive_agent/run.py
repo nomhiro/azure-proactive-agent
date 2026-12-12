@@ -7,6 +7,7 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
+from time import sleep
 from typing import Protocol
 
 from proactive_agent.approvals import ApprovalPolicy, GatedCall, Suspension
@@ -34,6 +35,11 @@ DEFAULT_MAX_ROUND_TRIPS = 8
 # 毎回読み込む memory（設計書 4.5）。
 CONTEXT_FILES = ("charter.md", "index.md")
 THREAD_HISTORY_LIMIT = 20  # member_message のスレッドから、プロンプトに入れる最近のメッセージ数
+# 応答が failed（server_error）のとき、同じターンを送り直すまでの待ち（秒）。中身はモデルの
+# TPM の 429 で、1 分の窓が空けば通る（設計書 20.19）。1 つの run で待つ合計は RUN_RETRY_BUDGET
+# まで（worker のロックの更新 900 秒の内側）。尽きたら、run ごと再配信に任せる。
+TURN_RETRY_DELAYS = (30.0, 60.0)
+RUN_RETRY_BUDGET = 300.0
 
 
 class RunLimitExceeded(Exception):
@@ -249,20 +255,55 @@ def _gate(call: ToolCall, ctx: ToolContext, policy: ApprovalPolicy, gated: list[
     return _GATED
 
 
-def _chain_to(agent: AgentPort) -> Callable[[AgentTurn, list[dict[str, str]]], AgentTurn]:
+class _TurnRetry:
+    """1 つの run の中で、failed（server_error）のターンを待って送り直す。
+
+    hosted agent は、モデルの 429 を中の例外にして server_error の failed で返す（SDK の再試行も
+    効かない。設計書 20.19）。ツールは実行済みで、送るのは同じ入力なので、送り直しても何も二度は
+    起きない。失敗した応答は使われない枝として残るだけ。
+    """
+
+    def __init__(self, run_id: str) -> None:
+        self._run_id = run_id
+        self._left = RUN_RETRY_BUDGET
+
+    def call(self, send: Callable[[], AgentTurn]) -> AgentTurn:
+        for delay in (*TURN_RETRY_DELAYS, None):
+            try:
+                return send()
+            except AgentResponseError as e:
+                if delay is None or not e.transient or delay > self._left:
+                    raise
+                self._left -= delay
+                log.warning("run %s: %s。%.0f 秒待って送り直す", self._run_id, e, delay)
+                sleep(delay)
+        raise AssertionError("到達しない")
+
+
+def _chain_to(
+    agent: AgentPort, retry: _TurnRetry
+) -> Callable[[AgentTurn, list[dict[str, str]]], AgentTurn]:
     """次のターンを、直前の応答につなげて呼ぶ（previous_response_id）。
 
-    最初のターンだけが conversation で、その先は応答の鎖にする。conversation のまま進めると、
-    2 ターン目以降の応答（承認待ちで止めたもの）から分岐する再開が、Foundry の server_error で
-    失敗する（M7 の A2 で、Azure と試作で確かめた。設計書 20.8）。鎖ならどのターンからも分岐できる。
+    最初のターンだけが conversation で、その先は応答の鎖にする。conversation で進めた応答から
+    分岐すると、モデルが 400（No tool call found for function call output）を返し、承認の再開が
+    必ず失敗する（設計書 20.9 と 20.19）。鎖ならどのターンからも分岐できる。
     """
 
     def step(turn: AgentTurn, outputs: list[dict[str, str]]) -> AgentTurn:
-        if turn.response_id is None:
+        response_id = turn.response_id
+        if response_id is None:
             raise AgentResponseError("応答に id がなく、続きを渡せない")
-        return agent.respond_after(turn.response_id, outputs)
+        return retry.call(lambda: agent.respond_after(response_id, outputs))
 
     return step
+
+
+def _start(agent: AgentPort, prompt: str, run_id: str, events: int) -> AgentTurn:
+    """最初のターン。送り直すときは conversation を作り直す（失敗した入力が残りうるため）。"""
+    conversation_id = agent.start_conversation()
+    log.info("run %s: 開始 events=%d conversation=%s", run_id, events, conversation_id)
+    return agent.respond(conversation_id, prompt)
 
 
 def _stop_sessions(agent: AgentPort, sessions: set[str], run_id: str) -> None:
@@ -297,9 +338,8 @@ def run_batch(
     run_id = run_id_for(unique)
     sessions: set[str] = set()
     tool_names: list[str] = []
+    retry = _TurnRetry(run_id)
     try:
-        conversation_id = agent.start_conversation()
-        log.info("run %s: 開始 events=%d conversation=%s", run_id, len(unique), conversation_id)
         histories = _thread_histories(unique, chat, memory.scope.project_id)
         prompt = build_prompt(
             unique,
@@ -310,8 +350,8 @@ def run_batch(
             histories=histories,
         )
         text, round_trips, suspended = _drive(
-            agent.respond(conversation_id, prompt),
-            _chain_to(agent),
+            retry.call(lambda: _start(agent, prompt, run_id, len(unique))),
+            _chain_to(agent, retry),
             ctx,
             policy,
             run_id=run_id,
@@ -367,9 +407,10 @@ def resume_run(
             suspension.response_id,
             len(outputs),
         )
+        retry = _TurnRetry(run_id)
         text, round_trips, suspended = _drive(
-            agent.respond_after(suspension.response_id, list(outputs)),
-            _chain_to(agent),
+            retry.call(lambda: agent.respond_after(suspension.response_id, list(outputs))),
+            _chain_to(agent, retry),
             ctx,
             policy,
             run_id=run_id,

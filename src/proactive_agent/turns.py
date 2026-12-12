@@ -14,6 +14,19 @@ from typing import Any
 class AgentResponseError(Exception):
     """応答が failed や incomplete だった。やり直せば直るかもしれない。"""
 
+    def __init__(self, message: str, *, status: str | None = None, code: str | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+    @property
+    def transient(self) -> bool:
+        """hosted agent の中の例外（モデルの 429 など）が包まれた failed。時間をおけば通りうる。
+
+        hosted agent は中の例外の種類を見せず、どれも server_error にする（設計書 20.19）。
+        """
+        return self.status == "failed" and self.code == "server_error"
+
 
 @dataclass(frozen=True)
 class ToolCall:
@@ -53,7 +66,10 @@ def pending_calls(output: list[dict[str, Any]]) -> tuple[ToolCall, ...]:
 def parse_turn(response: dict[str, Any]) -> AgentTurn:
     status = response.get("status")
     if status != "completed":
-        raise AgentResponseError(f"応答の status が {status!r}: {response.get('error')!r}")
+        error = response.get("error") or {}
+        raise AgentResponseError(
+            f"応答の status が {status!r}: {error!r}", status=status, code=error.get("code")
+        )
     session_id = response.get("agent_session_id")
     response_id = response.get("id")
     output = response.get("output") or []
