@@ -12,6 +12,9 @@
   wait-read   Triage が版 V を読んだログを待ち、切り替えから読み直しまでの秒数を出す
   status      有効な版、メンバー、タイマー、replica の数、キューの長さを出す
   cleanup     後片付けの状態を確かめる（有効な版、メンバー、replica、タイマー）
+  console     本物のコンソール（build_console と FastAPI のルート）の「ルール」の画面を、
+              TestClient で GET / POST する（--step page、evaluate、activate、rollback）。
+              押す人は az login の本人
 
 使い方: uv run python scripts/verify_m6.py send --state s.json --label v1 --sample pr-opened
 """
@@ -19,8 +22,10 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,11 +35,13 @@ from pathlib import Path
 
 from azure.identity import DefaultAzureCredential
 from azure.keyvault.secrets import SecretClient
+from azure.servicebus import ServiceBusClient
+from fastapi.testclient import TestClient
 
 from proactive_agent.approvals import mask_actor
-from proactive_agent.config import CosmosSettings, load_azd_env
-from proactive_agent.console.__main__ import CosmosTimeline, HttpxPoster
-from proactive_agent.console.app import Console
+from proactive_agent.config import CosmosSettings, Settings, load_azd_env
+from proactive_agent.console.__main__ import CosmosTimeline, HttpxPoster, build_console
+from proactive_agent.console.app import Console, create_app
 from proactive_agent.gateway import GITHUB_SOURCE, event_key_for
 from proactive_agent.ingest_app import KeyVaultSecret
 from proactive_agent.registry import config_dir_from_env, load_config
@@ -312,10 +319,74 @@ def cmd_cleanup(env: Env, args) -> None:
         sys.exit(1)
 
 
+def text_of(page: str) -> str:
+    """HTML のタグを外して、空白をつめた文章にする。"""
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", page))).strip()
+
+
+def cmd_console(env: Env, args) -> None:
+    """本物のコンソールの「ルール」の画面を、押す前と後の保存の状態といっしょに確かめる。"""
+    before = env.containers.rules.get_active(PROJECT)
+    say(
+        f"押す前: 有効な版 {before.version if before else None}、"
+        f"履歴 {len(before.history) if before else 0} 件"
+    )
+    with ServiceBusClient(Settings.from_env().servicebus_fqdn, env.credential) as servicebus:
+        client = TestClient(
+            create_app(build_console(env.credential, servicebus)), base_url="http://127.0.0.1:8765"
+        )
+        base = f"/rules/{PROJECT}"
+        headers = {"Host": "127.0.0.1:8765"}
+        if args.step == "page":
+            response = client.get(base)
+        else:
+            form = {
+                "evaluate": {"proposal_id": args.proposal, "days": str(args.days)},
+                "activate": {
+                    "proposal_id": args.proposal,
+                    "reason": args.reason,
+                    **({"accept_quieting": "1"} if args.accept_quieting else {}),
+                },
+                "rollback": {"to_version": args.version or "", "reason": args.reason},
+            }[args.step]
+            response = client.post(
+                f"{base}/{args.step}", data=form, headers=headers, follow_redirects=False
+            )
+        verb = "GET" if args.step == "page" else "POST"
+        say(f"{verb} {base}/{args.step} -> HTTP {response.status_code}")
+        if response.status_code == 303:
+            location = response.headers["location"]
+            say(f"  リダイレクト先 {location}")
+            response = client.get(location)
+            say(f"  GET {location} -> HTTP {response.status_code}")
+        page = response.text
+        if args.save_html:
+            args.save_html.write_text(page, encoding="utf-8")
+        for kind in ("done", "error"):
+            found = re.search(rf'<div class="banner {kind}">(.*?)</div>', page, re.S)
+            if found:
+                say(f"  画面の{kind}: {text_of(found.group(1))}")
+        plain = text_of(page)
+        for pattern in (r"有効な版 版 \S+ （ルール \d+ 件）", r"履歴.*?案と影の評価"):
+            found = re.search(pattern, plain)
+            if found:
+                say(f"  画面: {found.group(0)[:900]}")
+        for found in re.finditer(
+            r"(prop-[0-9a-f]+) (\w+) (\w+) base .*?(?=prop-[0-9a-f]+ \w+ \w+ base|$)", plain
+        ):
+            say(f"  案: {found.group(0)[:700]}")
+    after = env.containers.rules.get_active(PROJECT)
+    say(
+        f"押した後: 有効な版 {after.version if after else None}、"
+        f"履歴 {len(after.history) if after else 0} 件"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "command", choices=["send", "wait", "check-shadow", "wait-read", "status", "cleanup"]
+        "command",
+        choices=["send", "wait", "check-shadow", "wait-read", "status", "cleanup", "console"],
     )
     parser.add_argument("--state", type=Path, default=Path("verify_m6_state.json"))
     parser.add_argument("--label", help="send と wait の label")
@@ -325,12 +396,21 @@ def main() -> None:
     parser.add_argument("--count", type=int, default=1)
     parser.add_argument("--expect-decision")
     parser.add_argument("--expect-version", help="wait: project_version、cleanup: 有効な版")
-    parser.add_argument("--version", help="wait-read: Triage が読むはずの版")
+    parser.add_argument(
+        "--version", help="wait-read: Triage が読むはずの版。console の rollback: 戻す版"
+    )
     parser.add_argument("--proposal")
     parser.add_argument("--expect-label", action="append", default=[])
     parser.add_argument("--unchanged-label", action="append", default=[])
     parser.add_argument("--expect-base")
     parser.add_argument("--expect-candidate")
+    parser.add_argument(
+        "--step", choices=["page", "evaluate", "activate", "rollback"], default="page"
+    )
+    parser.add_argument("--reason", default="")
+    parser.add_argument("--days", type=int, default=14)
+    parser.add_argument("--accept-quieting", action="store_true")
+    parser.add_argument("--save-html", type=Path, help="console: 返ってきた HTML を保存する")
     parser.add_argument("--timeout-minutes", type=float, default=6)
     args = parser.parse_args()
     {
@@ -340,6 +420,7 @@ def main() -> None:
         "wait-read": cmd_wait_read,
         "status": cmd_status,
         "cleanup": cmd_cleanup,
+        "console": cmd_console,
     }[args.command](Env(), args)
 
 
