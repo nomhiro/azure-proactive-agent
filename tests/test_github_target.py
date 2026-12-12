@@ -22,6 +22,7 @@ from fakes import (
 )
 from fakes_outbox import FakeChat, FakeMessage, FakeOutbox, FakeReceiver
 from proactive_agent import worker
+from proactive_agent.github_read import GitHubReader
 from proactive_agent.github_target import (
     NO_GITHUB,
     GitHubNotConfigured,
@@ -57,6 +58,21 @@ LIVE = assignment("demo", ["nomhiro/demo-repo"], github="live", allowed_logins=[
 SIM = assignment("checkout-demo", ["contoso/checkout-web"])
 
 
+class SpyReadApi:
+    """GitHub の読み取り。呼ばれたら記録する（sim のプロジェクトでは 0 回のはず）。"""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def get(self, repo: str, path: str, params: dict | None = None):
+        self.calls.append(path)
+        return []
+
+    def job_log(self, repo: str, job_id: int) -> str:
+        self.calls.append(f"log:{job_id}")
+        return ""
+
+
 class SpyLive:
     """live の書き込み。呼ばれたら記録する。"""
 
@@ -81,11 +97,11 @@ def gated(name: str, args: dict, ctx: ToolContext) -> str | object:
 # ---- 担当割り当て ----
 
 
-def test_every_active_assignment_in_the_repo_config_is_sim():
-    """live の担当（demo）は、有効にするまで config に入れない（demo/assignments.yaml。20.5）。"""
+def test_only_the_demo_project_is_live_in_the_repo_config():
+    """live の担当は demo だけ（20.5、20.9）。ほかは模擬のまま、本物の GitHub を呼ばない。"""
     config = load_config(CONFIG)
-    assert {a.github for a in config.assignments} == {"sim"}
-    assert "demo" not in {a.project_id for a in config.assignments}
+    live = {a.project_id for a in config.assignments if a.github == "live"}
+    assert live == {"demo"}
 
 
 def test_assignment_defaults_to_sim_and_live_needs_allowed_logins():
@@ -247,7 +263,7 @@ def test_checkout_demo_brief_runs_tools_with_the_repo_config_and_never_reaches_l
     event = harness.scheduler.arrive()
     message = FakeMessage(event.event_id, [event.model_dump_json().encode()])
 
-    sim, live, outbox = FakeGitHub(), SpyLive(), FakeOutbox()
+    sim, live, outbox, read_api = FakeGitHub(), SpyLive(), FakeOutbox(), SpyReadApi()
     store = InMemoryStore({"contoso/checkout-demo/charter.md": "# 目的\n決済画面の移行"})
     args = {"repo": "contoso/checkout-web", "number": 142, "body": "レビューをお願いします"}
     agent = ScriptedAgent(
@@ -262,6 +278,8 @@ def test_checkout_demo_brief_runs_tools_with_the_repo_config_and_never_reaches_l
                         json.dumps({"thread_key": "brief", "text": "朝の brief です"}),
                     ),
                     ToolCall("c4", "github_comment", json.dumps({**args, "thread_key": "pr-142"})),
+                    # GitHub の読み取りのツール。sim の担当なので、読まずに断る（A2）
+                    ToolCall("c5", "github_list_pulls", json.dumps({"repo": args["repo"]})),
                 ),
                 "s1",
                 "resp_1",
@@ -275,6 +293,7 @@ def test_checkout_demo_brief_runs_tools_with_the_repo_config_and_never_reaches_l
         schedules=schedules,
         github=RoutingGitHubWriter(scopes, sim, live),
         github_scopes=scopes,
+        github_reader=GitHubReader(read_api),
         clock=lambda: NOW,
     )
     receiver = FakeReceiver()
@@ -285,7 +304,11 @@ def test_checkout_demo_brief_runs_tools_with_the_repo_config_and_never_reaches_l
     (suspension,) = outbox.suspensions.values()
     assert [c.tool for c in suspension.calls] == ["github_comment"]
     assert json.loads(suspension.calls[0].arguments)["repo"] == "contoso/checkout-web"
-    assert [o["call_id"] for o in suspension.ready_outputs] == ["c1", "c2", "c3"]
+    assert [o["call_id"] for o in suspension.ready_outputs] == ["c1", "c2", "c3", "c5"]
+    refused = suspension.ready_outputs[-1]["output"]
+    assert refused.startswith("Error:") and "模擬（sim）" in refused
+    assert "繰り返し呼ばない" in refused
+    assert read_api.calls == []  # 本物の GitHub を読む経路に、1回も入らない
     assert "目的" in json.dumps(suspension.ready_outputs, ensure_ascii=False)
     texts = [m.text for m in outbox.rows.values() if m.approval is None]
     assert texts == ["朝の brief です"]

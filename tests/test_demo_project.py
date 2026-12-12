@@ -8,7 +8,6 @@ import re
 from datetime import UTC, datetime
 
 import pytest
-import yaml
 
 from fakes import REPO_ROOT
 from proactive_agent.gateway import GatewayEvent
@@ -34,8 +33,9 @@ OUTSIDERS = [
 
 
 def demo_assignments() -> list[Assignment]:
-    raw = yaml.safe_load((DEMO / "assignments.yaml").read_text(encoding="utf-8"))
-    return [Assignment.model_validate(a) for a in raw["assignments"]]
+    """有効な担当割り当て（config/assignments.yaml）のうち、demo のもの。コピーは持たない。"""
+    config = load_config(REPO_ROOT / "config")
+    return [a for a in config.assignments if a.project_id == "demo"]
 
 
 def seed_rules() -> list[TriageRule]:
@@ -74,10 +74,10 @@ def test_the_demo_assignment_is_live_for_the_public_repo_and_allows_only_the_own
     assert a.allowed_logins == ["nomhiro"]
 
 
-def test_the_demo_assignment_fits_next_to_the_active_ones():
-    config = load_config(REPO_ROOT / "config")
-    scopes = scopes_by_project([*config.assignments, *demo_assignments()])
+def test_the_demo_assignment_fits_next_to_the_other_projects():
+    scopes = scopes_by_project(load_config(REPO_ROOT / "config").assignments)
     assert scopes["demo"].target == "live" and scopes["checkout-demo"].target == "sim"
+    assert not (DEMO / "assignments.yaml").exists()  # 正本は config 1つ。写しは持たない
 
 
 def test_the_charter_lists_only_the_github_login_and_no_directory_ids():

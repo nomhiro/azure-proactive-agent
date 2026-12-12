@@ -45,7 +45,7 @@ rules:
     urgency: high
 
   # P0 のラベルは、ラベルを付けた人が許可したログインのときだけ起こす（ラベルを付けるには triage 以上の権限が
-  # 要る）。許可したログインは config の allowed_logins（demo/assignments.yaml）と同じにする。
+  # 要る）。許可したログインは config/assignments.yaml の allowed_loginsと同じにする。
   - rule_id: issue-p0-labeled
     layer: project
     match:

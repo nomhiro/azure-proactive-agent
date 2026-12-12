@@ -11,16 +11,19 @@ def write(tmp_path: Path, body: str) -> Path:
     return tmp_path
 
 
-def test_the_real_config_has_the_weekday_morning_brief_in_tokyo():
+def test_the_real_config_has_the_weekday_morning_brief_in_tokyo_for_the_two_briefing_projects():
     schedules = load_schedules(REPO_ROOT / "config")
-    (brief,) = schedules.specs
-    assert (brief.project_id, brief.timer_id) == ("checkout-demo", "sched-morning-brief")
-    assert (brief.cron, brief.timezone, brief.include_pending) == (
-        "0 9 * * 1-5",
-        "Asia/Tokyo",
-        True,
-    )
-    assert str(schedules.timezone_of("checkout-demo")) == "Asia/Tokyo"
+    assert {(s.project_id, s.timer_id) for s in schedules.specs} == {
+        ("checkout-demo", "sched-morning-brief"),
+        ("demo", "sched-morning-brief"),
+    }
+    for brief in schedules.specs:
+        assert (brief.cron, brief.timezone, brief.include_pending) == (
+            "0 9 * * 1-5",
+            "Asia/Tokyo",
+            True,
+        )
+        assert str(schedules.timezone_of(brief.project_id)) == "Asia/Tokyo"
 
 
 def test_project_without_a_timezone_entry_is_utc():
