@@ -60,11 +60,16 @@ from proactive_agent.config import (
 )
 from proactive_agent.events import InboxEvent, run_id_for
 from proactive_agent.gate import GateOutcome, process_approval
+from proactive_agent.github_target import (
+    NO_GITHUB,
+    GitHubScope,
+    RoutingGitHubWriter,
+    scopes_by_project,
+)
 from proactive_agent.inbox_scheduler import ServiceBusInboxScheduler
 from proactive_agent.memory import BlobStore, MemoryStore
 from proactive_agent.outbox import OutboxMessage, RunReceipt, ServiceBusDispatchQueue
 from proactive_agent.registry import config_dir_from_env, load_config
-from proactive_agent.rules import Assignment
 from proactive_agent.run import (
     AgentPort,
     InvalidBatch,
@@ -140,7 +145,8 @@ class WorkerDeps:
     policy: ApprovalPolicy
     members: MemberReader
     github: GitHubWriter
-    repos: Mapping[str, frozenset[str]]  # project_id -> 担当の repo（承認が要る書き込みの対象）
+    # project_id -> GitHub の範囲（担当の repo、sim か live か、許可したログイン）
+    github_scopes: Mapping[str, GitHubScope]
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
 
@@ -286,7 +292,7 @@ def _handle(
             pending=pending,
             chat=deps.chat,
             policy=deps.policy,
-            repos=deps.repos.get(session_id, frozenset()),
+            github=deps.github_scopes.get(session_id, NO_GITHUB),
             clock=deps.clock,
         )
         # 記録はどれも冪等。ここで落ちたら abandon して、同じ束でやり直す。
@@ -335,15 +341,6 @@ def _handle(
         len(pending.items) if pending else 0,
         len(outbox_ids),
     )
-
-
-def repos_by_project(assignments: Sequence[Assignment]) -> dict[str, frozenset[str]]:
-    """プロジェクトごとの担当の repo。GitHub への書き込みの対象は、ここにあるものだけ。"""
-    found: dict[str, set[str]] = {}
-    for a in assignments:
-        if a.source == "github":
-            found.setdefault(a.project_id, set()).update(a.repos)
-    return {project: frozenset(repos) for project, repos in found.items()}
 
 
 def _skip_handled(
@@ -456,7 +453,7 @@ def _process_approval(
             timers=deps.timers,
             chat=deps.chat,
             policy=deps.policy,
-            repos=deps.repos.get(session_id, frozenset()),
+            github=deps.github_scopes.get(session_id, NO_GITHUB),
         )
 
     now = deps.clock()
@@ -583,7 +580,7 @@ def main() -> None:
     config_dir = config_dir_from_env()
     schedules = load_schedules(config_dir)
     policy = load_approvals(config_dir, GATED_TOOLS)
-    repos = repos_by_project(load_config(config_dir).assignments)
+    scopes = scopes_by_project(load_config(config_dir).assignments)
     run_max_seconds = float(os.environ.get("WORKER_RUN_MAX_SECONDS", "900"))
     log.info("worker 開始 namespace=%s queue=%s", settings.servicebus_fqdn, INBOX_QUEUE)
     with ServiceBusClient(settings.servicebus_fqdn, credential) as client:
@@ -599,8 +596,9 @@ def main() -> None:
             chat=containers.chat,
             policy=policy,
             members=containers.members,
-            github=containers.github,
-            repos=repos,
+            # sim の担当は模擬（Cosmos DB）に書く。live の書き込みは A2 で渡す
+            github=RoutingGitHubWriter(scopes, containers.github),
+            github_scopes=scopes,
         )
         serve_forever(client, deps, run_max_seconds=run_max_seconds)
 

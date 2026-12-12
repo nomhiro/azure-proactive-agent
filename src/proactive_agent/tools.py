@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from proactive_agent.chat import ChatReader, is_valid_thread_key
+from proactive_agent.github_target import NO_GITHUB, GitHubScope, mentions_in
 from proactive_agent.memory import Memory, MemoryAccessError, MemoryScope
 from proactive_agent.timer_service import TimerError, TimerService
 from proactive_agent.tool_schemas import TOOL_SCHEMAS
@@ -72,8 +73,9 @@ class ToolContext:
     timers: TimerService
     chat: ChatReader
     posts: PostBuffer
-    # このプロジェクトの担当の repo（config/assignments.yaml）。GitHub への書き込みの対象はここだけ
-    repos: frozenset[str] = frozenset()
+    # このプロジェクトの GitHub の範囲（担当の repo、sim か live か、許可したログイン）。
+    # GitHub への呼び出し（書き込みも読み取りも）の対象はここだけ
+    github: GitHubScope = NO_GITHUB
 
     @property
     def scope(self) -> MemoryScope:
@@ -178,12 +180,16 @@ def _iso(value: datetime | None) -> str | None:
     return value.astimezone(UTC).isoformat(timespec="seconds") if value else None
 
 
-def _github_target(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
-    """repo と番号。repo はこのプロジェクトの担当にあるものだけ。"""
+def _github_repo(ctx: ToolContext, args: dict[str, Any]) -> str:
+    """repo。このプロジェクトの担当にあるものだけ。"""
     repo = _string_arg(args, "repo")
-    if repo not in ctx.repos:
-        known = ", ".join(sorted(ctx.repos)) or "（なし）"
+    if repo not in ctx.github.repos:
+        known = ", ".join(sorted(ctx.github.repos)) or "（なし）"
         raise ToolArgumentError(f"repo {repo!r} はこのプロジェクトの担当ではない。担当: {known}")
+    return repo
+
+
+def _github_number(args: dict[str, Any]) -> int:
     number = args.get("number")
     if (
         isinstance(number, bool)
@@ -191,7 +197,33 @@ def _github_target(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         or not 1 <= number <= MAX_ISSUE_NUMBER
     ):
         raise ToolArgumentError("number は 1 以上の整数で指定する")
-    return {"repo": repo, "number": number}
+    return number
+
+
+def _github_target(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    """書き込みの対象（repo と番号）。sim でも live でも、担当の repo だけ。"""
+    refusal = ctx.github.refusal_for_write()
+    if refusal:
+        raise ToolArgumentError(refusal)
+    return {"repo": _github_repo(ctx, args), "number": _github_number(args)}
+
+
+def _live_github_repo(ctx: ToolContext, args: dict[str, Any]) -> str:
+    """GitHub を読むツールが、呼び出しの前に必ず通る。sim のプロジェクトでは GitHub を呼ばせない。
+
+    GitHub の読み取りのツール（A2 で足す）は、repo をここで受け取ってから、本物の GitHub を呼ぶ。
+    """
+    refusal = ctx.github.refusal_for_read()
+    if refusal:
+        raise ToolArgumentError(refusal)
+    return _github_repo(ctx, args)
+
+
+def _check_logins(ctx: ToolContext, logins: list[str]) -> None:
+    """本物の人に通知が届く前に、許可していないログインを止める（カードを作らない）。"""
+    problem = ctx.github.login_problem(logins)
+    if problem:
+        raise ToolArgumentError(problem)
 
 
 def _validate_github_comment(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -199,6 +231,7 @@ def _validate_github_comment(ctx: ToolContext, args: dict[str, Any]) -> dict[str
     body = _string_arg(args, "body").strip()
     if not body or len(body) > MAX_COMMENT_CHARS:
         raise ToolArgumentError(f"body は 1 から {MAX_COMMENT_CHARS} 文字")
+    _check_logins(ctx, mentions_in(body))
     return {**target, "body": body}
 
 
@@ -215,6 +248,7 @@ def _validate_github_set_assignees(ctx: ToolContext, args: dict[str, Any]) -> di
             "assignees は GitHub のログイン名（英数字とハイフン）の配列で、"
             f"1 から {MAX_ASSIGNEES} 件、重複なし"
         )
+    _check_logins(ctx, assignees)
     return {**target, "assignees": assignees}
 
 

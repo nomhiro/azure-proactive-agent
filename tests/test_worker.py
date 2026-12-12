@@ -5,7 +5,7 @@ import pytest
 
 from fakes import (
     NOW,
-    REPOS,
+    SCOPE,
     FakeGitHub,
     FakeMembers,
     FakePending,
@@ -78,7 +78,7 @@ def make_deps(
         policy=real_policy(),
         members=members or FakeMembers(),
         github=github or FakeGitHub(),
-        repos={"demo": REPOS},
+        github_scopes={"demo": SCOPE},
         clock=lambda: NOW,
     )
 

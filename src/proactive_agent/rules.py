@@ -23,6 +23,8 @@ from proactive_agent.gateway import GatewayEvent, github_repo, resolve_path
 
 Scalar = str | bool | int | float
 RuleAction = Literal["wake", "record", "ignore", "triage"]  # triage = モデルに回す
+# プロジェクトごとの GitHub の実行先（設計書 20章）。sim は模擬（Cosmos DB）、live は本物の GitHub
+GitHubTarget = Literal["sim", "live"]
 
 
 class Assignment(BaseModel):
@@ -35,8 +37,18 @@ class Assignment(BaseModel):
     project_id: str
     source: str
     repos: list[str]  # GitHub の担当は repo 単位（12.2）。"contoso/checkout-api"
+    # GitHub への呼び出しの実行先（書き込みも読み取りも）。既定は sim で、本物を呼ばない
+    github: GitHubTarget = "sim"
+    # 担当者にできる、本文で @メンションしてよい GitHub のログイン。live では必須
+    allowed_logins: list[str] = []
     created_by: Literal["admin"] = "admin"
     status: Literal["active"] = "active"
+
+    @model_validator(mode="after")
+    def _live_needs_allowed_logins(self) -> Assignment:
+        if self.github == "live" and not self.allowed_logins:
+            raise ValueError(f"{self.assignment_id}: github: live には allowed_logins が要る")
+        return self
 
 
 class Condition(BaseModel):

@@ -12,6 +12,7 @@ from typing import Protocol
 from proactive_agent.approvals import ApprovalPolicy, GatedCall, Suspension
 from proactive_agent.chat import ChatMessage, ChatReader, thread_id_for
 from proactive_agent.events import InboxEvent, run_id_for
+from proactive_agent.github_target import GitHubScope
 from proactive_agent.memory import Memory, MemoryScope, MemoryStore
 from proactive_agent.timer_service import TimerService
 from proactive_agent.tools import (
@@ -264,7 +265,7 @@ def run_batch(
     timers: TimerService,
     chat: ChatReader,
     policy: ApprovalPolicy,
-    repos: frozenset[str],
+    github: GitHubScope,
     timezone: tzinfo = UTC,
     pending: PendingBrief | None = None,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -274,7 +275,7 @@ def run_batch(
     unique = list({e.event_id: e for e in events}.values())
     memory = Memory(scope_of(unique), store)
     posts = PostBuffer()
-    ctx = ToolContext(memory, timers, chat, posts, repos)
+    ctx = ToolContext(memory, timers, chat, posts, github)
     run_id = run_id_for(unique)
     sessions: set[str] = set()
     tool_names: list[str] = []
@@ -323,7 +324,7 @@ def resume_run(
     timers: TimerService,
     chat: ChatReader,
     policy: ApprovalPolicy,
-    repos: frozenset[str],
+    github: GitHubScope,
     max_round_trips: int = DEFAULT_MAX_ROUND_TRIPS,
 ) -> RunResult:
     """承認が出そろった Suspension を再開する。中断した応答から枝分かれして、出力を全部渡す。
@@ -334,7 +335,7 @@ def resume_run(
     """
     memory = Memory(MemoryScope(suspension.tenant_id, suspension.project_id), store)
     posts = PostBuffer()
-    ctx = ToolContext(memory, timers, chat, posts, repos)
+    ctx = ToolContext(memory, timers, chat, posts, github)
     run_id = run_id_for([event])
     sessions: set[str] = set()
     tool_names: list[str] = []

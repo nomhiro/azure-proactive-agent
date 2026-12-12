@@ -11,6 +11,7 @@ from proactive_agent.approvals import ApprovalPolicy, Member, load_approvals
 from proactive_agent.console.samples import BY_KEY
 from proactive_agent.events import InboxEvent
 from proactive_agent.gateway import GatewayEvent
+from proactive_agent.github_target import GitHubScope
 from proactive_agent.registry import Config, load_config, load_project_rules_file
 from proactive_agent.rules import ProjectRules, rules_version
 from proactive_agent.store import RunRecord
@@ -72,6 +73,7 @@ class ScriptedAgent:
 # ---- M5: 承認の流れの偽物 ----
 
 REPOS = frozenset({"contoso/demo-app"})  # テストのプロジェクト demo の担当の repo
+SCOPE = GitHubScope(REPOS)  # sim（既定）。テストのプロジェクト demo の GitHub の範囲
 
 
 def real_policy() -> ApprovalPolicy:

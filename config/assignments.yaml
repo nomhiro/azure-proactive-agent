@@ -1,10 +1,12 @@
 # 担当割り当て（設計書 4.2、D10）。GitHub は repo 単位。M2 は管理者が登録した有効なものだけを持つ。
+# github は GitHub の呼び出しの実行先（設計書 20章）。sim は模擬で本物を呼ばない（既定）、live は本物。
 # デモ用の charter.md（demo/memory/contoso/checkout-demo/charter.md）のリポジトリと合わせてある。
 assignments:
   - assignment_id: a-checkout-demo-github
     tenant_id: contoso
     project_id: checkout-demo
     source: github
+    github: sim
     repos:
       - contoso/checkout-web
       - contoso/checkout-api
@@ -14,6 +16,7 @@ assignments:
     tenant_id: contoso
     project_id: verify-m5
     source: github
+    github: sim
     repos:
       - contoso/verify-m5-app
   # M6 の確認用。ルールの版の切り替えで判断が変わることを見る。verify-m5 とは別の repo にする。
@@ -21,5 +24,18 @@ assignments:
     tenant_id: contoso
     project_id: verify-m6
     source: github
+    github: sim
     repos:
       - contoso/verify-m6-app
+  # M7（単位 A）。本物の公開リポジトリ（nomhiro/proactive-agent-demo）を担当する。GitHub の呼び出しは本物（live）。
+  # 担当者にできる、本文で @メンションしてよい GitHub のログインは、持ち主のアカウントだけ（本物の人に通知が
+  # 届くため）。charter（demo/memory/contoso/demo/charter.md）のメンバーと合わせる。
+  - assignment_id: a-demo-github
+    tenant_id: contoso
+    project_id: demo
+    source: github
+    github: live
+    repos:
+      - nomhiro/proactive-agent-demo
+    allowed_logins:
+      - nomhiro

@@ -12,7 +12,7 @@ import pytest
 
 from fakes import (
     NOW,
-    REPOS,
+    SCOPE,
     FakeGitHub,
     FakeMembers,
     FakeRuns,
@@ -544,7 +544,7 @@ def test_resume_run_opens_the_branch_of_the_suspended_response_only():
         timers=make_timer_harness().service,
         chat=FakeChat(),
         policy=real_policy(),
-        repos=REPOS,
+        github=SCOPE,
     )
     assert agent.branches == [
         ("resp_77", [{"type": "function_call_output", "call_id": "g1", "output": "x"}])

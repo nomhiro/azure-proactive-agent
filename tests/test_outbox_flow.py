@@ -8,7 +8,7 @@ import pytest
 
 from fakes import (
     NOW,
-    REPOS,
+    SCOPE,
     FakePending,
     FakeRuns,
     InMemoryStore,
@@ -277,7 +277,7 @@ def test_member_message_prompt_carries_the_thread_history_and_the_reply_uses_its
         timers=make_timer_harness().service,
         chat=chat,
         policy=real_policy(),
-        repos=REPOS,
+        github=SCOPE,
         clock=lambda: NOW,
     )
 
@@ -306,7 +306,7 @@ def test_thread_history_is_capped_at_twenty_messages():
         timers=make_timer_harness().service,
         chat=chat,
         policy=real_policy(),
-        repos=REPOS,
+        github=SCOPE,
         clock=lambda: NOW,
     )
     prompt = agent.inputs[0]
@@ -324,7 +324,7 @@ def test_source_events_get_no_thread_history():
         timers=make_timer_harness().service,
         chat=chat,
         policy=real_policy(),
-        repos=REPOS,
+        github=SCOPE,
         clock=lambda: NOW,
     )
     assert "chat thread history" not in agent.inputs[0]

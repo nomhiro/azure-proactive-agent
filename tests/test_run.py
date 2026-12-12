@@ -5,7 +5,7 @@ import pytest
 
 from fakes import (
     NOW,
-    REPOS,
+    SCOPE,
     InMemoryStore,
     ScriptedAgent,
     make_event,
@@ -25,7 +25,7 @@ def run_batch(events, store, agent, **kwargs):
     kwargs.setdefault("chat", FakeChat())
     kwargs.setdefault("clock", lambda: NOW)
     kwargs.setdefault("policy", real_policy())
-    kwargs.setdefault("repos", REPOS)
+    kwargs.setdefault("github", SCOPE)
     return run_batch_with(events, store, agent, **kwargs)
 
 
