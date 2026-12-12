@@ -820,7 +820,7 @@ M0 の完了条件は `azd provision` が通ることである（8章）。後�
 | Service Bus | Standard、ローカル認証無効。キュー `inbox`（session あり）、`events`（重複検出あり、窓10分） | 4.1 と 4.3 |
 | Container Registry | Basic、管理者ユーザー無効 | worker 等のイメージ（D7） |
 | Container Apps 環境 | workload profiles（Consumption）、ログは送信先を Azure Monitor にして、診断設定で Log Analytics に送る | worker 等を載せる先（D7） |
-| Foundry | AIServices アカウント（キー認証無効、プロジェクト管理あり）とプロジェクト。モデル `gpt-6-luna`（GlobalStandard、容量10）をデプロイ | D3 と D9 |
+| Foundry | AIServices アカウント（キー認証無効、プロジェクト管理あり）とプロジェクト。モデル `gpt-6-luna`（GlobalStandard、容量10）をデプロイ。容量 10 は往復の多い run に足りず、既定を 300 にした（20.19。Azure への適用は未） | D3 と D9 |
 | Container App（M1） | worker。ingress なし、最小0、最大3、0.25 vCPU、0.5 GiB。KEDA の `azure-servicebus` ルールで inbox の長さを見て起きる（14.3） | D7。手足の実行 |
 | Container App（M4 単位 b） | chat。外部に公開（HTTPS のみ）、最小0、最大2、0.25 vCPU、0.5 GiB、専用の Managed Identity（`id-chat-*`）。Container Apps 組み込みの認証（Entra ID、クライアントシークレットなし）を要求する（17.2）。http のスケールルール（同時 20 リクエスト）で 0 から起きる | チャットアプリ。メンバーの画面と API |
 
@@ -1619,6 +1619,8 @@ M5 では、承認が要るツールの呼び出しを承認待ちにして、�
 | 7 | 却下すると実行されず、エージェントが却下を受けて返事する | `leader` を付けた本人が、3 件目（PR 44）を却下した（00:43:53）。再開した run `c298f34e2b49b783` は 13 秒、`post_message` を呼び、同じスレッドに「承認者に却下されたため、コメントは投稿されていません」が届いた。呼び出しは `rejected`、`github_sim` は 2 件のまま。エージェントはコメントを頼み直さなかった | `16_reject.txt` |
 | 8 | 後片付け | 本人の `members` の行を消し、0 人に戻した。エージェントが作ったフォローアップは 0 件（`cleanup` で取り消したのも 0 件）。周期の仕事は登録していない。dispatcher は 00:49 までに 0 に戻り、worker は最後の run の終わり（00:44:10）の約 6 分後（00:50:01 の確認）に 0 だった。ingest、triage、chat も 0 | `40_cleanup.txt`、`41_replicas_final.txt` |
 
+**追記（M7、20.19）。** 往復は、最初のターンだけ conversation で、その先は `previous_response_id` の鎖にした（20.9 の 1）。conversation で進めた応答から分岐すると、モデルが 400（`No tool call found for function call output`）を返す。往復の途中の `server_error` には、もう 1 つ、モデルのデプロイの TPM の 429 がある。どちらもホストが `server_error` に伏せるので、区別は hosted agent の session のログでする。worker は `server_error` の failed のターンを、待って送り直す（20.19）。
+
 関所のテストは、単体では次のとおり（`tests/test_approvals.py` 35 件、`tests/test_console_approvals.py` 4 件。全体で 410 件が通る）。ロールがある人の承認は 1 回だけ実行する、同じ承認の再送は実行しない、ロールがない人とメンバーでない人は実行せずエージェントも呼ばない、期限切れは拒否する、却下は実行しない、検証に通らない引数は承認カードを作らない、複数の承認待ちを決めるまで再開しない、再開した応答が新しい承認待ちを出せば新しい Suspension になる、コンソールがロールを見ずに `approval_result` を送る。関所の判断を壊した版（拒否の理由を落とす）では、拒否のテストが落ちることを確かめた。
 
 ### 18.5 設計から変えたところ
@@ -2032,7 +2034,7 @@ App を作ってインストールしたあとに、次を順に行う。A2 で�
 | `src/proactive_agent/github_live.py` | 本物の書き込み（`LiveGitHubWriter`）。コメントは、実行の前に既存のコメントを全件探し、`<!-- proactive-agent:call_id=<id> -->` の印があり、かつ作者が書き込み用 App のボット（`<slug>[bot]`）のものがあれば、作らずにその結果を返す。なければ本文の後ろに印を付けて作る。担当者は追加（set-add）で、GitHub が無視したログインがあれば結果に書く。404、410、422 は「失敗した」という結果の文にして、承認の再配信にはしない。ほかの失敗は例外にして再配信に任せる |
 | `src/proactive_agent/tools.py`、`tool_schemas.py` | 読み取りのツール 8 つ（下の表）。入口は A1 の `_live_github_repo`（sim と、担当にない repo は断る）。引数は GitHub に渡す前に検査する |
 | `src/proactive_agent/worker.py` | `build_live_github`。`AZURE_APPS_KEY_VAULT_ENDPOINT` と App の ID が揃うときだけ、2 つの鍵を `kva-` から必要になったときに読む。揃わないと live は使えない（`live_ready` が立たない）。試験用の `WORKER_FAULTS=crash_after_github_comment`（コメントを作った直後、commit の前に `os._exit(137)`。既定は無効） |
-| `src/proactive_agent/run.py` | 往復を応答の鎖にした（20.9 の 1） |
+| `src/proactive_agent/run.py` | 往復を応答の鎖にした（20.9 の 1）。`server_error` の failed のターンは、待って送り直す（20.19） |
 | `src/proactive_agent/gateway.py` | workflow_run の要約に `run_id` と `head_sha` を足した（20.9 の 2） |
 | `config/assignments.yaml`、`config/schedules.yaml` | `a-demo-github`（`github: live`、`nomhiro/proactive-agent-demo`、`allowed_logins: [nomhiro]`）。`demo` の朝の brief（平日 9:00、Asia/Tokyo） |
 | `scripts/github_app.py` | `deliveries`（GitHub が送った webhook の配信の一覧。ID、event、HTTP の結果）と `redeliver`（再送） |
@@ -2053,7 +2055,7 @@ Dependabot の警告の読み取りは作っていない（20.11）。
 
 実機で動かすまで、テストでは見つからなかったものが 3 つある。どれも直して、直したあとの実機で確かめた。
 
-1. **承認のあとの再開が、2 ターン目以降の応答からだと毎回失敗した。** 読み取りのツールを挟んで承認待ちになった run（往復 5 回）は、承認後に `previous_response_id` で分岐して再開するが、Foundry が `server_error` の `failed` を返した。承認の再実行は配信の上限（8 回）まで続いた。最初の応答が承認待ちの run は動くので、M5（18.4）では見つからなかった。原因は、往復を conversation で進めていたこと。試作で、conversation で進めた深さ 4 のターンから分岐すると失敗し（`server_error`）、往復も `previous_response_id` の鎖にすると成功することを確かめた。同じ応答を後から取得すると 403（`session_not_accessible`）になるので、再開できない応答は取り戻せない。往復を鎖にした（`run.py` の `_chain_to`）。**直す前に作った承認待ち（`susp-f86ad992fa47ea70`）は再開できないまま残り、期限は 12-15。** 18.4 の「conversation に渡すのは最初のターンだけ」が新しい決まりである。
+1. **承認のあとの再開が、2 ターン目以降の応答からだと毎回失敗した。** 読み取りのツールを挟んで承認待ちになった run（往復 5 回）は、承認後に `previous_response_id` で分岐して再開するが、Foundry が `server_error` の `failed` を返した。承認の再実行は配信の上限（8 回）まで続いた。最初の応答が承認待ちの run は動くので、M5（18.4）では見つからなかった。原因は、往復を conversation で進めていたこと。試作で、conversation で進めた深さ 4 のターンから分岐すると失敗し（`server_error`）、往復も `previous_response_id` の鎖にすると成功することを確かめた。同じ応答を後から取得すると 403（`session_not_accessible`）になるので、再開できない応答は取り戻せない。失敗の中身は、モデルの 400（`No tool call found for function call output with call_id ...`）で、ホストが `server_error` に伏せていた（20.19 で、hosted agent のログと Azure Monitor の `ModelRequests` の 400 で確かめた）。往復を鎖にした（`run.py` の `_chain_to`）。**直す前に作った承認待ち（`susp-f86ad992fa47ea70`）は再開できないまま残り、期限は 12-15。** 18.4 の「conversation に渡すのは最初のターンだけ」が新しい決まりである。
 2. **CI 失敗の wake のイベントの要約に、run の ID がなかった。** エージェントは run の ID を知らずに読み取りを呼んだ。要約に `run_id` と `head_sha` を足した。
 3. **run の ID（11 桁）が、Issue 番号の上限（10 億）で弾かれた。** 2 の直後も同じ失敗が続いて分かった。`run_id` だけ、別の上限（2 の 53 乗）にした。
 
@@ -2167,7 +2169,7 @@ Dependabot の警告の読み取りは作っていない（20.11）。
 | c | `github_list_pulls` と `github_get_pull` で、レビュー待ちが 30 分を超えたと分かるか | **分かる。ただし 2 通りで、精度が違う。** `github_list_pulls` は、`created_at` と `requested_reviewers`（誰が待たれているか）を返すが、依頼の時刻は返さない。`github_get_pull` は `review_events`（`review_requested`、時刻、依頼者）と `reviews` を返す。読み取り用 App で PR #4 に実行して、`review_requested` が `2026-12-12T21:19:01Z`、`reviews` が空と返ることを確かめた。**時間線のツールは作らない。** 一覧の `created_at` だけだと、作成の後に依頼した PR の待ち時間を長く見積もる。PR ごとに `github_get_pull` を呼ぶと、brief の往復が PR の数だけ増える（上限 8、`DEFAULT_MAX_ROUND_TRIPS`）。デモは 1 件なので足りる。レビュー待ちの PR が何件もあるプロジェクトでは、足りなくなりうる |
 | d | seed | `seed-brief` を実行（21:18:30 から 21:19:07）。マージ済み PR #3（作者とマージした人は `nomhiro`、main の CI は成功）、ボットの PR #4（レビュー待ち、`seed/brief-stale-review`）、マイルストーン #1「v0.2」（期限 2026-12-15）、その中の open の Issue #5（担当 `nomhiro`）、担当者のいない P0 の Issue #6。もう一度実行して何も増えないこと（冪等）を確かめた |
 | e | seed で起きた webhook | 配信 30 件のうち 28 件が 202、500 が 2 件（Ingest のコールドスタート、21:18:34 の `push` と 21:18:38 の `workflow_run.in_progress`。どちらも捨てる種類で、この 2 件の欠落は brief に影響しない）。PR #3 の作成とマージは record。PR #4 の作成、レビュー依頼、CI はすべて `ignore-bot-sender-type`（20.15）。Issue #5 の 7 件はモデルが record（確率 0.49 から 0.71。0.49 はしきい値 0.6 に届かず record）。Issue #6 の `status_changed` はモデルが ignore を選んだが確率 0.39 で record。Issue #6 は `issue-p0-opened` と `issue-p0-labeled` の 2 件が wake |
-| f | 週末の wake（ノイズ） | 2 件の wake は 1 つの run（`28ae117e2241ac52`）にまとまった。**1 回目（21:19:44）と 2 回目（21:21:08）は、エージェントの応答が `server_error`（`An internal server error occurred.`）で失敗し、abandon して再配信に任せた。3 回目（21:22:20 から 21:23:12）で完了した（往復 3 回）。** 原因は調べていない（20.17）。読んだのは Issue #6 と最近のコミットで、投稿はしなかった（日本時間の日曜 6 時台は連絡してよい時間の外）。最終の文は「連絡可能時間外なので投稿や割り当て依頼は行わず、平日 9 時に再確認する既存のフォローアップを確認した」。2 回目の途中で follow-up `fu-4481bf09bf93`（月曜 00:00Z）を作っていて、3 回目はそれを見つけて作り直さなかった |
+| f | 週末の wake（ノイズ） | 2 件の wake は 1 つの run（`28ae117e2241ac52`）にまとまった。**5 回のうち 4 回（21:19:44、21:20:32、21:21:08、21:21:38 に始めた回）は、エージェントの応答が `server_error`（`An internal server error occurred.`）で失敗し、abandon して再配信に任せた。5 回目（21:22:20 から 21:23:12）で完了した（往復 3 回）。** 原因はモデルのデプロイの TPM の 429 と推定した（20.19）。読んだのは Issue #6 と最近のコミットで、投稿はしなかった（日本時間の日曜 6 時台は連絡してよい時間の外）。最終の文は「連絡可能時間外なので投稿や割り当て依頼は行わず、平日 9 時に再確認する既存のフォローアップを確認した」。2 回目の途中で follow-up `fu-4481bf09bf93`（月曜 00:00Z）を作っていて、3 回目はそれを見つけて作り直さなかった |
 | g | 予約が変わっていない | `checkout-demo/sched-morning-brief` は、B1 の前後で `armed_due=2026-12-14 00:00:00+00:00`、token `f5ace2be851d895b`、seq 13 で同じ。`demo/sched-morning-brief` は同じ時刻で、token `ed19e05039b237d5`、seq 88 で同じ。Service Bus の予約の一覧にも、両方の `sched-morning-brief:<token>` が 00:00:00 UTC である。**ただし、週末の wake が `demo` に follow-up `fu-4481bf09bf93`（token `977904d76c19e342`、seq 113）を 00:00Z に足した。** 月曜 00:00Z に、`demo` の brief と、P0 #6 の follow-up が同時に届く |
 | h | 脆弱性の警告の有効化 | `PUT /repos/{owner}/{repo}/vulnerability-alerts` が 204（それまでは 404）。`automated-security-fixes` は有効にしていない（有効化の前後で `enabled: false`）。警告は 0 件。有効にしたら、依存グラフの更新の run（`Graph Update: pip in /.`、event は `dynamic`、main）が走った。送信者がボットなので `ignore-bot-sender-type` で捨てられた。`scripts/demo_scenarios.py status` の「main の最新の CI」は、この run を拾わないよう `ci.yml` だけを見る |
 | i | テスト | `pytest` 738 件（A2 の 708 件から 30 件増えた）、ruff の check と format が通る。テストを壊して、落ちることを確かめた（コミットの作者の noreply、レビュー依頼の重複、security update の検査） |
@@ -2179,7 +2181,7 @@ Dependabot の警告の読み取りは作っていない（20.11）。
 - **`triage` をデプロイしていない。** Dependabot の警告の要約の新しい項目は、デプロイするまで本番に入らない。デプロイの前に、このコミットを持つ場所で `azd deploy triage` を実行する（`azd provision` は要らない）。デプロイしたら、`checkout-demo` と `demo` の `sched-morning-brief` の予約が、`armed_due=2026-12-14 00:00:00+00:00`、token、seq のままであることを確かめる（B1 の前の値は 20.16 の g）。
 - **webhook の `dependabot_alert` の本物の payload の形。** REST のスキーマに沿って書いた。`alert.security_advisory.severity`（組織の必須ルールが使っている）も、本物の配信では確かめていない。B2 で警告が出たら、`github_app.py deliveries` で配信を見て、要約に依存と修正版が入ることを確かめる。
 - **`requirements.txt` で本物の警告が立つか、立つまでの時間。** 依存グラフの対応する pip のファイルは `requirements.txt` と `pipfile.lock`（ほかに `pipfile`、`setup.py`）で、静的な推移的依存は対象外（20.18）。警告が立つまでの時間の記述はない。`certifi==2026.9.1` に当たる critical の助言は GitHub Advisory DB にある（1 件）が、リポジトリの警告になるかは、実行するまで分からない。
-- **週末の run の `server_error`（20.16 の f）。** 3 回のうち 2 回が失敗した。20.9 の 1 と同じ文言だが、あのときは conversation から分岐する形が原因だった。今回は往復を応答の鎖にした後で、深さ 3 の再試行でも起きた。原因は調べていない。再配信で完了したが、月曜 00:00Z の brief で起きると、遅れる。配信の上限（8 回）を超えると dead-letter になる。
+- **週末の run の `server_error`（20.16 の f）。** 調べて直した（20.19）。原因はモデルのデプロイの容量（10）で、容量を上げる変更は Azure にはまだ適用していない。
 - **月曜 00:00Z に `demo` で 2 つのイベントが同時に届くこと。** brief と P0 #6 の follow-up を、1 つの run にまとめて処理するか、別々か。見られない。
 - **brief が PR #4 を見つけるか。** PR #4 はボットが作ったので、イベントは pending にない。`github_list_pulls` を呼び、`github_get_pull` で依頼の時刻を見るかは、エージェント次第。月曜の結果で分かる。
 - **12.3 の「10 分以内に続いたら 1 件にまとめる」。** 未決（20.15）。
@@ -2196,6 +2198,77 @@ Dependabot の警告の読み取りは作っていない（20.11）。
 | 依存グラフの pip の対応。推奨は `requirements.txt` と `pipfile.lock`、ほかに `pipfile` と `setup.py`。静的な推移的依存は非対応 | [Dependency graph supported package ecosystems](https://docs.github.com/en/code-security/reference/supply-chain-security/dependency-graph-supported-package-ecosystems) | 済。Dependabot の警告の対応の記述はない。依存グラフが更新される時間の記述もない |
 | 助言 DB の一覧は `ecosystem`、`severity`、`affects`（`package@version`）、`type`（既定は reviewed）で絞れる | [REST: Global security advisories](https://docs.github.com/en/rest/security-advisories/global-advisories) | 済。実機で、`certifi@2026.9.1` と `severity=critical` に 1 件（GHSA-6q48-6c7w-9gw2）、`python-jose@3.5.0` に critical が 1 件（GHSA-3qf3-8w2g-rqmx、修正版なし） |
 | 依存グラフの更新が、`dynamic` の workflow の run として main に出ること | Learn にも GitHub のドキュメントにも読んでいない。20.16 の h の実測だけ | 実測 |
+
+### 20.19 往復の途中の `server_error`（モデルのデプロイの TPM）
+
+**症状。** 1056538（往復を応答の鎖にした変更）のあと、往復の多い run が途中で `status=failed`、`{'code': 'server_error', 'message': 'An internal server error occurred.'}` を受け、worker が abandon して run を最初からやり直した。最悪は `28ae117e2241ac52`（20.16 の f）で、5 回のうち 4 回が失敗した（21:20:19、21:20:55、21:21:25、21:22:07。読んだツールの数は 6、3、2、4）。
+
+**原因。** モデルのデプロイ `gpt-6-luna` の容量が 10（毎分 1 万トークン、毎分 10 リクエスト）で、往復の多い run の入力トークンがそれを超えた。hosted agent はモデルを stream で呼ぶので、429 は `HTTP 200` の stream の中に来る。Agent Framework は `ChatClientException` にし、ホストは中身を伏せて `server_error` を返す。SDK の再試行（429 の HTTP 応答だけが対象）は効かない。
+
+根拠は次のとおり。日時は 2026-12-12（UTC）。証拠と試作のスクリプト（`probe_designs.py`）は、実行した場所の `m7-evidence`（`srverr-` から始まる名前）に保存した。このリポジトリには入れていない。
+
+| # | 確かめたこと | 結果 |
+|---|---|---|
+| 1 | 失敗した応答のコンテナーのログ | 試作で同じ `server_error` を出し、その session の logstream（`GET .../agents/{name}/sessions/{id}:logstream`）を読んだ。`POST .../openai/v1/responses "HTTP/1.1 200 OK"` の直後に `Hosted Responses failure (phase=agent execution, ..., error_type=ChatClientException)`、中身は `Model deployment rate limit exceeded. Your requests to gpt-6-luna ... have exceeded token rate limit`。私たちの `agent/main.py` の例外ではない |
+| 2 | 1 ターンごとの入力トークン | どのつなぎ方でも同じ。3,954、6,723、9,059、11,396 と、1 往復ごとに約 2,300 増える（偽の出力 5,000 文字の場合）。履歴は毎ターン全部送り直すので（ホストの `history_source="agent_server"`）、1 run の合計はターン数の 2 乗で増える |
+| 3 | デプロイの上限 | `az cognitiveservices account deployment list` で `capacity=10`、`rateLimits` は `token` 10,000、`request` 10（どちらも 60 秒） |
+| 4 | 本番の負荷 | Azure Monitor の `InputTokens` は、往復の多い run の 1 分で 19,000 から 33,000（20:12 に 27,612、20:37 に 31,646、21:21 に 30,191）。上限の 2 倍から 3 倍 |
+| 5 | 本番の失敗（`28ae117e`） | 21:20 から 21:23 の `InputTokens` は 21,588、30,191、19,518、20,846。その session のログは取れなかった（run の終わりに session を止めており、conversation の取得も 404）。**本番の 4 回が 429 だったことは推定。** 同じ形の試作では、失敗はすべて 429 だった |
+| 6 | A2 から起きた理由 | A2 で GitHub の読み取りのツール（出力は最大 14,000 文字）を足し、1 run の往復と履歴が大きくなった。鎖にした変更とは関係しない（下の試作） |
+
+**同じ文言の別の原因。** 20.9 の 1 の失敗（conversation で進めた応答から分岐する再開）も `server_error` だが、中身はモデルの 400（`No tool call found for function call output with call_id ...`）で、決まって起きる。Azure Monitor の `ModelRequests` でも、A2 の再開の時刻（20:14 から 20:16、20:25 から 20:28）にだけ 400 が 21 件ある。試作でも 2 回とも同じ 400 だった。
+
+**試作（`probe_designs.py`）。** worker のツールは実行せず、偽の出力を返して hosted agent だけを呼ぶ。指示は 7 段の読み取り（1 段目は 3 つの並列呼び出し）。4 ターン目の応答を覚え、run の session を止めて 70 秒おいてから、そこから分岐して最後まで進める（深いターンからの承認の再開と同じ形）。run の間も 70 秒空け、つなぎ方を 1 つずつ交互に流した。原因は、失敗した応答の ID の行だけから決めた。
+
+| つなぎ方 | N（有効な run） | 本体の失敗 | 本体の失敗の原因 | 深いターンからの分岐 |
+|---|---|---|---|---|
+| (a) 全ターン conversation（A2 より前） | 2 | 2（5 ターン目） | 429 が 2 | 2 回とも失敗。**モデルの 400**（決まって起きる） |
+| (b) 最初だけ conversation、あとは鎖（今の実装） | 1 | 1（5 ターン目） | 429 | 失敗 1。429（失敗の 13 秒後に分岐した、冷ましていない 1 回） |
+| (c) conversation なしの鎖 | 1 | 1（5 ターン目） | 429 | 5、6 ターン目は通り、7 ターン目で 429 |
+| (c') 鎖に `agent_session_id` を付ける | 1 | 1（5 ターン目） | 429 | 5、6 ターン目は通り、7 ターン目で 429 |
+
+(b) にはほかに 1 回あるが、モデルが 2 ターンで止めたので数えていない。(c) も `agent_session_id` なしで同じ session に留まった（応答の ID が session を指す）ので、(c') は要らない。**本体の失敗は、つなぎ方によらずすべて 429 で、入力トークンの曲線も同じ。分岐で決まって失敗するのは (a) だけ。** よって A2 の鎖は正しく、戻さない。上限に当たらない負荷でつなぎ方を比べる試作（間隔をあけた多数回）は、容量を上げたあとに流す（20.20）。
+
+**直し方。**
+
+1. **容量を上げる（根本）。** `infra/main.bicep` の `modelCapacity` の既定を 10 から 300 にした。根拠は次の計算。1 回の要求は、固定の部分（指示、ツールの定義、charter、index、保留イベント）が約 7,000 トークン、GitHub の読み取りの出力 1 件が最大 14,000 文字（試作の比で約 6,400 トークン）。往復 8 回で毎回最大の出力を 1 件足す最悪の run は、9 回の要求が 7,000 から 58,000 トークンに増え、合計は約 29 万トークン。これは 1 分の上限に 1 つ収まる。実測の重い run（毎分 3 万 3,000）なら、9 つ重なっても収まる。00:00Z には `checkout-demo` と `demo` の brief が重なり、Triage も同じデプロイを呼ぶ。GlobalStandard は使った分だけの課金で、容量そのものに費用はかからない。Japan East の `gpt-6-luna` の GlobalStandard の枠は、2,500 のうち 1,260 を使用中（2026-12-12 に `az cognitiveservices usage list` で確認）なので、290 を足しても収まる。**Azure にはまだ適用していない**（worker と hosted agent 以外の変更なので、利用者の確認を待つ）。適用はこのデプロイだけを変える。
+2. **同じターンを送り直す（`run.py` の `_TurnRetry`）。** 429 は、容量を上げても混んだときに起きうる一時的な状態で、Learn も待って送り直すことを勧めている。worker は、応答が `failed` で `code=server_error` のとき、30 秒、60 秒待って同じターンを送り直す。往復の途中と承認の再開は、同じ応答から同じ出力を送る（ツールは実行済みなので、二度は実行しない。失敗した応答は使われない枝になるだけ）。最初のターンは、conversation を作り直して送る。1 つの run で待つ合計は 300 秒まで（worker のロックの更新 900 秒の内側）。尽きたら、これまでどおり abandon して再配信に任せる。ホストは中身を伏せるので、決まって起きる 400 も送り直してしまうが、待つのは最大 90 秒で、結果は変わらない。
+
+**直したあと（容量 10 のまま、2 を worker にデプロイ）。** 22:03 から 22:24 に、`demo` への依頼（`verify_demo ask`、GitHub の読み取りが多い）4 回と、`verify-m5` の依頼と承認を流した。最初の依頼と `verify-m5` の依頼は同時に送った（2 つのプロジェクトの run が重なる）。
+
+| run | 中身 | 往復 | 送り直し | 結果 |
+|---|---|---|---|---|
+| `7c675dd747149537` | `demo` の依頼 1（GitHub の読み取り 7 回） | 5 | 0 | 承認待ち（担当者の設定。あとで却下） |
+| `507930c639131cb1` | `verify-m5` の依頼（依頼 1 と同時） | 4 | 2 | 完了 |
+| `4661212fa9fd3eac` | `verify-m5` の依頼（3 つ読んでからコメント） | 4 | 0 | 承認待ち（4 往復目の応答） |
+| `ed7a56e1f119b805` | 上の承認の再開（深さ 4 の応答から） | 1 | 0 | 完了。`verify_m5 approve --expect executed` の確認はすべて OK |
+| `55e76d2b61063564` | `demo` の依頼 2 | 6 | 3 | 完了 |
+| `3c1dbcef0851a640` | `demo` の依頼 3 | 7 | 5（最初のターン 1 を含む） | 承認待ち（あとで却下） |
+| `1e1af258b940d03f` | `demo` の依頼 4 | 7 | 4 | 完了 |
+| `3c6248de48bad58b` | `7c675dd7` の却下の再開（深さ 5 の応答から） | 1 | 1 | 完了 |
+| `dad98eda7fae8383` | `3c1dbcef` の却下の再開（深さ 7 の応答から） | 1 | 2 | 完了 |
+| `67648ddcf78ce175` | 後片付け（依頼 4 が作った follow-up を取り消す） | 2 | 0 | 完了 |
+
+**run 10 個で、abandon して run ごとやり直したものは 0。** 失敗した応答は 17 個あり、すべて送り直しで通った。1 run で待った合計は最大 180 秒（`3c1dbcef`）。直す前の本番（1056538 のあと、容量 10）は、run 6 個の 10 回の試行のうち 4 回（40%）が `server_error` で abandon した（`bdc91b3e` の 1 回目は worker の revision の切り替えで止まったもので、数えていない）。重い run の長さは、直す前の 1 分弱から、3 分から 5 分になった。
+
+**残ること。** 容量 10 のままだと、重い run は送り直しを繰り返して 3 分から 5 分かかる（直す前は 1 分弱）。00:00Z の brief は 2 つのプロジェクトで重なるので、容量を上げるまでは、待つ合計の上限（300 秒）に届いて run ごとやり直す場合がある。
+
+### 20.20 20.19 で確かめていないこと
+
+- **容量を上げたあとの失敗率。** 容量を変えていないので測っていない。上げたら、同じ試作（`probe_designs.py`）と依頼で測り直す。
+- **上限に当たらない負荷での、つなぎ方の比較。** (a) から (c) の本体は、すべて 429 で止まった。429 のほかに鎖に固有の失敗がないかは、容量を上げたあとに多数回で確かめる。
+- **本番の `28ae117e` の 4 回が 429 だったこと。** session のログが残っておらず、推定（20.19 の表の 5）。
+- **hosted agent のログを Application Insights に送ること。** ホストのログに `appinsights_configured=False`。今回は session の logstream で読めたが、止めた session のログは後から読めない。
+
+### 20.21 20.19 の出典
+
+| 確かめたこと | 出典 | 済 / 抜粋 |
+|---|---|---|
+| 429 の種類と対処。デプロイの TPM を超えたときは、TPM を増やすか枠を割り振り直す。`retry-after-ms` か指数的な待ちで送り直す。SDK の再試行は既定 2 回 | [Manage Azure OpenAI in Microsoft Foundry Models quota](https://learn.microsoft.com/azure/foundry/openai/how-to/quota) | 済（2026-12-12 に読んだ）。「Types of 429 errors」と「Rate limit best practices」 |
+| 容量 1 は毎分 1,000 トークン。RPM は TPM に比例し、比はモデルによる | [Azure OpenAI 429: token and request rate limits explained](https://learn.microsoft.com/microsoft-cloud/dev/dev-proxy/concepts/azure-openai-429-token-rate-limit)、[クォータと制限](https://learn.microsoft.com/azure/foundry/openai/quotas-limits) | 済。`gpt-6-luna` の比（容量 10 で 10 RPM）は `deployment list` の実測 |
+| Responses のつなぎ方は `previous_response_id` か `conversation`。`previous_response_id` の鎖は、`agent_session_id` を付けないと新しい sandbox に着きうる | [Manage hosted agent sessions](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-sessions) | 済。実測では、鎖は `agent_session_id` なしでも同じ session に留まった |
+| hosted agent の session のログは `GET .../agents/{name}/sessions/{session_id}:logstream`（SSE）で読める | [Manage hosted agents（ログ）](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-agent#view-logs-and-monitor)、[Monitor hosted agent logs](https://learn.microsoft.com/azure/foundry/agents/how-to/monitor-hosted-agent-logs) | 済。実測で読めた |
+| conversation で進めた応答からの分岐が 400 になること、ホストが例外を `server_error` に伏せること、429 が stream の中に来ること | Learn に記述なし | 実測（試作のログ）。ホストのコードは `agent_framework_foundry_hosting` 1.0.0b261208 の `_PUBLIC_STREAM_FAILURE_MESSAGE` |
 
 ## 参考
 
