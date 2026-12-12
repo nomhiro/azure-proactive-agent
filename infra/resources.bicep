@@ -31,6 +31,7 @@ var abbrs = {
   applicationInsights: 'appi-'
   managedIdentity: 'id-'
   keyVault: 'kv-'
+  keyVaultApps: 'kva-'
   storageAccount: 'st'
   cosmosAccount: 'cosmos-'
   serviceBus: 'sb-'
@@ -51,6 +52,7 @@ var triageIdentityName = '${abbrs.managedIdentity}triage-${resourceToken}'
 var dispatcherIdentityName = '${abbrs.managedIdentity}dispatcher-${resourceToken}'
 var chatIdentityName = '${abbrs.managedIdentity}chat-${resourceToken}'
 var keyVaultName = '${abbrs.keyVault}${resourceToken}'
+var appsKeyVaultName = '${abbrs.keyVaultApps}${resourceToken}'
 var storageAccountName = '${abbrs.storageAccount}${resourceToken}'
 var cosmosAccountName = '${abbrs.cosmosAccount}${resourceToken}'
 var serviceBusNamespaceName = '${abbrs.serviceBus}${resourceToken}'
@@ -194,7 +196,11 @@ module chatIdentity 'br/public:avm/res/managed-identity/user-assigned-identity:0
   }
 }
 
-// Key Vault（外部 SaaS の秘密情報）。ソフト削除は AVM の既定のまま。
+// Key Vault は2つに分ける（docs/design.md 13章、20章）。Microsoft Learn は「アプリごと、環境ごとに1つの vault を
+// 作り、vault のスコープでロールを付ける」ことを勧め、secret 単位のロール割り当ては勧めていない。
+// 1つ目の vault（kv-）は Ingest の webhook の署名の鍵だけを置く。読めるのは Ingest（Secrets User）と、
+// 書く人（azd を実行した人。Secrets Officer）。worker とほかのアプリには付けない。
+// ソフト削除は AVM の既定のまま。
 // パージ保護は無効にする。有効にすると後から無効にできず、azd down のあと保存期間が過ぎるまで同じ環境名で作り直せない。
 // 本番で使うときは true にする（docs/design.md 13章）。
 module keyVault 'br/public:avm/res/key-vault/vault:0.15.0' = {
@@ -212,10 +218,34 @@ module keyVault 'br/public:avm/res/key-vault/vault:0.15.0' = {
     enableVaultForDiskEncryption: false
     // M0 はネットワーク分離をしない。Entra ID の認証と RBAC で守る。
     publicNetworkAccess: 'Enabled'
-    // Ingest は webhook の署名の鍵を読む。鍵を書く（scripts/set_webhook_secret.py）のは azd を実行した人。
+    // Ingest は webhook の署名の鍵を読む。鍵を書く（scripts/set_webhook_secret.py、github_app.py convert）のは
+    // azd を実行した人。M7 より前は worker にも vault 全体の Secrets User を付けていたが、worker は
+    // この vault を読まないので外した。
     roleAssignments: concat(
-      assignRole(dataPlanePrincipals, 'Key Vault Secrets User'),
       assignRole([ingestPrincipal], 'Key Vault Secrets User'),
+      assignRole(developerPrincipals, 'Key Vault Secrets Officer')
+    )
+  }
+}
+
+// 2つ目の vault（kva-、M7）。GitHub App の秘密鍵（github-read-app-key、github-write-app-key）だけを置く。
+// 読めるのは worker（Secrets User）と、書く人（Secrets Officer）だけ。Ingest、Triage、Dispatcher、チャットの ID には
+// 付けない。公開のチャットアプリや webhook の入口が乗っ取られても、App の鍵には届かない。
+module appsKeyVault 'br/public:avm/res/key-vault/vault:0.15.0' = {
+  name: 'key-vault-apps'
+  params: {
+    name: appsKeyVaultName
+    location: location
+    tags: tags
+    sku: 'standard'
+    enableRbacAuthorization: true
+    enablePurgeProtection: false
+    enableVaultForDeployment: false
+    enableVaultForTemplateDeployment: false
+    enableVaultForDiskEncryption: false
+    publicNetworkAccess: 'Enabled'
+    roleAssignments: concat(
+      assignRole([workerPrincipal], 'Key Vault Secrets User'),
       assignRole(developerPrincipals, 'Key Vault Secrets Officer')
     )
   }
@@ -588,6 +618,8 @@ module workerApp 'br/public:avm/res/app/container-app:0.23.1' = {
           // run の記録（runs）と Timers（timers）、brief が読む保留イベント（pending）
           { name: 'AZURE_COSMOS_ENDPOINT', value: cosmos.outputs.endpoint }
           { name: 'AZURE_COSMOS_DATABASE_NAME', value: cosmosDatabaseName }
+          // GitHub App の秘密鍵の vault（M7）。worker だけが読める
+          { name: 'AZURE_APPS_KEY_VAULT_ENDPOINT', value: appsKeyVault.outputs.uri }
         ]
       }
     ]
@@ -923,6 +955,8 @@ output logAnalyticsWorkspaceName string = logAnalytics.outputs.name
 output applicationInsightsName string = applicationInsights.outputs.name
 output keyVaultName string = keyVault.outputs.name
 output keyVaultEndpoint string = keyVault.outputs.uri
+output appsKeyVaultName string = appsKeyVault.outputs.name
+output appsKeyVaultEndpoint string = appsKeyVault.outputs.uri
 output storageAccountName string = storage.outputs.name
 output storageBlobEndpoint string = storage.outputs.primaryBlobEndpoint
 output memoryContainerName string = memoryContainerName
