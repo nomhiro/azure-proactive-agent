@@ -26,12 +26,15 @@ class ToolCall:
 class Final:
     text: str
     session_id: str | None
+    response_id: str | None = None
 
 
 @dataclass(frozen=True)
 class NeedsTools:
     calls: tuple[ToolCall, ...]
     session_id: str | None
+    # この応答の ID。承認待ちで止めた run は、ここから枝分かれして続ける（previous_response_id）
+    response_id: str | None = None
 
 
 AgentTurn = Final | NeedsTools
@@ -52,10 +55,11 @@ def parse_turn(response: dict[str, Any]) -> AgentTurn:
     if status != "completed":
         raise AgentResponseError(f"応答の status が {status!r}: {response.get('error')!r}")
     session_id = response.get("agent_session_id")
+    response_id = response.get("id")
     output = response.get("output") or []
     calls = pending_calls(output)
     if calls:
-        return NeedsTools(calls, session_id)
+        return NeedsTools(calls, session_id, response_id)
     text = "".join(
         part.get("text", "")
         for item in output
@@ -63,4 +67,4 @@ def parse_turn(response: dict[str, Any]) -> AgentTurn:
         for part in item.get("content") or []
         if part.get("type") == "output_text"
     )
-    return Final(text, session_id)
+    return Final(text, session_id, response_id)

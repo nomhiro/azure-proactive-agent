@@ -5,6 +5,9 @@ import pytest
 
 from fakes import (
     NOW,
+    REPOS,
+    FakeGitHub,
+    FakeMembers,
     FakePending,
     FakeRuns,
     InMemoryStore,
@@ -12,6 +15,7 @@ from fakes import (
     TimerHarness,
     make_event,
     make_timer_harness,
+    real_policy,
 )
 from fakes_outbox import FakeChat, FakeDispatchQueue, FakeMessage, FakeOutbox, FakeReceiver
 from proactive_agent import worker
@@ -58,6 +62,8 @@ def make_deps(
     outbox: FakeOutbox | None = None,
     dispatch: FakeDispatchQueue | None = None,
     chat: FakeChat | None = None,
+    members: FakeMembers | None = None,
+    github: FakeGitHub | None = None,
 ) -> WorkerDeps:
     return WorkerDeps(
         store=InMemoryStore(),
@@ -69,6 +75,10 @@ def make_deps(
         outbox=outbox or FakeOutbox(),
         dispatch=dispatch or FakeDispatchQueue(),
         chat=chat or FakeChat(),
+        policy=real_policy(),
+        members=members or FakeMembers(),
+        github=github or FakeGitHub(),
+        repos={"demo": REPOS},
         clock=lambda: NOW,
     )
 

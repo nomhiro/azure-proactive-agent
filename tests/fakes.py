@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from proactive_agent.approvals import ApprovalPolicy, Member, load_approvals
 from proactive_agent.console.samples import BY_KEY
 from proactive_agent.events import InboxEvent
 from proactive_agent.gateway import GatewayEvent
@@ -14,6 +15,7 @@ from proactive_agent.registry import Config, load_config
 from proactive_agent.store import RunRecord
 from proactive_agent.timer_service import TimerService
 from proactive_agent.timers import Timer, TimerConflict, TimerKind
+from proactive_agent.tools import GATED_TOOLS
 from proactive_agent.triage import (
     Decision,
     ModelVerdict,
@@ -47,6 +49,7 @@ class ScriptedAgent:
     def __init__(self, turns: list[AgentTurn]) -> None:
         self._turns = list(turns)
         self.inputs: list[str | list[dict[str, str]]] = []
+        self.branches: list[tuple[str, list[dict[str, str]]]] = []  # 中断した応答からの再開
         self.stopped: list[str] = []
 
     def start_conversation(self) -> str:
@@ -57,8 +60,54 @@ class ScriptedAgent:
         self.inputs.append(input)
         return self._turns.pop(0)
 
+    def respond_after(self, previous_response_id: str, input: list[dict[str, str]]) -> AgentTurn:
+        self.branches.append((previous_response_id, input))
+        return self._turns.pop(0)
+
     def stop_session(self, session_id: str) -> None:
         self.stopped.append(session_id)
+
+
+# ---- M5: 承認の流れの偽物 ----
+
+REPOS = frozenset({"contoso/demo-app"})  # テストのプロジェクト demo の担当の repo
+
+
+def real_policy() -> ApprovalPolicy:
+    """config/approvals.yaml の本物。書き間違いもテストで見つかるようにする。"""
+    return load_approvals(REPO_ROOT / "config", GATED_TOOLS)
+
+
+class FakeMembers:
+    def __init__(self) -> None:
+        self.rows: dict[tuple[str, str], Member] = {}
+
+    def put(self, project_id: str, member_id: str, *roles: str) -> None:
+        self.rows[(project_id, member_id)] = Member(
+            id=member_id, project_id=project_id, name=member_id, roles=list(roles), updated_at=NOW
+        )
+
+    def get(self, project_id: str, member_id: str) -> Member | None:
+        return self.rows.get((project_id, member_id))
+
+
+class FakeGitHub:
+    """模擬の GitHub。call_id で「なければ作る」ので、同じ call_id の実行は1回だけ書く。"""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, dict] = {}
+        self.calls: list[str] = []  # 実行の呼び出し（2回目以降を含む）
+        self.fail_next = False
+
+    def execute(self, call_id: str, tool: str, arguments: dict) -> str:
+        self.calls.append(call_id)
+        if self.fail_next:
+            self.fail_next = False
+            raise RuntimeError("GitHub に届かない")
+        row = self.rows.setdefault(
+            call_id, {"tool": tool, "arguments": arguments, "output": f"Done: {tool} {call_id}"}
+        )
+        return row["output"]
 
 
 def make_event(event_id: str, *, project_id: str = "demo", text: str | None = None) -> InboxEvent:

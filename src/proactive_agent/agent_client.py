@@ -52,6 +52,18 @@ class HostedAgentClient:
         )
         return parse_turn(body)
 
+    def respond_after(self, previous_response_id: str, input: list[dict[str, str]]) -> AgentTurn:
+        """前の応答から枝分かれして続ける。会話（conversation）には渡さない。
+
+        承認待ちで止めた run の再開に使う。同じ応答から何度でも枝分かれできる（やり直しが安全）。
+        conversation と previous_response_id を同時に渡すと 400 になる（M5 の試作、18章）。
+        """
+        body = self._post(
+            f"{self._agent_url}/protocols/openai/responses",
+            {"previous_response_id": previous_response_id, "stream": False, "input": input},
+        )
+        return parse_turn(body)
+
     def stop_session(self, session_id: str) -> None:
         self._post(f"{self._agent_url}/sessions/{session_id}:stop", None)
 

@@ -8,6 +8,8 @@
 | timers | /project_id | worker（フォローアップ、起きた回の記録）、`timers sync`（schedule） |
 | outbox | /project_id | worker（行と受領証）、dispatcher（配信の状態）。outbox.py |
 | chat | /project_id | dispatcher のチャットアダプター、チャットアプリ。chat.py |
+| members | /project_id | 管理者の script（scripts/members.py）。worker が承認の関所で読む |
+| github_sim | /repo | worker（承認した GitHub への書き込みの模擬。M5）。github_sim.py |
 
 認証は Entra ID のみ（ローカル認証は無効）。
 """
@@ -30,6 +32,8 @@ from pydantic import BaseModel, ConfigDict
 
 from proactive_agent.chat import CHAT, CosmosChatStore
 from proactive_agent.config import CosmosSettings
+from proactive_agent.github_sim import GITHUB_SIM, CosmosSimulatedGitHub
+from proactive_agent.members import MEMBERS, CosmosMemberStore
 from proactive_agent.outbox import OUTBOX, CosmosOutboxStore
 from proactive_agent.timers import Timer, TimerConflict, TimerKind
 from proactive_agent.triage import PendingEvent, TriageDecision
@@ -50,7 +54,8 @@ class RunRecord(BaseModel):
     tenant_id: str
     event_ids: list[str]
     event_keys: list[str]
-    status: Literal["started", "completed", "failed"]
+    # suspended は、承認待ちで止まった run。成功の一種（投稿、受領証、承認待ちは書いてある）
+    status: Literal["started", "completed", "failed", "suspended"]
     started_at: datetime
     finished_at: datetime | None = None
     round_trips: int | None = None
@@ -264,3 +269,5 @@ class Containers:
         self.timers = CosmosTimerStore(database.get_container_client(TIMERS))
         self.outbox = CosmosOutboxStore(database.get_container_client(OUTBOX))
         self.chat = CosmosChatStore(database.get_container_client(CHAT))
+        self.members = CosmosMemberStore(database.get_container_client(MEMBERS))
+        self.github = CosmosSimulatedGitHub(database.get_container_client(GITHUB_SIM))

@@ -58,6 +58,25 @@ class ChatThread(BaseModel):
     last_message_at: datetime
 
 
+class ApprovalCard(BaseModel):
+    """承認カード。メッセージに付き、チャットの画面がボタンつきのカードにする。
+
+    中身は worker が検証して保存した引数から描く（モデルが書いた要約ではない）。
+    承認の状態（待ち、承認済み、却下）はカードに持たず、Suspension を読んで出す。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    suspension_id: str
+    call_id: str
+    tool: str
+    approver_role: str
+    repo: str
+    number: int
+    body: str | None = None  # github_comment の本文（全文）
+    assignees: list[str] | None = None  # github_set_assignees の担当者
+
+
 class ChatMessage(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -69,6 +88,7 @@ class ChatMessage(BaseModel):
     text: str
     created_at: datetime
     run_id: str | None = None
+    approval: ApprovalCard | None = None  # 承認カードのメッセージだけ
 
 
 class ChatReader(Protocol):
@@ -102,6 +122,7 @@ class CosmosChatStore:
         text: str,
         at: datetime,
         run_id: str | None = None,
+        approval: ApprovalCard | None = None,
     ) -> bool:
         """スレッドとメッセージを「なければ作る」。メッセージを新しく作ったときだけ True。
 
@@ -132,6 +153,7 @@ class CosmosChatStore:
             text=text,
             created_at=at,
             run_id=run_id,
+            approval=approval,
         )
         try:
             self._container.create_item(_dump(message))

@@ -5,9 +5,12 @@
 3. タイマーのメッセージは Timer ストアと照らし、正しい回だけを残す（古い回、取り消しは捨てる）
 4. run の前に outbox の受領証を引く。受領証にある event は処理済みなので、エージェントを呼ばずに
    配信の依頼だけを送り直して complete する（17章）
-5. 残りを1回の run_batch に渡す。brief（include_pending のタイマー）なら未読の保留イベントも渡す
-6. 成功したら brief の既読、outbox の行と受領証（1つのトランザクション）、配信の依頼、回の完了の
-   順に記録して、全部 complete する。失敗したら abandon して、同じイベントでやり直す
+5. 承認の結果（kind=approval_result）は run_batch に混ぜず、届いた順に1件ずつ関所（gate.py）に通す。
+   それぞれに受領証を書く（18章）
+6. 残りを1回の run_batch に渡す。brief（include_pending のタイマー）なら未読の保留イベントも渡す
+7. 成功したら brief の既読、outbox の行と受領証と承認待ち（1つのトランザクション）、配信の依頼、
+   回の完了の順に記録して、全部 complete する。承認待ちで中断した run も成功の一種。
+   失敗したら abandon して、同じイベントでやり直す
 
 状態の持ち主は Service Bus のロック1つにしてある。worker が落ちるとロックが切れ、
 同じメッセージが delivery_count を増やして再配信される。run は途中からではなく最初からやり直す。
@@ -21,7 +24,7 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, Protocol
@@ -39,7 +42,15 @@ from azure.storage.blob import BlobServiceClient
 from pydantic import ValidationError
 
 from proactive_agent.agent_client import HostedAgentClient
+from proactive_agent.approvals import (
+    ApprovalPolicy,
+    GitHubWriter,
+    MemberReader,
+    Suspension,
+    load_approvals,
+)
 from proactive_agent.chat import ChatReader
+from proactive_agent.commit import Commit, commit_outcome, new_suspension
 from proactive_agent.config import (
     INBOX_QUEUE,
     CosmosSettings,
@@ -48,28 +59,26 @@ from proactive_agent.config import (
     load_azd_env,
 )
 from proactive_agent.events import InboxEvent, run_id_for
+from proactive_agent.gate import GateOutcome, process_approval
 from proactive_agent.inbox_scheduler import ServiceBusInboxScheduler
 from proactive_agent.memory import BlobStore, MemoryStore
-from proactive_agent.outbox import (
-    OutboxMessage,
-    RunReceipt,
-    ServiceBusDispatchQueue,
-    message_id_for,
-    receipt_id_for,
-)
-from proactive_agent.registry import config_dir_from_env
+from proactive_agent.outbox import OutboxMessage, RunReceipt, ServiceBusDispatchQueue
+from proactive_agent.registry import config_dir_from_env, load_config
+from proactive_agent.rules import Assignment
 from proactive_agent.run import (
     AgentPort,
     InvalidBatch,
     PendingBrief,
     RunLimitExceeded,
     RunResult,
+    resume_run,
     run_batch,
 )
 from proactive_agent.schedules import Schedules, load_schedules
 from proactive_agent.store import Containers, RunRecord
 from proactive_agent.timer_service import Admitted, TimerService
 from proactive_agent.timers import Discard
+from proactive_agent.tools import GATED_TOOLS
 from proactive_agent.triage import PendingEvent
 
 log = logging.getLogger(__name__)
@@ -91,7 +100,14 @@ class RunLog(Protocol):
 class OutboxLog(Protocol):
     def receipts_for(self, project_id: str, event_ids: Sequence[str]) -> list[RunReceipt]: ...
 
-    def commit_run(self, messages: Sequence[OutboxMessage], receipt: RunReceipt) -> None: ...
+    def commit_run(
+        self,
+        messages: Sequence[OutboxMessage],
+        receipt: RunReceipt,
+        suspensions: Sequence[Suspension] = (),
+    ) -> None: ...
+
+    def get_suspension(self, project_id: str, suspension_id: str) -> Suspension | None: ...
 
 
 class DispatchQueue(Protocol):
@@ -121,6 +137,10 @@ class WorkerDeps:
     outbox: OutboxLog
     dispatch: DispatchQueue
     chat: ChatReader
+    policy: ApprovalPolicy
+    members: MemberReader
+    github: GitHubWriter
+    repos: Mapping[str, frozenset[str]]  # project_id -> 担当の repo（承認が要る書き込みの対象）
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
 
@@ -228,6 +248,14 @@ def _handle(
     if not runnable:
         return
 
+    # 承認の結果は run に混ぜない。届いた順に1件ずつ関所に通し、残りだけを普通の run にする。
+    approvals = [(m, e) for m, e in runnable if e.kind == "approval_result"]
+    if approvals:
+        runnable = [(m, e) for m, e in runnable if e.kind != "approval_result"]
+        _handle_approvals(receiver, session_id, approvals, deps)
+        if not runnable:
+            return
+
     events = [event for _, event in runnable]
     log.info(
         "session %s: %d 件を1回の run にまとめる event_ids=%s",
@@ -257,6 +285,8 @@ def _handle(
             timezone=deps.schedules.timezone_of(session_id),
             pending=pending,
             chat=deps.chat,
+            policy=deps.policy,
+            repos=deps.repos.get(session_id, frozenset()),
             clock=deps.clock,
         )
         # 記録はどれも冪等。ここで落ちたら abandon して、同じ束でやり直す。
@@ -264,7 +294,7 @@ def _handle(
         # 受領証の前に落ちた再配信は、同じ brief の印がある保留も読むので、同じ束になる。
         if brief_id is not None and pending is not None:
             deps.pending.mark_read(pending.items, brief_id, deps.clock())
-        outbox_ids = _commit_outbox(deps, run, events, result)
+        outbox_ids = _commit_outbox(deps, run, [e.event_id for e in events], result)
         deps.dispatch.enqueue(session_id, outbox_ids)
         deps.timers.complete(admitted)
     except (RunLimitExceeded, InvalidBatch) as e:
@@ -287,7 +317,7 @@ def _handle(
         deps.runs,
         _finished(
             run,
-            "completed",
+            "suspended" if result.suspended else "completed",
             round_trips=result.round_trips,
             tool_names=list(result.tool_names),
             final_text=result.final_text[:FINAL_TEXT_MAX_CHARS],
@@ -305,6 +335,15 @@ def _handle(
         len(pending.items) if pending else 0,
         len(outbox_ids),
     )
+
+
+def repos_by_project(assignments: Sequence[Assignment]) -> dict[str, frozenset[str]]:
+    """プロジェクトごとの担当の repo。GitHub への書き込みの対象は、ここにあるものだけ。"""
+    found: dict[str, set[str]] = {}
+    for a in assignments:
+        if a.source == "github":
+            found.setdefault(a.project_id, set()).update(a.repos)
+    return {project: frozenset(repos) for project, repos in found.items()}
 
 
 def _skip_handled(
@@ -335,34 +374,115 @@ def _skip_handled(
 
 
 def _commit_outbox(
-    deps: WorkerDeps, run: RunRecord, events: Sequence[InboxEvent], result: RunResult
+    deps: WorkerDeps, run: RunRecord, event_ids: Sequence[str], result: RunResult
 ) -> list[str]:
-    """run の投稿を outbox の行にして、受領証と一緒に1回のトランザクションで書く。ID を返す。"""
+    """run の投稿を outbox の行にして、受領証（承認待ちならカードと Suspension も）と一緒に
+    1回のトランザクションで書く。ID を返す。"""
     now = deps.clock()
-    messages = [
-        OutboxMessage(
-            id=message_id_for(result.run_id, seq),
-            tenant_id=run.tenant_id,
-            project_id=run.project_id,
-            run_id=result.run_id,
-            seq=seq,
-            channel="chat",
-            thread_key=post.thread_key,
-            text=post.text,
-            created_at=now,
-        )
-        for seq, post in enumerate(result.posts, start=1)
-    ]
-    receipt = RunReceipt(
-        id=receipt_id_for(result.run_id),
-        project_id=run.project_id,
-        run_id=result.run_id,
-        event_ids=sorted({e.event_id for e in events}),
-        outbox_ids=[m.id for m in messages],
-        created_at=now,
+    created = new_suspension(result, run.tenant_id, run.project_id, deps.policy, now)
+    commit = Commit(
+        result.run_id, run.tenant_id, run.project_id, event_ids, result.posts, created=created
     )
-    deps.outbox.commit_run(messages, receipt)
-    return receipt.outbox_ids
+    return commit_outcome(deps.outbox, commit, now)
+
+
+def _handle_approvals(
+    receiver: ServiceBusReceiver,
+    session_id: str,
+    approvals: Sequence[Received],
+    deps: WorkerDeps,
+) -> None:
+    """承認の結果を、届いた順に1件ずつ処理する。1件が落ちたら、順序を守るためにそれ以降も
+    abandon して再配信に任せる（先に complete した分はそのまま）。"""
+    for index, (m, event) in enumerate(approvals):
+        started = datetime.now(UTC)
+        try:
+            outcome, outbox_ids = _process_approval(session_id, event, deps)
+        except RunLimitExceeded as e:
+            # 同じ入力でやり直しても直らない（普通の run と同じ扱い）
+            log.error("session %s: 再開した run を打ち切って dead-letter にする: %s", session_id, e)
+            receiver.dead_letter_message(m, reason=type(e).__name__, error_description=str(e))
+            continue
+        except Exception:
+            log.exception(
+                "session %s: 承認の処理が失敗した。この件以降の承認を abandon して再配信に任せる",
+                session_id,
+            )
+            for later, _ in approvals[index:]:
+                receiver.abandon_message(later)
+            time.sleep(FAILURE_BACKOFF_SECONDS)
+            return
+        if outcome.resumed is not None:
+            result = outcome.resumed
+            _record(
+                deps.runs,
+                RunRecord(
+                    id=result.run_id,
+                    project_id=session_id,
+                    tenant_id=event.tenant_id,
+                    event_ids=[event.event_id],
+                    event_keys=[],
+                    status="suspended" if result.suspended else "completed",
+                    started_at=started,
+                    finished_at=datetime.now(UTC),
+                    round_trips=result.round_trips,
+                    tool_names=list(result.tool_names),
+                    final_text=result.final_text[:FINAL_TEXT_MAX_CHARS],
+                    outbox_ids=outbox_ids,
+                ),
+            )
+        receiver.complete_message(m)
+        log.info(
+            "session %s: 承認のイベント %s を complete した（投稿 %d 件、エージェント %s）",
+            session_id,
+            event.event_id,
+            len(outbox_ids),
+            "を呼んだ" if outcome.resumed else "は呼ばない",
+        )
+
+
+def _process_approval(
+    session_id: str, event: InboxEvent, deps: WorkerDeps
+) -> tuple[GateOutcome, list[str]]:
+    """関所を通し、結果を outbox に書いて配信の依頼を送る。どれも冪等で、やり直しても同じになる。"""
+
+    def resume(suspension: Suspension, outputs: Sequence[dict[str, str]], e: InboxEvent):
+        return resume_run(
+            suspension,
+            outputs,
+            e,
+            deps.store,
+            deps.agent,
+            timers=deps.timers,
+            chat=deps.chat,
+            policy=deps.policy,
+            repos=deps.repos.get(session_id, frozenset()),
+        )
+
+    now = deps.clock()
+    outcome = process_approval(
+        event,
+        suspensions=deps.outbox,
+        members=deps.members,
+        github=deps.github,
+        resume=resume,
+        now=now,
+    )
+    result = outcome.resumed
+    commit = Commit(
+        result.run_id if result else run_id_for([event]),
+        event.tenant_id,
+        session_id,
+        [event.event_id],
+        outcome.posts,
+        created=new_suspension(result, event.tenant_id, session_id, deps.policy, now)
+        if result
+        else None,
+        updated=outcome.updated,
+    )
+    outbox_ids = commit_outcome(deps.outbox, commit, now)
+    deps.dispatch.enqueue(session_id, outbox_ids)
+    return outcome, outbox_ids
 
 
 def _admit_timer_events(
@@ -410,7 +530,7 @@ def _close_dead_lettered_timers(deps: WorkerDeps, admitted: Sequence[Admitted]) 
 
 
 def _finished(
-    run: RunRecord, status: Literal["completed", "failed"], **fields: object
+    run: RunRecord, status: Literal["completed", "failed", "suspended"], **fields: object
 ) -> RunRecord:
     return run.model_copy(update={"status": status, "finished_at": datetime.now(UTC), **fields})
 
@@ -460,7 +580,10 @@ def main() -> None:
     )
     agent = HostedAgentClient(settings.foundry_project_endpoint, settings.agent_name, credential)
     containers = Containers(CosmosSettings.from_env(), credential)
-    schedules = load_schedules(config_dir_from_env())
+    config_dir = config_dir_from_env()
+    schedules = load_schedules(config_dir)
+    policy = load_approvals(config_dir, GATED_TOOLS)
+    repos = repos_by_project(load_config(config_dir).assignments)
     run_max_seconds = float(os.environ.get("WORKER_RUN_MAX_SECONDS", "900"))
     log.info("worker 開始 namespace=%s queue=%s", settings.servicebus_fqdn, INBOX_QUEUE)
     with ServiceBusClient(settings.servicebus_fqdn, credential) as client:
@@ -474,6 +597,10 @@ def main() -> None:
             outbox=containers.outbox,
             dispatch=ServiceBusDispatchQueue(client),
             chat=containers.chat,
+            policy=policy,
+            members=containers.members,
+            github=containers.github,
+            repos=repos,
         )
         serve_forever(client, deps, run_max_seconds=run_max_seconds)
 

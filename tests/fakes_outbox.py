@@ -6,7 +6,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from proactive_agent.approvals import Suspension
 from proactive_agent.chat import (
+    ApprovalCard,
     Author,
     ChatMessage,
     ChatThread,
@@ -34,6 +36,7 @@ class FakeChat:
         text: str,
         at: datetime,
         run_id: str | None = None,
+        approval: ApprovalCard | None = None,
     ) -> bool:
         assert is_valid_thread_key(thread_key)
         thread_id = thread_id_for(project_id, thread_key)
@@ -59,6 +62,7 @@ class FakeChat:
             text=text,
             created_at=at,
             run_id=run_id,
+            approval=approval,
         )
         return True
 
@@ -90,18 +94,40 @@ class FakeOutbox:
     def __init__(self) -> None:
         self.rows: dict[tuple[str, str], OutboxMessage] = {}
         self.receipts: dict[str, RunReceipt] = {}
+        self.suspensions: dict[tuple[str, str], Suspension] = {}
+        self._etags: dict[tuple[str, str], int] = {}
         self.fail_commit = False
         self.fail_lookup = False
 
-    def commit_run(self, messages: Sequence[OutboxMessage], receipt: RunReceipt) -> None:
+    def commit_run(
+        self,
+        messages: Sequence[OutboxMessage],
+        receipt: RunReceipt,
+        suspensions: Sequence[Suspension] = (),
+    ) -> None:
+        """全部か無か。Suspension は etag がなければ create、あれば etag が合うときだけ replace。"""
         if self.fail_commit:
             raise RuntimeError("Cosmos DB に書けない")
         for m in messages:
             assert (m.project_id, m.id) not in self.rows, "batch は同じ id を作れない"
         assert receipt.id not in self.receipts
+        for s in suspensions:
+            key = (s.project_id, s.id)
+            if s.etag is None:
+                assert key not in self.suspensions, "batch は同じ id を作れない"
+            else:
+                stored = self.suspensions.get(key)
+                assert stored is not None and stored.etag == s.etag, "etag が合わない"
         for m in messages:
             self.rows[(m.project_id, m.id)] = m
+        for s in suspensions:
+            key = (s.project_id, s.id)
+            self._etags[key] = self._etags.get(key, 0) + 1
+            self.suspensions[key] = s.model_copy(update={"etag": f'"{self._etags[key]}"'})
         self.receipts[receipt.id] = receipt
+
+    def get_suspension(self, project_id: str, suspension_id: str) -> Suspension | None:
+        return self.suspensions.get((project_id, suspension_id))
 
     def receipts_for(self, project_id: str, event_ids: Sequence[str]) -> list[RunReceipt]:
         if self.fail_lookup:

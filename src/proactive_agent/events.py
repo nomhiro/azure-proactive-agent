@@ -40,6 +40,25 @@ class InboxEvent(BaseModel):
     # kind=member_message のときだけ（必須）。メンバーが書いたスレッドの key。
     # エージェントは同じ key で返事する。
     thread_key: str | None = None
+    # kind=approval_result のときだけ（すべて必須）。どの承認待ち（suspension）の、どの call を、
+    # 誰がどう決めたか。actor_id は送る側（チャットアプリ、運用コンソール）が保証する（4.7）。
+    suspension_id: str | None = None
+    call_id: str | None = None
+    decision: Literal["approve", "reject"] | None = None
+
+    @model_validator(mode="after")
+    def _approval_result_fields(self) -> InboxEvent:
+        has_approval = (self.suspension_id, self.call_id, self.decision)
+        if self.kind == "approval_result":
+            if not (self.actor_id and all(has_approval)):
+                raise ValueError(
+                    "kind=approval_result には actor_id、suspension_id、call_id、decision が要る"
+                )
+        elif any(v is not None for v in has_approval):
+            raise ValueError(
+                "suspension_id、call_id、decision は kind=approval_result のときだけ使う"
+            )
+        return self
 
     @model_validator(mode="after")
     def _member_message_fields(self) -> InboxEvent:

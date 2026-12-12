@@ -2,16 +2,20 @@
 
 ハンドラーには ToolContext（memory、タイマー、チャットの読み口、投稿の入れ物）を渡す。
 ツールが触れるものを、渡したものだけにする。
-権限ポリシー（allow / require_approval）は M5 で、この表に列を足す。
+
+権限ポリシーは policy 列で、allow（worker がその場で実行する）か require_approval（実行せずに、
+引数だけを検証して承認待ちにする）。require_approval のツールは、handler でなく validate を持つ。
+承認が通ったあとの実行は、GitHubWriter（approvals.py）が受け持つ。
 """
 
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from proactive_agent.chat import ChatReader, is_valid_thread_key
 from proactive_agent.memory import Memory, MemoryAccessError, MemoryScope
@@ -21,6 +25,11 @@ from proactive_agent.turns import ToolCall
 
 MAX_POSTS_PER_RUN = 10
 MAX_POST_CHARS = 4000
+MAX_COMMENT_CHARS = 4000
+MAX_ASSIGNEES = 10
+MAX_GATED_PER_TURN = 5  # 1ターンに承認待ちにできる呼び出しの数
+MAX_ISSUE_NUMBER = 10**9
+GITHUB_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 DEFAULT_THREAD_LIST = 10
 MAX_THREAD_LIST = 30
 
@@ -63,6 +72,8 @@ class ToolContext:
     timers: TimerService
     chat: ChatReader
     posts: PostBuffer
+    # このプロジェクトの担当の repo（config/assignments.yaml）。GitHub への書き込みの対象はここだけ
+    repos: frozenset[str] = frozenset()
 
     @property
     def scope(self) -> MemoryScope:
@@ -70,13 +81,26 @@ class ToolContext:
 
 
 Handler = Callable[[ToolContext, dict[str, Any]], str]
+# 承認待ちにする前の検証。通れば実行する引数（正規化したもの）を返し、通らなければ ToolArgumentError
+Validator = Callable[[ToolContext, dict[str, Any]], dict[str, Any]]
+Policy = Literal["allow", "require_approval"]
 
 
 @dataclass(frozen=True)
 class ToolSpec:
     name: str
     schema: dict[str, Any]
-    handler: Handler
+    policy: Policy = "allow"
+    handler: Handler | None = None  # allow のツールだけ
+    validate: Validator | None = None  # require_approval のツールだけ
+
+    def __post_init__(self) -> None:
+        if self.policy == "allow" and (self.handler is None or self.validate is not None):
+            raise ValueError(f"{self.name}: allow のツールには handler だけを持たせる")
+        if self.policy == "require_approval" and (
+            self.handler is not None or self.validate is None
+        ):
+            raise ValueError(f"{self.name}: require_approval のツールには validate だけを持たせる")
 
 
 def _string_arg(args: dict[str, Any], key: str, *, default: str | None = None) -> str:
@@ -154,6 +178,46 @@ def _iso(value: datetime | None) -> str | None:
     return value.astimezone(UTC).isoformat(timespec="seconds") if value else None
 
 
+def _github_target(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    """repo と番号。repo はこのプロジェクトの担当にあるものだけ。"""
+    repo = _string_arg(args, "repo")
+    if repo not in ctx.repos:
+        known = ", ".join(sorted(ctx.repos)) or "（なし）"
+        raise ToolArgumentError(f"repo {repo!r} はこのプロジェクトの担当ではない。担当: {known}")
+    number = args.get("number")
+    if (
+        isinstance(number, bool)
+        or not isinstance(number, int)
+        or not 1 <= number <= MAX_ISSUE_NUMBER
+    ):
+        raise ToolArgumentError("number は 1 以上の整数で指定する")
+    return {"repo": repo, "number": number}
+
+
+def _validate_github_comment(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    target = _github_target(ctx, args)
+    body = _string_arg(args, "body").strip()
+    if not body or len(body) > MAX_COMMENT_CHARS:
+        raise ToolArgumentError(f"body は 1 から {MAX_COMMENT_CHARS} 文字")
+    return {**target, "body": body}
+
+
+def _validate_github_set_assignees(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    target = _github_target(ctx, args)
+    assignees = args.get("assignees")
+    if (
+        not isinstance(assignees, list)
+        or not 1 <= len(assignees) <= MAX_ASSIGNEES
+        or not all(isinstance(a, str) and GITHUB_LOGIN.fullmatch(a) for a in assignees)
+        or len(set(assignees)) != len(assignees)
+    ):
+        raise ToolArgumentError(
+            "assignees は GitHub のログイン名（英数字とハイフン）の配列で、"
+            f"1 から {MAX_ASSIGNEES} 件、重複なし"
+        )
+    return {**target, "assignees": assignees}
+
+
 _HANDLERS: dict[str, Handler] = {
     "memory_read": _memory_read,
     "memory_list": _memory_list,
@@ -165,9 +229,52 @@ _HANDLERS: dict[str, Handler] = {
     "list_threads": _list_threads,
 }
 
-TOOLS: dict[str, ToolSpec] = {
-    name: ToolSpec(name, TOOL_SCHEMAS[name], handler) for name, handler in _HANDLERS.items()
+_VALIDATORS: dict[str, Validator] = {
+    "github_comment": _validate_github_comment,
+    "github_set_assignees": _validate_github_set_assignees,
 }
+
+TOOLS: dict[str, ToolSpec] = {
+    **{name: ToolSpec(name, TOOL_SCHEMAS[name], handler=h) for name, h in _HANDLERS.items()},
+    **{
+        name: ToolSpec(name, TOOL_SCHEMAS[name], "require_approval", validate=v)
+        for name, v in _VALIDATORS.items()
+    },
+}
+GATED_TOOLS = frozenset(name for name, spec in TOOLS.items() if spec.policy == "require_approval")
+
+
+@dataclass(frozen=True)
+class PreparedCall:
+    """検証を通った、承認待ちの呼び出し。arguments は正規化した JSON で、実行するのはこれ。"""
+
+    call_id: str
+    tool: str
+    arguments: str
+    thread_key: str
+
+
+def prepare_gated(call: ToolCall, ctx: ToolContext) -> PreparedCall | str:
+    """require_approval のツールの引数を検証する。通れば PreparedCall、通らなければモデルに返す
+    エラーの文字列（承認カードは作らない）。"""
+    spec = TOOLS[call.name]
+    assert spec.validate is not None
+    try:
+        args = json.loads(call.arguments)
+        if not isinstance(args, dict):
+            raise ToolArgumentError("引数は JSON のオブジェクトで指定する")
+        thread_key = _string_arg(args, "thread_key")
+        if not is_valid_thread_key(thread_key):
+            raise ToolArgumentError(
+                "thread_key は小文字の英数字とハイフンの 1 から 64 文字で、英数字で始める"
+            )
+        normalized = spec.validate(ctx, args)
+    except json.JSONDecodeError:
+        return "Error: 引数が JSON として読めない"
+    except ToolArgumentError as e:
+        return f"Error: {e}"
+    arguments = json.dumps(normalized, ensure_ascii=False, sort_keys=True)
+    return PreparedCall(call.call_id, call.name, arguments, thread_key)
 
 
 def execute(call: ToolCall, ctx: ToolContext) -> str:
@@ -179,6 +286,8 @@ def execute(call: ToolCall, ctx: ToolContext) -> str:
     spec = TOOLS.get(call.name)
     if spec is None:
         return f"Error: 未知のツール {call.name}"
+    if spec.handler is None:
+        raise ValueError(f"{call.name} は承認が要るツール。prepare_gated で扱う")
     try:
         args = json.loads(call.arguments)
         if not isinstance(args, dict):

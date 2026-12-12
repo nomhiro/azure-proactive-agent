@@ -7,15 +7,24 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
-from typing import Any, Protocol
+from typing import Protocol
 
+from proactive_agent.approvals import ApprovalPolicy, GatedCall, Suspension
 from proactive_agent.chat import ChatMessage, ChatReader, thread_id_for
 from proactive_agent.events import InboxEvent, run_id_for
 from proactive_agent.memory import Memory, MemoryScope, MemoryStore
 from proactive_agent.timer_service import TimerService
-from proactive_agent.tools import Post, PostBuffer, ToolContext, execute
+from proactive_agent.tools import (
+    MAX_GATED_PER_TURN,
+    TOOLS,
+    Post,
+    PostBuffer,
+    ToolContext,
+    execute,
+    prepare_gated,
+)
 from proactive_agent.triage import PendingEvent
-from proactive_agent.turns import AgentTurn, NeedsTools
+from proactive_agent.turns import AgentResponseError, AgentTurn, NeedsTools, ToolCall
 
 log = logging.getLogger(__name__)
 
@@ -38,7 +47,20 @@ class AgentPort(Protocol):
 
     def respond(self, conversation_id: str, input: str | list[dict[str, str]]) -> AgentTurn: ...
 
+    def respond_after(
+        self, previous_response_id: str, input: list[dict[str, str]]
+    ) -> AgentTurn: ...
+
     def stop_session(self, session_id: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class SuspendedTurn:
+    """承認待ちで止めたターン。再開に要るものは全部ここにある。"""
+
+    response_id: str  # 承認待ちの function_call を含む応答。ここから枝分かれして続ける
+    ready_outputs: tuple[dict[str, str], ...]  # 同じターンで実行済みのツールの出力
+    calls: tuple[GatedCall, ...]
 
 
 @dataclass(frozen=True)
@@ -48,6 +70,7 @@ class RunResult:
     round_trips: int
     tool_names: tuple[str, ...]
     posts: tuple[Post, ...] = ()
+    suspended: SuspendedTurn | None = None  # 承認待ちで中断したとき
 
 
 def scope_of(events: Sequence[InboxEvent]) -> MemoryScope:
@@ -151,6 +174,88 @@ def _pending_section(pending: PendingBrief) -> str:
     return section
 
 
+def _output(call_id: str, text: str) -> dict[str, str]:
+    return {"type": "function_call_output", "call_id": call_id, "output": text}
+
+
+def _drive(
+    turn: AgentTurn,
+    step: Callable[[AgentTurn, list[dict[str, str]]], AgentTurn],
+    ctx: ToolContext,
+    policy: ApprovalPolicy,
+    *,
+    run_id: str,
+    max_round_trips: int,
+    sessions: set[str],
+    tool_names: list[str],
+) -> tuple[str, int, SuspendedTurn | None]:
+    """ツールの呼び出しに答え続けて、最終応答か、承認待ちで止まるところまで進める。
+
+    承認が要るツールの呼び出しがあるターンは、同じターンの allow のツールを実行して出力を取って
+    おき、承認待ちの call と一緒に SuspendedTurn にして返す（run はここで終わる）。
+    step は、出力を渡して次のターンを得る関数。普通の run は conversation に、再開は
+    previous_response_id に渡す。
+    """
+    round_trips = 0
+    while True:
+        if turn.session_id:
+            sessions.add(turn.session_id)
+        if not isinstance(turn, NeedsTools):
+            return turn.text, round_trips, None
+        if round_trips >= max_round_trips:
+            raise RunLimitExceeded(f"往復が上限 {max_round_trips} 回を超えた")
+        round_trips += 1
+        outputs: list[dict[str, str]] = []
+        gated: list[GatedCall] = []
+        for call in turn.calls:
+            tool_names.append(call.name)
+            spec = TOOLS.get(call.name)
+            if spec is not None and spec.policy == "require_approval":
+                result = _gate(call, ctx, policy, gated)
+            else:
+                result = execute(call, ctx)
+            log.info("run %s: tool %s -> %s", run_id, call.name, result[:80].replace("\n", " "))
+            if result is not _GATED:
+                outputs.append(_output(call.call_id, result))
+        if gated:
+            if turn.response_id is None:
+                raise AgentResponseError("応答に id がなく、承認待ちから再開できない")
+            return "", round_trips, SuspendedTurn(turn.response_id, tuple(outputs), tuple(gated))
+        turn = step(turn, outputs)
+
+
+_GATED = "<gated>"  # _gate が承認待ちに加えた呼び出しの印（出力は承認のあとに渡す）
+
+
+def _gate(call: ToolCall, ctx: ToolContext, policy: ApprovalPolicy, gated: list[GatedCall]) -> str:
+    """承認が要る呼び出しの引数を検証する。通れば承認待ちに加えて _GATED を返す。通らなければ、
+    モデルに返すエラーを返す（承認カードは作らない）。"""
+    if len(gated) >= MAX_GATED_PER_TURN:
+        return f"Error: 1 ターンに承認待ちにできるのは {MAX_GATED_PER_TURN} 件まで。次の run で頼む"
+    prepared = prepare_gated(call, ctx)
+    if isinstance(prepared, str):
+        return prepared
+    gated.append(
+        GatedCall(
+            call_id=prepared.call_id,
+            tool=prepared.tool,
+            arguments=prepared.arguments,
+            approver_role=policy.role_for(ctx.scope.project_id, prepared.tool),
+            thread_key=prepared.thread_key,
+        )
+    )
+    return _GATED
+
+
+def _stop_sessions(agent: AgentPort, sessions: set[str], run_id: str) -> None:
+    # 止めないと、アイドル時間が過ぎるまで session の課金が続く（設計書 4.9）。
+    for session_id in sessions:
+        try:
+            agent.stop_session(session_id)
+        except Exception:
+            log.warning("run %s: session %s を止められなかった", run_id, session_id, exc_info=True)
+
+
 def run_batch(
     events: Sequence[InboxEvent],
     store: MemoryStore,
@@ -158,6 +263,8 @@ def run_batch(
     *,
     timers: TimerService,
     chat: ChatReader,
+    policy: ApprovalPolicy,
+    repos: frozenset[str],
     timezone: tzinfo = UTC,
     pending: PendingBrief | None = None,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -167,11 +274,10 @@ def run_batch(
     unique = list({e.event_id: e for e in events}.values())
     memory = Memory(scope_of(unique), store)
     posts = PostBuffer()
-    ctx = ToolContext(memory, timers, chat, posts)
+    ctx = ToolContext(memory, timers, chat, posts, repos)
     run_id = run_id_for(unique)
     sessions: set[str] = set()
     tool_names: list[str] = []
-    round_trips = 0
     try:
         conversation_id = agent.start_conversation()
         log.info("run %s: 開始 events=%d conversation=%s", run_id, len(unique), conversation_id)
@@ -184,32 +290,86 @@ def run_batch(
             pending=pending,
             histories=histories,
         )
-        turn = agent.respond(conversation_id, prompt)
-        while True:
-            if turn.session_id:
-                sessions.add(turn.session_id)
-            if not isinstance(turn, NeedsTools):
-                break
-            if round_trips >= max_round_trips:
-                raise RunLimitExceeded(f"往復が上限 {max_round_trips} 回を超えた")
-            round_trips += 1
-            outputs: list[dict[str, Any]] = []
-            for call in turn.calls:
-                tool_names.append(call.name)
-                result = execute(call, ctx)
-                log.info("run %s: tool %s -> %s", run_id, call.name, result[:80].replace("\n", " "))
-                outputs.append(
-                    {"type": "function_call_output", "call_id": call.call_id, "output": result}
-                )
-            turn = agent.respond(conversation_id, outputs)
-        log.info("run %s: 完了 round_trips=%d", run_id, round_trips)
-        return RunResult(run_id, turn.text, round_trips, tuple(tool_names), tuple(posts.posts))
+        text, round_trips, suspended = _drive(
+            agent.respond(conversation_id, prompt),
+            lambda _turn, outputs: agent.respond(conversation_id, outputs),
+            ctx,
+            policy,
+            run_id=run_id,
+            max_round_trips=max_round_trips,
+            sessions=sessions,
+            tool_names=tool_names,
+        )
+        log.info(
+            "run %s: %s round_trips=%d",
+            run_id,
+            "承認待ちで中断" if suspended else "完了",
+            round_trips,
+        )
+        return RunResult(
+            run_id, text, round_trips, tuple(tool_names), tuple(posts.posts), suspended
+        )
     finally:
-        # 止めないと、アイドル時間が過ぎるまで session の課金が続く（設計書 4.9）。
-        for session_id in sessions:
-            try:
-                agent.stop_session(session_id)
-            except Exception:
-                log.warning(
-                    "run %s: session %s を止められなかった", run_id, session_id, exc_info=True
-                )
+        _stop_sessions(agent, sessions, run_id)
+
+
+def resume_run(
+    suspension: Suspension,
+    outputs: Sequence[dict[str, str]],
+    event: InboxEvent,
+    store: MemoryStore,
+    agent: AgentPort,
+    *,
+    timers: TimerService,
+    chat: ChatReader,
+    policy: ApprovalPolicy,
+    repos: frozenset[str],
+    max_round_trips: int = DEFAULT_MAX_ROUND_TRIPS,
+) -> RunResult:
+    """承認が出そろった Suspension を再開する。中断した応答から枝分かれして、出力を全部渡す。
+
+    会話には渡さない（会話が先へ進んだあとに同じ call の出力を渡すと、応答が failed になる。18章）。
+    run の ID は承認のイベントから決める。同じイベントのやり直しは同じ ID になり、投稿の冪等キーが
+    一致する。
+    """
+    memory = Memory(MemoryScope(suspension.tenant_id, suspension.project_id), store)
+    posts = PostBuffer()
+    ctx = ToolContext(memory, timers, chat, posts, repos)
+    run_id = run_id_for([event])
+    sessions: set[str] = set()
+    tool_names: list[str] = []
+
+    def step(turn: AgentTurn, next_outputs: list[dict[str, str]]) -> AgentTurn:
+        if turn.response_id is None:
+            raise AgentResponseError("応答に id がなく、続きを渡せない")
+        return agent.respond_after(turn.response_id, next_outputs)
+
+    try:
+        log.info(
+            "run %s: 再開 suspension=%s response=%s 出力=%d 件",
+            run_id,
+            suspension.id,
+            suspension.response_id,
+            len(outputs),
+        )
+        text, round_trips, suspended = _drive(
+            agent.respond_after(suspension.response_id, list(outputs)),
+            step,
+            ctx,
+            policy,
+            run_id=run_id,
+            max_round_trips=max_round_trips,
+            sessions=sessions,
+            tool_names=tool_names,
+        )
+        log.info(
+            "run %s: 再開した run が%s round_trips=%d",
+            run_id,
+            "また承認待ちで中断" if suspended else "完了",
+            round_trips,
+        )
+        return RunResult(
+            run_id, text, round_trips, tuple(tool_names), tuple(posts.posts), suspended
+        )
+    finally:
+        _stop_sessions(agent, sessions, run_id)

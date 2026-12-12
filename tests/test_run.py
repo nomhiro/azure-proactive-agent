@@ -3,7 +3,15 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from fakes import NOW, InMemoryStore, ScriptedAgent, make_event, make_timer_harness
+from fakes import (
+    NOW,
+    REPOS,
+    InMemoryStore,
+    ScriptedAgent,
+    make_event,
+    make_timer_harness,
+    real_policy,
+)
 from fakes_outbox import FakeChat
 from proactive_agent.run import InvalidBatch, RunLimitExceeded
 from proactive_agent.run import run_batch as run_batch_with
@@ -16,6 +24,8 @@ def run_batch(events, store, agent, **kwargs):
     kwargs.setdefault("timers", make_timer_harness().service)
     kwargs.setdefault("chat", FakeChat())
     kwargs.setdefault("clock", lambda: NOW)
+    kwargs.setdefault("policy", real_policy())
+    kwargs.setdefault("repos", REPOS)
     return run_batch_with(events, store, agent, **kwargs)
 
 

@@ -141,4 +141,66 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             },
         },
     },
+    "github_comment": {
+        "description": (
+            "Write a comment on an issue or pull request of one of the project's repositories. "
+            "This changes GitHub, so a person with the approver role must approve it first. "
+            "Calling it does not run it: the worker shows an approval card with your exact "
+            "arguments in the chat thread named by thread_key, and the run ends after this turn. "
+            "When a person decides, you get the result (or the rejection) in a later turn. "
+            "Use one call per comment and put the whole comment in body."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "repo": {
+                    "type": "string",
+                    "description": "owner/name of one of the project's repositories (charter.md)",
+                },
+                "number": {"type": "integer", "description": "Issue or pull request number"},
+                "body": {"type": "string", "description": "The full comment text"},
+                "thread_key": {
+                    "type": "string",
+                    "description": (
+                        "Chat thread for the approval card, same format as post_message. For a "
+                        "member_message use exactly the thread_key of the event."
+                    ),
+                },
+            },
+            "required": ["repo", "number", "body", "thread_key"],
+        },
+    },
+    "github_set_assignees": {
+        "description": (
+            "Set the assignees of an issue or pull request of one of the project's repositories "
+            "(replaces the current assignees). This changes GitHub, so a person with the approver "
+            "role must approve it first. Calling it does not run it: the worker shows an approval "
+            "card with your exact arguments in the chat thread named by thread_key, and the run "
+            "ends after this turn. When a person decides, you get the result (or the rejection) "
+            "in a later turn."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "repo": {
+                    "type": "string",
+                    "description": "owner/name of one of the project's repositories (charter.md)",
+                },
+                "number": {"type": "integer", "description": "Issue or pull request number"},
+                "assignees": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "GitHub logins, 1 to 10",
+                },
+                "thread_key": {
+                    "type": "string",
+                    "description": (
+                        "Chat thread for the approval card, same format as post_message. For a "
+                        "member_message use exactly the thread_key of the event."
+                    ),
+                },
+            },
+            "required": ["repo", "number", "assignees", "thread_key"],
+        },
+    },
 }

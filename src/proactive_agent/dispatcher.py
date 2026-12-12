@@ -39,7 +39,7 @@ from azure.servicebus import (
 )
 from azure.servicebus.exceptions import OperationTimeoutError, ServiceBusError
 
-from proactive_agent.chat import AGENT_AUTHOR, Author
+from proactive_agent.chat import AGENT_AUTHOR, ApprovalCard, Author
 from proactive_agent.config import (
     OUTBOX_QUEUE,
     DispatcherSettings,
@@ -98,6 +98,7 @@ class ChatWriter(Protocol):
         text: str,
         at: datetime,
         run_id: str | None = None,
+        approval: ApprovalCard | None = None,
     ) -> bool: ...
 
 
@@ -117,6 +118,7 @@ class ChatAdapter:
             text=message.text,
             at=self._clock(),
             run_id=message.run_id,
+            approval=message.approval,
         )
         if not created:
             log.info("message=%s はチャットにすでにある（conflict）。二重には書かない", message.id)

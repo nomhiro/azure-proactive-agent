@@ -8,12 +8,14 @@ import pytest
 
 from fakes import (
     NOW,
+    REPOS,
     FakePending,
     FakeRuns,
     InMemoryStore,
     ScriptedAgent,
     make_event,
     make_timer_harness,
+    real_policy,
 )
 from fakes_outbox import FakeChat, FakeDispatchQueue, FakeOutbox
 from proactive_agent import worker
@@ -274,6 +276,8 @@ def test_member_message_prompt_carries_the_thread_history_and_the_reply_uses_its
         agent,
         timers=make_timer_harness().service,
         chat=chat,
+        policy=real_policy(),
+        repos=REPOS,
         clock=lambda: NOW,
     )
 
@@ -301,6 +305,8 @@ def test_thread_history_is_capped_at_twenty_messages():
         agent,
         timers=make_timer_harness().service,
         chat=chat,
+        policy=real_policy(),
+        repos=REPOS,
         clock=lambda: NOW,
     )
     prompt = agent.inputs[0]
@@ -317,6 +323,8 @@ def test_source_events_get_no_thread_history():
         agent,
         timers=make_timer_harness().service,
         chat=chat,
+        policy=real_policy(),
+        repos=REPOS,
         clock=lambda: NOW,
     )
     assert "chat thread history" not in agent.inputs[0]

@@ -1,0 +1,25 @@
+# 承認が要るツールと、承認できるロール（設計書 4.7、18章）。公開してよい設定で、人の ID は入れない。
+# ロールを持つ人は Cosmos DB の members に、管理者が scripts/members.py で登録する。
+# charter.md はエージェントと人に向けた説明のままで、承認の判断には使わない。
+
+# 使えるロールの一覧。members に登録するロールと、下の承認者は、ここにあるものだけ。
+roles:
+  - leader
+  - pm
+  - member
+
+# 承認が要るツール（src/proactive_agent/tools.py の policy が require_approval のもの）の既定の承認者。
+# 承認が要るツールがここになければ、worker は起動しない。
+defaults:
+  github_comment: leader
+  github_set_assignees: leader
+
+# プロジェクトごとの上書き。例: checkout-demo の担当者の設定だけを pm が承認するなら、
+#   projects:
+#     checkout-demo:
+#       github_set_assignees: pm
+projects: {}
+
+# 承認待ちの有効期限（時間）。hosted agent の session は 30 日使われないと削除されるので、
+# それより十分に短くする（設計書 4.9）。期限が切れたあとの承認は拒否する。
+expiry_hours: 72

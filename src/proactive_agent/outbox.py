@@ -3,6 +3,8 @@
 Cosmos DB の `outbox`（/project_id）に、同じ run の OutboxMessage と RunReceipt を1回の
 transactional batch で書く。受領証があれば、その run のイベントは「処理済み」で、エージェントを
 もう一度呼ばない。配信の状態（status、attempts）は dispatcher が書く。
+承認待ちの Suspension（type="suspension"）も同じコンテナーにあり、承認カードのメッセージと受領証と
+同じバッチで書く（18章）。別のコンテナーにすると、Suspension だけ残ってカードがない状態ができる。
 """
 
 from __future__ import annotations
@@ -17,6 +19,8 @@ from azure.cosmos.exceptions import CosmosResourceNotFoundError
 from azure.servicebus import ServiceBusClient, ServiceBusMessage
 from pydantic import BaseModel, ConfigDict
 
+from proactive_agent.approvals import Suspension
+from proactive_agent.chat import ApprovalCard
 from proactive_agent.config import OUTBOX_QUEUE
 
 OUTBOX = "outbox"
@@ -36,6 +40,7 @@ class OutboxMessage(BaseModel):
     channel: Channel
     thread_key: str
     text: str
+    approval: ApprovalCard | None = None  # 承認カードのメッセージだけ。チャットのメッセージに写す
     status: DeliveryStatus = "pending"
     created_at: datetime
     attempts: int = 0  # 配信を試した回数。試す前に数えるので、配信の直後に落ちても残る
@@ -75,17 +80,57 @@ class CosmosOutboxStore:
 
     # ---- worker ----
 
-    def commit_run(self, messages: Sequence[OutboxMessage], receipt: RunReceipt) -> None:
-        """メッセージと受領証を、同じパーティションの1つのトランザクションで書く。
+    def commit_run(
+        self,
+        messages: Sequence[OutboxMessage],
+        receipt: RunReceipt,
+        suspensions: Sequence[Suspension] = (),
+    ) -> None:
+        """メッセージ、受領証、Suspension を、同じパーティションの1つのトランザクションで書く。
 
-        batch は1回に 100 操作、2 MB まで。1 run の投稿は 10 件までなので収まる。
+        Suspension は、etag がなければ新しく作り（create）、あれば読んだときの etag を条件に
+        置き換える（replace）。ほかの worker が先に更新していたら、全部が取り消される。
+        batch は1回に 100 操作、2 MB まで。1 run の投稿は 10 件、承認待ちは 5 件までなので収まる。
         1つでも失敗すると全部が取り消される（失敗した操作の理由は CosmosBatchOperationError）。
         """
-        operations = [("create", (_dump(m),)) for m in messages]
+        operations: list[tuple[Any, ...]] = [("create", (_dump(m),)) for m in messages]
+        for suspension in suspensions:
+            if suspension.etag is None:
+                operations.append(("create", (_dump(suspension),)))
+            else:
+                operations.append(
+                    (
+                        "replace",
+                        (suspension.id, _dump(suspension)),
+                        {"if_match_etag": suspension.etag},
+                    )
+                )
         operations.append(("create", (_dump(receipt),)))
         self._container.execute_item_batch(
             batch_operations=operations, partition_key=receipt.project_id
         )
+
+    def get_suspension(self, project_id: str, suspension_id: str) -> Suspension | None:
+        try:
+            return Suspension.model_validate(
+                self._container.read_item(suspension_id, partition_key=project_id)
+            )
+        except CosmosResourceNotFoundError:
+            return None
+
+    def waiting_suspensions(self, project_id: str | None = None) -> list[Suspension]:
+        """承認待ち（status=waiting）の Suspension。古い順。project_id がなければ全プロジェクト。"""
+        query = "SELECT * FROM c WHERE c.type = 'suspension' AND c.status = 'waiting' "
+        params: list[dict[str, Any]] = []
+        options: dict[str, Any] = {"enable_cross_partition_query": True}
+        if project_id is not None:
+            query += "AND c.project_id = @project "
+            params.append({"name": "@project", "value": project_id})
+            options = {"partition_key": project_id}
+        items = self._container.query_items(
+            query + "ORDER BY c.created_at", parameters=params or None, **options
+        )
+        return [Suspension.model_validate(i) for i in items]
 
     def receipts_for(self, project_id: str, event_ids: Sequence[str]) -> list[RunReceipt]:
         """event_ids のどれかを含む受領証。run_id でなく event_id で引く。"""
