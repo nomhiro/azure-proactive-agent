@@ -18,6 +18,8 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from proactive_agent.chat import ChatReader, is_valid_thread_key
+from proactive_agent.github_client import GitHubApiError
+from proactive_agent.github_read import LOG_LINES_DEFAULT, LOG_LINES_MAX, MAX_LIST, GitHubReader
 from proactive_agent.github_target import NO_GITHUB, GitHubScope, mentions_in
 from proactive_agent.memory import Memory, MemoryAccessError, MemoryScope
 from proactive_agent.timer_service import TimerError, TimerService
@@ -76,6 +78,8 @@ class ToolContext:
     # このプロジェクトの GitHub の範囲（担当の repo、sim か live か、許可したログイン）。
     # GitHub への呼び出し（書き込みも読み取りも）の対象はここだけ
     github: GitHubScope = NO_GITHUB
+    # GitHub を読むもの（live の設定があるときだけ）。使えるのは、github が live のプロジェクトだけ
+    github_reader: GitHubReader | None = None
 
     @property
     def scope(self) -> MemoryScope:
@@ -211,12 +215,133 @@ def _github_target(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
 def _live_github_repo(ctx: ToolContext, args: dict[str, Any]) -> str:
     """GitHub を読むツールが、呼び出しの前に必ず通る。sim のプロジェクトでは GitHub を呼ばせない。
 
-    GitHub の読み取りのツール（A2 で足す）は、repo をここで受け取ってから、本物の GitHub を呼ぶ。
+    GitHub の読み取りのツールは、repo をここで受け取ってから、本物の GitHub を呼ぶ。
     """
     refusal = ctx.github.refusal_for_read()
     if refusal:
         raise ToolArgumentError(refusal)
     return _github_repo(ctx, args)
+
+
+_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
+_ISO_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T[\d:.]+(Z|[+-]\d{2}:\d{2})$")
+_LABELS = re.compile(r"^[^,\n]{1,50}(,[^,\n]{1,50}){0,4}$")
+_STATES = ("open", "closed", "all")
+
+
+def _read(ctx: ToolContext, args: dict[str, Any]) -> tuple[str, GitHubReader]:
+    repo = _live_github_repo(ctx, args)
+    if ctx.github_reader is None:  # live_ready なのに読み手がない。worker の組み立ての誤り
+        raise ToolArgumentError("GitHub の読み取りの設定がない。人に知らせる")
+    return repo, ctx.github_reader
+
+
+def _enum_arg(args: dict[str, Any], key: str, allowed: tuple[str, ...], default: str) -> str:
+    value = _string_arg(args, key, default=default)
+    if value not in allowed:
+        raise ToolArgumentError(f"{key} は {', '.join(allowed)} のどれか")
+    return value
+
+
+def _limit_arg(args: dict[str, Any], default: int = 15) -> int:
+    limit = args.get("limit", default)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LIST:
+        raise ToolArgumentError(f"limit は 1 から {MAX_LIST} の整数で指定する")
+    return limit
+
+
+def _ref_arg(args: dict[str, Any], key: str, *, required: bool = False) -> str:
+    value = _string_arg(args, key, default="")
+    if not value and not required:
+        return ""
+    if not _REF.fullmatch(value) or ".." in value:
+        raise ToolArgumentError(f"{key} は英数字と . _ / - の 1 から 100 文字で指定する")
+    return value
+
+
+def _positive_int(args: dict[str, Any], key: str) -> int:
+    value = args.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_ISSUE_NUMBER:
+        raise ToolArgumentError(f"{key} は 1 以上の整数で指定する")
+    return value
+
+
+def _github_read_call(fetch: Callable[[], str]) -> str:
+    """読み取りの失敗のうち、対象がない・引数が通らないものは、モデルに理由を返す。
+    それ以外（権限、一時的な失敗）は例外のまま上げて、run をやり直す。"""
+    try:
+        return fetch()
+    except GitHubApiError as e:
+        if e.is_bad_request:
+            raise ToolArgumentError(f"GitHub が断った（HTTP {e.status}: {e.message}）") from None
+        raise
+
+
+def _github_list_pulls(ctx: ToolContext, args: dict[str, Any]) -> str:
+    repo, reader = _read(ctx, args)
+    state = _enum_arg(args, "state", _STATES, "open")
+    return _github_read_call(lambda: reader.list_pulls(repo, state, _limit_arg(args)))
+
+
+def _github_get_pull(ctx: ToolContext, args: dict[str, Any]) -> str:
+    repo, reader = _read(ctx, args)
+    number = _positive_int(args, "number")
+    return _github_read_call(lambda: reader.get_pull(repo, number))
+
+
+def _github_list_issues(ctx: ToolContext, args: dict[str, Any]) -> str:
+    repo, reader = _read(ctx, args)
+    state = _enum_arg(args, "state", _STATES, "open")
+    labels = _string_arg(args, "labels", default="")
+    if labels and not _LABELS.fullmatch(labels):
+        raise ToolArgumentError("labels はカンマ区切りのラベル名（5 つまで）で指定する")
+    return _github_read_call(lambda: reader.list_issues(repo, state, labels, _limit_arg(args)))
+
+
+def _github_get_issue(ctx: ToolContext, args: dict[str, Any]) -> str:
+    repo, reader = _read(ctx, args)
+    number = _positive_int(args, "number")
+    return _github_read_call(lambda: reader.get_issue(repo, number))
+
+
+def _github_list_workflow_runs(ctx: ToolContext, args: dict[str, Any]) -> str:
+    repo, reader = _read(ctx, args)
+    branch = _ref_arg(args, "branch")
+    status = _string_arg(args, "status", default="")
+    if status and not re.fullmatch(r"[a-z_]{1,30}", status):
+        raise ToolArgumentError("status は英小文字と _ の名前（failure、success など）")
+    return _github_read_call(
+        lambda: reader.list_workflow_runs(repo, branch, status, _limit_arg(args, 10))
+    )
+
+
+def _github_get_workflow_run(ctx: ToolContext, args: dict[str, Any]) -> str:
+    repo, reader = _read(ctx, args)
+    run_id = _positive_int(args, "run_id")
+    lines = args.get("log_lines", LOG_LINES_DEFAULT)
+    if isinstance(lines, bool) or not isinstance(lines, int) or not 1 <= lines <= LOG_LINES_MAX:
+        raise ToolArgumentError(f"log_lines は 1 から {LOG_LINES_MAX} の整数で指定する")
+    return _github_read_call(lambda: reader.get_workflow_run(repo, run_id, lines))
+
+
+def _github_recent_commits(ctx: ToolContext, args: dict[str, Any]) -> str:
+    repo, reader = _read(ctx, args)
+    ref = _ref_arg(args, "ref")
+    path = _string_arg(args, "path", default="")
+    if len(path) > 200 or ".." in path.split("/"):
+        raise ToolArgumentError("path は 200 文字までの、.. を含まないパスで指定する")
+    since = _string_arg(args, "since", default="")
+    if since and not _ISO_TIME.fullmatch(since):
+        raise ToolArgumentError("since は時刻のオフセットつきの ISO 8601 で指定する")
+    return _github_read_call(
+        lambda: reader.recent_commits(repo, ref, path, since, _limit_arg(args))
+    )
+
+
+def _github_get_commit(ctx: ToolContext, args: dict[str, Any]) -> str:
+    repo, reader = _read(ctx, args)
+    ref = _ref_arg(args, "ref", required=True)
+    return _github_read_call(lambda: reader.get_commit(repo, ref))
 
 
 def _check_logins(ctx: ToolContext, logins: list[str]) -> None:
@@ -261,6 +386,14 @@ _HANDLERS: dict[str, Handler] = {
     "followup_list": _followup_list,
     "post_message": _post_message,
     "list_threads": _list_threads,
+    "github_list_pulls": _github_list_pulls,
+    "github_get_pull": _github_get_pull,
+    "github_list_issues": _github_list_issues,
+    "github_get_issue": _github_get_issue,
+    "github_list_workflow_runs": _github_list_workflow_runs,
+    "github_get_workflow_run": _github_get_workflow_run,
+    "github_recent_commits": _github_recent_commits,
+    "github_get_commit": _github_get_commit,
 }
 
 _VALIDATORS: dict[str, Validator] = {

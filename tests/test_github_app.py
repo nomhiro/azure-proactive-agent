@@ -330,3 +330,36 @@ def test_check_reports_a_key_that_does_not_match_the_app(private_pem: str):
     transport = httpx.MockTransport(lambda r: httpx.Response(401, json={"message": "Bad"}))
     report = run_check("write", private_pem, transport)
     assert report.problems and "401" in report.problems[0]
+
+
+def test_hook_deliveries_are_read_with_the_app_jwt_and_carry_no_payload(private_pem: str):
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.method == "POST":
+            return httpx.Response(202, json={})
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "id": 7,
+                    "guid": "g-1",
+                    "delivered_at": "2026-12-13T01:00:00Z",
+                    "event": "push",
+                    "action": None,
+                    "status_code": 202,
+                    "status": "OK",
+                    "redelivery": False,
+                    "request": {"payload": {"secret": "do-not-read"}},
+                }
+            ],
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        (d,) = ga.list_hook_deliveries(client, 123, private_pem, limit=5)
+        ga.redeliver(client, 123, private_pem, d.id)
+    assert (d.id, d.event, d.status_code) == (7, "push", 202) and "secret" not in repr(d)
+    assert seen[0].headers["authorization"].startswith("Bearer eyJ")
+    assert seen[0].url.params["per_page"] == "5"
+    assert seen[1].url.path == "/app/hook/deliveries/7/attempts"

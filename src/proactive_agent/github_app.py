@@ -383,3 +383,63 @@ def check_app(
         else:
             problems.append(f"書き込みの token の要求が HTTP {attempt.status_code}（断られるはず）")
     return CheckReport(lines, problems)
+
+
+# ---- webhook の配信履歴 ----
+
+
+@dataclass(frozen=True)
+class HookDelivery:
+    """App の webhook の配信1件。本文（payload）は取らない。"""
+
+    id: int
+    guid: str
+    delivered_at: str
+    event: str
+    action: str | None
+    status_code: int
+    status: str
+    redelivery: bool
+
+
+def list_hook_deliveries(
+    client: httpx.Client, app_id: int | str, pem: str, *, limit: int = 30
+) -> list[HookDelivery]:
+    """GET /app/hook/deliveries。App の JWT で、新しい順に最大 limit 件。
+
+    status_code は、Ingest が返した HTTP の状態。署名の検証が通れば 202（受付）、200（無視）、
+    422（登録していない type）、通らなければ 401 になる。
+    """
+    response = client.get(
+        f"{API}/app/hook/deliveries",
+        headers=_headers(app_jwt(app_id, pem)),
+        params={"per_page": min(limit, 100)},
+    )
+    if response.status_code != 200:
+        raise ConversionError(f"GET /app/hook/deliveries が HTTP {response.status_code}")
+    return [
+        HookDelivery(
+            id=d["id"],
+            guid=d["guid"],
+            delivered_at=d["delivered_at"],
+            event=d["event"],
+            action=d.get("action"),
+            status_code=d["status_code"],
+            status=d["status"],
+            redelivery=bool(d.get("redelivery")),
+        )
+        for d in response.json()[:limit]
+    ]
+
+
+def redeliver(client: httpx.Client, app_id: int | str, pem: str, delivery_id: int) -> None:
+    """POST /app/hook/deliveries/{id}/attempts。失敗した配信を、手動で再配信する。
+
+    GitHub は失敗した配信を自動では再配信しない（15.7）。眠っていた Ingest が 10 秒で応答できずに
+    失われた webhook は、これで取り戻す。"""
+    response = client.post(
+        f"{API}/app/hook/deliveries/{delivery_id}/attempts",
+        headers=_headers(app_jwt(app_id, pem)),
+    )
+    if response.status_code != 202:
+        raise ConversionError(f"再配信が HTTP {response.status_code}")

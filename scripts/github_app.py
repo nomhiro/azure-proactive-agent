@@ -3,6 +3,8 @@
   manifest --app read|write [--serve]   manifest の自動送信フォームを作る。--serve はローカルで待つ
   convert  --app read|write --code ...  manifest の code を変換し、秘密を Key Vault に直接書く
   check    [--app read|write] [--probe-write]  インストール先とリポジトリ、権限を調べる
+  deliveries [--limit N]  読み取り用 App の webhook の配信履歴（Ingest が返した HTTP の状態）
+  redeliver --id N        失敗した配信を再配信する（眠っていた Ingest で失われた webhook の回復）
 
 作成とインストールは、人がブラウザーで GitHub の画面を操作する。手順は設計書 20.3。
 使い方: uv run python scripts/github_app.py manifest --app read --serve
@@ -124,6 +126,34 @@ def cmd_check(args: argparse.Namespace) -> None:
     sys.exit(1 if failed else 0)
 
 
+def cmd_deliveries(args: argparse.Namespace) -> None:
+    known = ga.load_ids_file(config_dir_from_env() / ga.APP_IDS_FILE)
+    apps_vault, _ = vaults()
+    pem = ga.read_key(apps_vault, "read")
+    with httpx.Client(timeout=30) as client:
+        found = ga.list_hook_deliveries(client, known["read"]["app_id"], pem, limit=args.limit)
+    del pem
+    for d in found:
+        print(
+            f"{d.delivered_at} id={d.id} guid={d.guid} {d.event}.{d.action or '-'} "
+            f"HTTP {d.status_code} {d.status}{' (redelivery)' if d.redelivery else ''}"
+        )
+    codes: dict[int, int] = {}
+    for d in found:
+        codes[d.status_code] = codes.get(d.status_code, 0) + 1
+    print(f"{len(found)} 件。状態ごとの件数: {dict(sorted(codes.items()))}")
+
+
+def cmd_redeliver(args: argparse.Namespace) -> None:
+    known = ga.load_ids_file(config_dir_from_env() / ga.APP_IDS_FILE)
+    apps_vault, _ = vaults()
+    pem = ga.read_key(apps_vault, "read")
+    with httpx.Client(timeout=30) as client:
+        ga.redeliver(client, known["read"]["app_id"], pem, args.id)
+    del pem
+    print(f"配信 {args.id} の再配信を GitHub に頼んだ（202）")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -142,6 +172,12 @@ def main() -> None:
     check.add_argument("--app", choices=["read", "write"])
     check.add_argument("--probe-write", action="store_true")
     check.set_defaults(run=cmd_check)
+    deliveries = sub.add_parser("deliveries")
+    deliveries.add_argument("--limit", type=int, default=30)
+    deliveries.set_defaults(run=cmd_deliveries)
+    redeliver = sub.add_parser("redeliver")
+    redeliver.add_argument("--id", type=int, required=True)
+    redeliver.set_defaults(run=cmd_redeliver)
     args = parser.parse_args()
     load_azd_env()
     args.run(args)

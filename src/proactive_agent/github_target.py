@@ -53,7 +53,10 @@ class GitHubScope:
     def refusal_for_read(self) -> str | None:
         """読み取りのツールが、GitHub を呼ぶ前に必ず通る。sim は GitHub を呼ばない。"""
         if self.target != "live":
-            return "このプロジェクトの GitHub は模擬（sim）なので、読み取りはできない"
+            return (
+                "このプロジェクトの GitHub は模擬（sim）なので、読み取りはできない。"
+                "GitHub のツールを、このプロジェクトでは繰り返し呼ばない"
+            )
         if not self.live_ready:
             return "このプロジェクトの GitHub は live だが、読み取りの設定がない。人に知らせる"
         return None

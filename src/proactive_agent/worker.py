@@ -27,9 +27,12 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal, Protocol
 
+from azure.core.credentials import TokenCredential
 from azure.identity import DefaultAzureCredential
+from azure.keyvault.secrets import SecretClient
 from azure.servicebus import (
     NEXT_AVAILABLE_SESSION,
     AutoLockRenewer,
@@ -60,6 +63,10 @@ from proactive_agent.config import (
 )
 from proactive_agent.events import InboxEvent, run_id_for
 from proactive_agent.gate import GateOutcome, process_approval
+from proactive_agent.github_app import APP_IDS_FILE, AppKind, load_ids_file, read_key
+from proactive_agent.github_client import GitHubClient, make_client, new_http
+from proactive_agent.github_live import LiveGitHubWriter, bot_login_of
+from proactive_agent.github_read import GitHubReader
 from proactive_agent.github_target import (
     NO_GITHUB,
     GitHubScope,
@@ -147,6 +154,8 @@ class WorkerDeps:
     github: GitHubWriter
     # project_id -> GitHub の範囲（担当の repo、sim か live か、許可したログイン）
     github_scopes: Mapping[str, GitHubScope]
+    # live の GitHub を読むもの。設定がないときは None（live の担当は、読み取りのツールを断る）
+    github_reader: GitHubReader | None = None
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
 
@@ -293,6 +302,7 @@ def _handle(
             chat=deps.chat,
             policy=deps.policy,
             github=deps.github_scopes.get(session_id, NO_GITHUB),
+            github_reader=deps.github_reader,
             clock=deps.clock,
         )
         # 記録はどれも冪等。ここで落ちたら abandon して、同じ束でやり直す。
@@ -454,6 +464,7 @@ def _process_approval(
             chat=deps.chat,
             policy=deps.policy,
             github=deps.github_scopes.get(session_id, NO_GITHUB),
+            github_reader=deps.github_reader,
         )
 
     now = deps.clock()
@@ -559,6 +570,57 @@ def _exit_on_sigterm(signum: int, frame: object) -> None:
     sys.exit(128 + signum)
 
 
+@dataclass(frozen=True)
+class LiveGitHub:
+    writer: LiveGitHubWriter
+    reader: GitHubReader
+
+
+def build_live_github(config_dir: Path, credential: TokenCredential) -> LiveGitHub | None:
+    """本物の GitHub への読み書きを組み立てる。App の識別子（config）と鍵の vault（kva-）の
+    どちらかがなければ None で、live の担当はツールの呼び出しを断る。鍵は呼ぶときに読む
+    （起動では読まないので、Key Vault の不調が sim の担当まで止めない）。"""
+    endpoint = os.environ.get("AZURE_APPS_KEY_VAULT_ENDPOINT")
+    ids = load_ids_file(config_dir / APP_IDS_FILE)
+    if not endpoint or not {"read", "write"} <= ids.keys():
+        log.warning("GitHub App の設定がない。live の担当は GitHub を読み書きできない")
+        return None
+    vault = SecretClient(endpoint, credential)
+    http = new_http()
+
+    def client_for(app: AppKind) -> GitHubClient:
+        return make_client(ids[app]["app_id"], lambda: read_key(vault, app), http)
+
+    return LiveGitHub(
+        LiveGitHubWriter(
+            client_for("write"),
+            bot_login_of(ids["write"]["slug"]),
+            after_comment_created=_faults_from_env(os.environ.get("WORKER_FAULTS")),
+        ),
+        GitHubReader(client_for("read")),
+    )
+
+
+def _faults_from_env(spec: str | None) -> Callable[[], None] | None:
+    """環境変数 WORKER_FAULTS（`crash_after_github_comment`）。既定は無効。
+
+    コメントを GitHub に作った直後、結果を commit する前に、プロセスを落とす。落とすのは、コメントを
+    新しく作った経路だけなので、やり直しで印が見つかる経路では落ちない（1回で収まる）。"""
+    names = {part.strip() for part in (spec or "").split(",") if part.strip()}
+    unknown = names - {"crash_after_github_comment"}
+    if unknown:
+        raise ValueError(f"WORKER_FAULTS の項目 {sorted(unknown)} が読めない")
+    if "crash_after_github_comment" not in names:
+        return None
+
+    def crash() -> None:
+        log.warning("注入した障害: GitHub にコメントを作った直後に落とす（commit の前）")
+        logging.shutdown()
+        os._exit(137)
+
+    return crash
+
+
 def main() -> None:
     signal.signal(signal.SIGTERM, _exit_on_sigterm)
     parser = argparse.ArgumentParser(description="inbox から run を動かす worker")
@@ -580,7 +642,8 @@ def main() -> None:
     config_dir = config_dir_from_env()
     schedules = load_schedules(config_dir)
     policy = load_approvals(config_dir, GATED_TOOLS)
-    scopes = scopes_by_project(load_config(config_dir).assignments)
+    live = build_live_github(config_dir, credential)
+    scopes = scopes_by_project(load_config(config_dir).assignments, live_ready=live is not None)
     run_max_seconds = float(os.environ.get("WORKER_RUN_MAX_SECONDS", "900"))
     log.info("worker 開始 namespace=%s queue=%s", settings.servicebus_fqdn, INBOX_QUEUE)
     with ServiceBusClient(settings.servicebus_fqdn, credential) as client:
@@ -596,9 +659,10 @@ def main() -> None:
             chat=containers.chat,
             policy=policy,
             members=containers.members,
-            # sim の担当は模擬（Cosmos DB）に書く。live の書き込みは A2 で渡す
-            github=RoutingGitHubWriter(scopes, containers.github),
+            # sim の担当は模擬（Cosmos DB）、live の担当は本物の GitHub に書く
+            github=RoutingGitHubWriter(scopes, containers.github, live.writer if live else None),
             github_scopes=scopes,
+            github_reader=live.reader if live else None,
         )
         serve_forever(client, deps, run_max_seconds=run_max_seconds)
 
