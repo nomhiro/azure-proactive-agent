@@ -20,6 +20,8 @@ v0.9 での変更（2026-12-12）: M5 の単位 A として、承認の流れ（
 
 v0.10 での変更（2026-12-12）: M5 の単位 B として、チャットアプリの承認カードに承認と却下のボタンを足した（18.8）。承認の入口は運用コンソールとチャットアプリの 2 つになり、どちらも inbox に `approval_result` を送るだけで、ロールの確認は worker の関所だけにある（4.7）。
 
+v0.11 での変更（2026-12-12）: M6 の単位 A として、ルールの更新（版、影の評価、提案、有効化と切り戻し）を作った（19章）。プロジェクトのルールは Git から Cosmos DB に移し、組織のルールだけ Git に残した。4.2、6章、8章、9章の D11、13章を、作ったものに合わせて直した。
+
 ## 1. 目的
 
 エンタープライズの業務で使うプロアクティブなエージェントを、Azure 上に構築するリファレンス実装を作り、GitHub で公開する。あわせて、ユースケースを1つ決めてブログの事例にする。
@@ -252,11 +254,13 @@ Triage は「起こすかどうか」だけを決める。大量のイベント�
 
 組織の必須ルールを Git に置くのは、誰がいつ何を変えたかを残し、レビューと切り戻しを普段の開発と同じ手順で行うためである。
 
+**M6 の実装（19章）。** プロジェクトと学習の2つの層は、Cosmos DB の `rulesets` に、変えられない「版」として置く。有効な版は印（`active`）が指し、有効化と切り戻しは印の置き換えだけで、Triage は 30 秒の保持で読み直す（再デプロイはしない）。判断ログには `org_version` と `project_version` を残す。案は、人が YAML で書くものと、判断ログを決まった手順で集計するものの2つで、案の文章をモデルに書かせない（下の「更新のきっかけ」の3つ目は、文章を書く部分を M6 では作っていない）。有効化は `config/approvals.yaml` の `rules_activate` のロールを持つ人だけが行う。
+
 **更新のきっかけ**
 
 1. **管理者の変更**: 新しいシステムをつないだとき、運用の手順が変わったときに、管理者が組織の必須ルールを変える。
 2. **メンバーの反応**: Teams の通知に「役に立った」「不要」のボタンをつける。「この種類の通知はもう要らない」と言われたら、エージェントがプロジェクトのルールの変更案を作り、オーナーが承認したら反映する。
-3. **判断ログからの昇格**: 定期ジョブ（たとえば週1回）が判断ログを集計する。判断モデルが同じ種類のイベントにいつも同じ判断をしていれば、ルールにする案を出す。モデルに聞く回数が減り、費用が下がる。案の文章は gpt-6-luna が書く。
+3. **判断ログからの昇格**: 定期ジョブ（たとえば週1回）が判断ログを集計する。判断モデルが同じ種類のイベントにいつも同じ判断をしていれば、ルールにする案を出す。モデルに聞く回数が減り、費用が下がる。案の文章は gpt-6-luna が書く（M6 では作らず、集計の結果をそのまま案にする。19.5）。
 4. **棚卸し**: 長い間一度も当たっていないルールや、起こしてもエージェントがほとんど何も送らずに終わるルールは、廃止または修正の案を出す。
 
 **変更を安全に入れる仕組み**
@@ -564,6 +568,8 @@ class OutboxMessage:
 
 M2 で作った型は、上のスケッチから次の点が違う（15.2）。`GatewayEvent` は CloudEvents 1.0 の必須項目 `specversion` を持つ。`TriageDecision` は `id`、`tenant_id`、`status`（`decided`、`delivered`）、`sequence_number`、`confidence`、`event_type`、`subject`、`received_at`、`decided_at` を持ち、`probabilities` はモデルが返した値そのままの辞書（`wake`、`record`、`ignore` の確率）である。`Assignment` は GitHub の repo 単位の `repos` を持つ（M2 は管理者が登録した有効なものだけ）。`TriageRule` の `match` は、`type` のパターンと、`data` のドット区切りパスへの条件（`equals`、`one_of`、`contains`、`endswith`、`same_as`、`exists`）で、`action` に `triage`（モデルに回す）がある。
 
+M6 で作った `TriageDecision` は、`ruleset_version` を `<組織の版>+<プロジェクトの版>` の形にし、`org_version`、`project_version`、`model_choice`（モデルが選んだ判断そのもの）を足した。`TriageRule` の `layer` は `org`、`project`、`learned` で、`learned` は `expires_at` が必須（19.2）。`RuleSet` は組織のルールだけを持ち、プロジェクトのルールは `ProjectRules`（Cosmos DB の `rulesets` から読む）に分けた。
+
 M4 で作った `OutboxMessage` は、上のスケッチと違う（17.2）。`message_id` は `id` で、`<run_id>-<連番 2 桁>`。`channel` は `chat` だけ。`thread_id`、`mentions`、`kind`、`body`、`not_before` は持たず、代わりに `thread_key`（エージェントが付ける話題の名前）と `text`、`run_id`、`seq`、`created_at`、`attempts`、`sent_at`、`last_error` を持つ。同じコンテナーに、run が受け取ったイベントごとの処理済みの印として `RunReceipt` を置く。勤務時間外の送信の遅延（`not_before`）は M4 に入れていない。
 
 M5 で作った承認待ちは、上のスケッチの `PendingToolCall` が `Suspension` と `GatedCall` に分かれた（18.2、18.5）。`PendingToolCall.session_id` と `reason` は持たない（応答の鎖で持つ、理由は承認カードに出る引数で足りる）。`InboxEvent` は `approval_result` のとき `actor_id`、`suspension_id`、`call_id`、`decision` が必須。
@@ -591,7 +597,7 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 | M3（済。16章） | Timers（Follow-up、Schedule） | 毎朝の brief が届き、保留イベントがまとめて報告される。フォローアップが期限どおりに起きる |
 | M4（済。17章。ユーザーの決定 2026-12-12 で、Teams ボットから専用のチャットアプリに変えた。9章 D5） | Outbox、Dispatcher、チャットの保存先（`chat`）、メンバーが使うチャットアプリ。単位 a と単位 b | (1) プロジェクトのチャットのチャネルに、エージェントの通知が届く。(2) 同じ話題の続報は、同じスレッドに返る（エージェントが同じ `thread_key` を選ぶかはモデルしだい。17.4）。(3) メンバーがスレッドに書くと、エージェントが同じスレッドに返事する。(4) 配信が一時的に失敗しても（429 相当を N 回注入）、配信の途中で dispatcher が落ちても（配信の直後、`sent` を書く前）、再試行で 1 回だけ届く。429 は外から来ないので、障害を注入して確かめる。受領証により、再配信されたバッチでも同じ通知を 2 回出さないことも、この条件の一部として単体テストで確かめた |
 | M5（済。18章。単位 A、B。ロールの出どころは `members` と `config/approvals.yaml`、実行は模擬の GitHub） | 承認の流れ（deferred tool call） | 承認者のロールを持つ人が承認すると、保留していた操作が1回だけ実行される。ロールのない人が押しても実行されない。運用コンソールからの承認も同じ。**M5 では、実行先は模擬の GitHub（Cosmos DB の `github_sim`）で、承認の入口は運用コンソールとチャットアプリのカードのボタン（18.8）。本物の GitHub への書き込みは M7** |
-| M6 | ルールの更新（提案、影の評価、版と切り戻し） | 判断ログを再生して、新しいルールで判断が変わるイベントの一覧が出る。前の版に戻すと判断も戻る |
+| M6（単位 A は済。19章。運用コンソールのルールの画面は単位 B） | ルールの更新（提案、影の評価、版と切り戻し） | 判断ログを再生して、新しいルールで判断が変わるイベントの一覧が出る。前の版に戻すと判断も戻る |
 | M7 | ユースケース（開発プロジェクトの進行管理）の実装とブログ | デモ用リポジトリで12.1のシナリオがすべて動く。12.7の評価で、Triage とエージェントそれぞれの適合率と再現率を出す |
 
 ## 9. 決定事項と未決事項
@@ -610,7 +616,7 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 | D8 | Event Gateway の前段 | API Management + Ingest Function | 社内向けの Entra 認証と送り元ごとの流量制限は API Management、SaaS ごとの署名検証と正規化は Function で行う。**注記（2026-12-11、ユーザーの決定）: M2 では API Management を後回しにし、Ingest は Azure Functions ではなく Container Apps（worker と同じイメージと環境）で動かして GitHub の webhook を直接受ける。API Management を前に置くのは、社内システムをつなぐとき** |
 | D9 | Triage の判断モデル | gpt-6-luna の Decisions API。ルール案の文章づくりも同じデプロイで行う | 文章を書かずに選択肢ごとの確率を返す。エージェントと同じ Global Standard で Japan East に置け、OpenAI SDK のまま呼べる。Microsoft-Decision-1.1 は Japan East では Data Zone Standard だけで、推奨リージョン（Australia East）へ回されるので見送った。Decisions API は展開中なので、Japan East で使えるかは試作で確かめる。使えなければ Decision-1.1 に切り替える（[Decisions API](https://learn.microsoft.com/azure/foundry/openai/how-to/decisions)、[リージョン](https://learn.microsoft.com/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure-region-availability)、[Decision-1.1](https://learn.microsoft.com/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision)） |
 | D10 | 担当割り当てを誰が変えられるか | 管理者が登録する。エージェントも追加・削除の案を作れる | エージェントの案は、プロジェクトのオーナーが承認したら有効になる。範囲はそのプロジェクトに限る |
-| D11 | ルールの更新をどこまで自動にするか | すべて人が承認する | 判断ログが溜まり、影の評価の精度が確かめられてから見直す |
+| D11 | ルールの更新をどこまで自動にするか | すべて人が承認する。M6 では、有効化できるのは `config/approvals.yaml` の `rules_activate`（既定は `leader`）のロールを持つ人。ただし、これは誤操作を防ぐためのもので、安全の境界ではない（19.6） | 判断ログが溜まり、影の評価の精度が確かめられてから見直す |
 
 ### 未決事項
 
@@ -805,7 +811,7 @@ M0 の完了条件は `azd provision` が通ることである（8章）。後�
 | User-assigned Managed Identity | worker 用 | 4.9 と D6。手足の ID |
 | Key Vault | standard、RBAC 認可、ソフト削除（90日）は AVM の既定。パージ保護は無効（本番では有効にする） | 外部 SaaS の秘密情報（4.7、12.4） |
 | Storage | Standard_LRS、共有キー無効、`memory` コンテナー、BLOB と コンテナーのソフト削除 | 4.5 の memory |
-| Cosmos DB（NoSQL） | serverless、ローカル認証無効、データベース `agent` だけ。コンテナーは作らない（M2 以降は、そのデータを扱うマイルストーンで足した。`decisions`、`pending`、`runs`、`timers`） | Timer ストア、outbox、保留イベントなど（各コンテナーのパーティションキーは、そのデータを扱うマイルストーンで決める） |
+| Cosmos DB（NoSQL） | serverless、ローカル認証無効、データベース `agent` だけ。コンテナーは作らない（M2 以降は、そのデータを扱うマイルストーンで足した。`decisions`、`pending`、`runs`、`timers`。M6 で `rulesets`、`event_archive`） | Timer ストア、outbox、保留イベントなど（各コンテナーのパーティションキーは、そのデータを扱うマイルストーンで決める） |
 | Service Bus | Standard、ローカル認証無効。キュー `inbox`（session あり）、`events`（重複検出あり、窓10分） | 4.1 と 4.3 |
 | Container Registry | Basic、管理者ユーザー無効 | worker 等のイメージ（D7） |
 | Container Apps 環境 | workload profiles（Consumption）、ログは送信先を Azure Monitor にして、診断設定で Log Analytics に送る | worker 等を載せる先（D7） |
@@ -816,6 +822,8 @@ M0 の完了条件は `azd provision` が通ることである（8章）。後�
 デプロイの種類と容量は `modelSkuName` と `modelCapacity` のパラメーターで変えられる。D3 のとおり、データの所在に要件があるときは `DataZoneStandard` に切り替える。
 
 **M2 での変更（15章）。** Ingest と Triage の Container App（`ca-ingest-*`、`ca-triage-*`）、それぞれの Managed Identity（`id-ingest-*`、`id-triage-*`）、Cosmos DB のコンテナー `decisions`（`/event_key`）、`pending`（`/project_id`）、`runs`（`/project_id`）を足した。inbox は重複検出つき（1時間）に作り直した。Ingest は Key Vault の Secrets User と events の Data Sender、Triage は events の Data Receiver、inbox の Data Sender、memory コンテナーの Storage Blob Data Reader、Cosmos DB のデータのロール、Foundry User を持つ。開発者の ID には Key Vault の Secrets Officer（共有秘密の作成）と Secrets User（運用コンソール）を付けた。Ingest は外部の HTTPS で公開し、最小 0 で眠らせる。眠ったあとの最初のリクエストが遅い（15.4）。
+
+**M6 での変更（19章）。** Cosmos DB のコンテナー `rulesets`（`/project_id`）と `event_archive`（`/event_key`、既定の TTL 7,776,000 秒 = 90 日）を足した。ロールは増やしていない（Triage と開発者の Cosmos DB のデータのロールがアカウント単位で付いている）。
 
 ### 13.2 ロールの割り当て
 
@@ -1718,6 +1726,118 @@ M5 では、承認が要るツールの呼び出しを承認待ちにして、�
 - **Cosmos DB の読み出しの失敗。**`outbox` が読めないとき、カードは「状態を読めない」になりボタンが消える作りだが、実際に読み出しを失敗させては見ていない。
 - **広いロール。**チャットアプリの Managed Identity は `outbox` を書ける（18.8.2）。
 - **送ったあとの押し直し。**ボタンは、送れてから 30 秒たつと、状態が変わっていなくても押せるようになる。M4 の確認では、0 台の worker が起きるまで約 31 秒かかった。起きる前に押し直すと、拒否の知らせが 2 回出ることがある（実行は 1 回のまま。関所が止める）。
+
+## 19. M6 の実装（単位 A）
+
+M6 の単位 A では、ルールの更新の中身（版、影の評価、提案、有効化と切り戻し）を作った。プロジェクトのルール（層は project と learned）は Git の YAML から Cosmos DB に移した。組織のルール（`config/rules.yaml` の org）は Git に残す（4.2 のルールの3つの層のとおり）。運用コンソールのルールの画面は単位 B で、この単位では作っていない。
+
+### 19.1 作ったもの
+
+| 場所 | 役割 |
+|---|---|
+| `src/proactive_agent/rules.py` | `TriageRule` に `layer`（org、project、learned）と `expires_at`。`ProjectRules`（版つきのルールの並び）、`rules_version`（版の計算）、`validate_project_rules`、`apply_rules`（層ごとの評価） |
+| `src/proactive_agent/rulestore.py` | Cosmos DB の `rulesets` コンテナーの読み書き。版（`RuleVersion`）、有効な版を指す印（`ActiveRules`。etag で置き換える）、提案（`Proposal`） |
+| `src/proactive_agent/archive.py` | `event_archive` コンテナーの読み書き。担当のあるイベントの `GatewayEvent` を、判断の前に1件ずつ置く（すでにあれば置かない） |
+| `src/proactive_agent/shadow.py` | 影の評価。判断ログとイベントの控えから、2つのルールの版で判断を再生する純粋な関数（`replay`） |
+| `src/proactive_agent/proposals.py` | 判断ログの集計から、学習したルール（learned）の案を作る。モデルは使わない |
+| `src/proactive_agent/rule_admin.py` | seed、影の評価の実行、有効化、切り戻し。ロールの確認と、静かにする変更の確認（`QuietingNotAcknowledged`）もここ |
+| `src/proactive_agent/active_rules.py` | Triage が有効な版を読む窓口（`CachedProjectRules`）。30 秒の保持、アイドルのときの読み直し、読めないときは最後に読めた版を使い続ける |
+| `src/proactive_agent/triage.py`、`triage_worker.py` | 判断に `org_version`、`project_version`、`model_choice` を残す。起動のログは `org_ruleset=` |
+| `config/approvals.yaml` | `rules_activate: leader`（有効化に要るロール） |
+| `scripts/rules.py` | seed、seed-check、propose-from-yaml、propose-from-log、shadow、activate、rollback、show |
+| `scripts/verify_m6.py` | Azure での確認（送信、判断の待ち、影の評価の照合、Triage の読み直しの待ち、後片付けの確認） |
+| `demo/rules/` | seed 元。`checkout-demo.yaml`（M5 までの `config/rules.yaml` の projects 11 件）、`verify-m6.yaml`（版 1）、`verify-m6-v2.yaml`（版 2） |
+| `infra/resources.bicep` | `rulesets`（`/project_id`）と `event_archive`（`/event_key`、既定の TTL 90 日）。13.1 |
+
+### 19.2 データの形（作ったとおり）
+
+**版。** ルールの並び（順番に意味がある）を正規化した JSON の SHA-256 の先頭12桁。プロジェクトごとの `rulesets` に、`type=version`（id `v-<版>`）、`type=active`（id `active`）、`type=proposal`（id `prop-<ハッシュ>`）の3種類のドキュメントを置く。版は作り直さない（同じ内容は同じ版）。
+
+| ドキュメント | 主な項目 |
+|---|---|
+| version | `version`、`rules`、`parent`、`origin`（seed、proposal）、`proposal_id`、`created_by`、`created_at` |
+| active | `version`、`history`（`Activation` の並び。`kind` は seed、activate、rollback。`at`、`by`、`from_version`、`to_version`、`reason`、`proposal_id`）。置き換えは `_etag` と `If-Match` で行い、競合は `RuleConflict` |
+| proposal | `base_version`、`candidate_version`、`rules`（候補の全体）、`origin`（human、aggregation）、`evidence`、`shadow`（影の評価の結果）、`status`（draft、evaluated、activated） |
+
+**判断ログ。** `TriageDecision` に `org_version`、`project_version`、`model_choice` を足した。`ruleset_version` は `"<org_version>+<project_version または ->"`（担当がなければ `-`）。`model_choice` はモデルが選んだ判断そのもので、しきい値に届かず `record` に倒した判断や、拒否と区別するために持つ。M6 より前の判断には、この3つがない。
+
+**イベントの控え。** `event_archive` は `event_key` で引き、`GatewayEvent` をそのまま持つ。担当のあるイベントだけを置く（担当なしで捨てるものは置かない）。TTL はコンテナーの既定の 7,776,000 秒（90 日）で、すでにあれば置かないので、再配信で期限は延びない。
+
+**影の評価。** 基準（base）は、案を作ったときの有効な版を再生した結果で、候補（candidate）は案のルールを再生した結果である。判断ログに残っていた判断（recorded）は参考の列として並べるだけで、比べる相手ではない。モデルに回ったイベントは、base も candidate も、記録されたモデルの判断をそのまま使う。「未定」になるのは、base で当たっていたルールが候補で当たらなくなり、ほかのルールも当たらないときだけである。レポートは、再生した件数、再生できなかった件数（控えがない）、判断が変わる行（recorded、base、candidate の3列）、モデルからルールに移る件数、ルールから未定になる件数、静かになる件数（うち緊急度の高いもの）を持つ。
+
+**層。** org、project、learned の順に最初に当たったものが勝つ。`triage`（モデルに回す）のルールに当たったときは、org の層ならそこで止めてモデルに回す。project の層なら、下の learned の層まで見て、learned に決めるルールがあればそれが勝ち、なければモデルに回す（学習したルールが、モデルに回っていたイベントを引き取れるようにするため）。learned のルールは `expires_at` が必須で、期限が過ぎたものは再生の時刻（`now`）で外す。`validate_project_rules` は、org の層のルールをプロジェクトに置くことと、id の重複（組織のルールとの重複を含む）と、learned が project より前にあることを拒否する。
+
+**集計の案。** 期間（既定 14 日）、件数の下限（既定 5 件）、確率の平均の下限（既定 0.8）、期限（既定 30 日）は引数で変えられる。数えるのは `model_choice` が判断と同じモデルの判断だけで、しきい値に倒したものと拒否は数えない（`excluded` に数だけ出す）。「確率の平均」は、選んだ判断の確率の平均である。
+
+### 19.3 動かし方
+
+組織のルールは今までどおり Git の `config/rules.yaml` で、プロジェクトのルールは Cosmos DB から `scripts/rules.py` で扱う。作業はすべて `az login` した人の ID で行い、出力には Entra のオブジェクト ID の先頭 4 文字だけを出す。
+
+1. **移行の順番。** `azd provision`（コンテナーを作る）、`rules.py seed`（`demo/rules/` から置く）、`rules.py seed-check`（Cosmos DB の版が元の YAML と一致することを確かめる。`--file <YAML>` か `--from-ref <git の ref>:<パス>`）、`azd deploy triage` の順に行う。seed の前に新しい Triage を出すと、プロジェクトのルールが読めない。seed は、すでに有効な版があり内容が違うときは上書きせず、断る。
+2. **案を作る。** `rules.py propose-from-yaml --project <id> --file <YAML>`（人が書く）か、`rules.py propose-from-log --project <id> [--days N --min-count N --min-confidence P --expires-days N]`（集計）。同じ案は同じ id になり、二度作らない。
+3. **影の評価。** `rules.py shadow --project <id> --proposal <案の id>`。判断ログの問い合わせの件数、ページ数、RU と、控えの読み取りの件数も出す。
+4. **有効化と切り戻し。** `rules.py activate --project <id> --proposal <案の id> --reason <理由>`（`config/approvals.yaml` の `rules_activate` のロールを持つメンバーだけ。案の基準の版が現在の有効な版と同じで、その組の影の評価があることが条件。静かにする変更で緊急度の高いものがあるときは、`--accept-quieting` が要る）、`rules.py rollback --project <id> --reason <理由>`（ひとつ前の版へ。影の評価は要らない）。Triage は再起動しなくても、有効な版を読み直す。保持の 30 秒と、受信のアイドルの待ち（最長 30 秒）の分だけ遅れる。
+5. **確認。** `uv run python scripts/verify_m6.py`（`send`、`wait`、`check-shadow`、`wait-read`、`status`、`cleanup`）。
+
+### 19.4 確かめたこと
+
+2026-12-12 の 04:35（seed）から 04:56（後片付けの確認）まで（UTC）に、Japan East の `rg-proagent-m0` で実測した。確認用のプロジェクトは `verify-m6`（リポジトリ `contoso/verify-m6-app`）で、版 1 は `pull_request.opened` を記録、`push` を無視する 2 件、版 2 は `pull_request.opened` を無視する 2 件。どちらもエージェントを起こさない。実行する人は、サインインしている開発者本人（ID は `<developer-oid>`）で、確認のあいだだけ `members` に登録し、終わったら消した。ログは実行した場所の `m6-evidence` に保存した（このリポジトリには入れていない）。
+
+**移行の順番（確認の7）。** `azd provision` の事前確認（`--preview`）に出た変更は、Container App、環境、AI Services などへの `Modify` だけで、`Create` と `Delete` の行はなかった（Cosmos DB のコンテナーは事前確認に出なかった。入れ子のリソースは一覧に出ないとみられるが、確かめていない。`Modify` の多くは、テンプレートが書かない既定値との差で、実際の変更ではないとみられる）。`provision` のあと、コンテナーは `rulesets`（`/project_id`、TTL なし）と `event_archive`（`/event_key`、TTL 7,776,000 秒）だった。`seed` で checkout-demo に版 `89f72a8e432a`（11 件）を置き、`seed-check` で、Cosmos DB の有効な版が、コミット `c92cde6` の `config/rules.yaml` の projects（11 件、順番まで同じ、版 `89f72a8e432a`）とも、`demo/rules/checkout-demo.yaml` とも一致することを確かめた。そのあとで Triage をデプロイした。
+
+**版 1 で判断され、控えが残る（確認の1）。** `pull_request.opened` を 2 件と `push` を 1 件送った。判断は、`pull_request.opened` が `record`（ルール `record-pr-opened`）、`push` が `ignore`（ルール `ignore-push`）。3 件とも `project_version` が `a0c1e79785a4`、`ruleset_version` が `cee0c55ab3fc+a0c1e79785a4` で、本文の控えが `event_archive` に残った。
+（この前に、担当の割り当てを入れる前の Triage に同じ 3 件を送り、`routing:no-assignment` で `ignore` になり、`project_version` はなく、控えは残らなかった。担当のないイベントを置かない、という設計のとおり。割り当てを足して Triage をデプロイし直したあとに送り直した結果が上のものである。最初の 3 件のログは、送り直しの記録で上書きされて残っていない。）
+
+**影の評価（確認の2、8）。** 版 2 の案（`prop-70a445d10402`、base `a0c1e79785a4`、candidate `bb90bf14e7b8`）の影の評価は、再生 3 件、再生できない 0 件、判断が変わるのは 2 件だった。変わった 2 件は `pull_request.opened` で、recorded は `record`（`record-pr-opened`）、base は `record`（`record-pr-opened`）、candidate は `ignore`（`ignore-pr-opened`）。変わらなかった `push` は再生されていて、一覧にない。`verify_m6.py check-shadow` は、変わるイベントの集合が送った `pull_request.opened` の 2 件と一致することと、`push` が再生されたうえで一覧にないことを確かめて OK だった。
+パーティションをまたぐ判断ログの問い合わせは、verify-m6 の 3 件、1 ページ、3.30 RU で、控えの読み取りは 3 件（点読み）だった。同じ問い合わせの測り直しは、verify-m6 の 10 件で 3.56 RU（1 ページ）、checkout-demo の 14 日間の 27 件で 4.15 RU（1 ページ）。請求の RU の合計は、ページごとの `x-ms-request-charge` を足して出した。
+
+**有効化の拒否（確認の6）。** メンバーとして登録していない人の有効化は `ActivationDenied: メンバーとして登録されていない`、ロールのないメンバーの有効化は `ActivationDenied: 有効化に必要なロール 'leader' がない` で断られ、有効な版は `a0c1e79785a4` のままだった。
+
+**版 2 の有効化と新しいイベント（確認の3）。** `leader` を付けて有効化した（04:46:07.25 UTC に有効化の記録）。Triage のログに `プロジェクトのルールを読んだ project=verify-m6 version=bb90bf14e7b8 前=a0c1e79785a4` が 04:46:25.46 に出た。有効化の記録から 18.2 秒（Cosmos DB が付けた `_ts` から 19.5 秒）。そのあとに送った `pull_request.opened` は、`ignore`（`ignore-pr-opened`）、`project_version` が `bb90bf14e7b8`、`ruleset_version` が `cee0c55ab3fc+bb90bf14e7b8` だった。
+
+**切り戻し（確認の4）。** 04:47:19.89 に切り戻し、Triage のログに `版 a0c1e79785a4 前=bb90bf14e7b8` が 04:47:29.10 に出た。切り戻しの記録から 9.2 秒（`_ts` から 10.1 秒）。そのあとに送った `pull_request.opened` は `record`（`record-pr-opened`）、`project_version` が `a0c1e79785a4` で、判断が戻った。履歴は seed、activate、rollback の 3 件で残り、案は `activated` になった。切り替えから読み直しまでの 2 回の値（18.2 秒、9.2 秒）は、30 秒の保持と、Triage の受信の待ち時間（アイドルのときだけ読み直す）の組み合わせで決まる値で、上限は、保持の 30 秒に受信の待ち 30 秒を足したものとみている（上限そのものは測っていない）。この 2 回はどちらも Triage が起きている最中だった。眠っている Triage の最初の読み込みは、メッセージが来て起きたときに行われるので、切り替えはそのときから効く。
+
+**集計の案（確認の5）。** `pull_request.edited` を 5 件送ると、すべてモデルが `record` を選んだ（版 1 は `edited` に当たるルールがない）。既定の下限（確率の平均 0.8）で `--min-count 6` にすると、案になる種類はなかった。`--min-count 5 --min-confidence 0.5` を引数に渡すと、案 `prop-1c1f8780c112`（base `a0c1e79785a4`、candidate `a7dbe3df92e8`、ルール 3 件）ができた。根拠は `pull_request.edited` の `record` が 5 件、確率の平均 0.618、数えなかった判断 0 件。影の評価は、再生 10 件、再生できない 0 件、判断が変わる 0 件、モデルからルールに移る件数 5 件、ルールから未定になる件数 0 件、静かになる件数 0 件で、モデルに回っていた 5 件が、候補ではルールで決まる（結果の判断は同じ）ことが出た。この案は有効にしていない（`draft` のまま、`rulesets` に残してある）。
+
+**後片付け。** verify-m6 の有効な版は `a0c1e79785a4`（版 1）に戻してある。`members` の行は消した。verify-m6 のタイマーはなく、checkout-demo の朝の brief（`2026-12-14T00:00Z`）が active なまま、active なタイマーはそれ 1 件だけだった。Container Apps の replica の数は、最後のイベントの 8 分後（04:56 UTC）の確認で、5 つのアプリすべてが 0 だった（最後のイベントの 5 分後の確認では、Ingest と Triage がまだ 0 でなかった）。
+
+### 19.5 設計から変えたところ
+
+- **learned のルールが、project 層の `triage` を引き取る。** project 層の `triage`（モデルに回す）ルールに当たったイベントでも、learned の層に決めるルールがあれば、それで決まる。集計の案は、モデルが同じ判断を繰り返す種類のイベントをルールに移すためのもので、`model-issues` のような project 層の `triage` ルールが先に当たる種類を引き取れないと、案が効かないからである。org の層の `triage` は引き取らせない（組織のルールが決めたモデル行きを、下の層が覆さない）。`tests/test_rules.py` で確かめた。
+- **`model_choice`。** 判断に、モデルが選んだ判断そのものを足した（スケッチにない）。集計がしきい値に倒した判断や拒否を数えないために要る。
+- **「確率の平均」。** 集計の `--min-confidence` は、選んだ判断の確率の平均である（`TriageDecision.confidence` ではない）。
+- **`rules_activate` は別のキー。** `config/approvals.yaml` の `rules_activate` は、ツールの承認の表とは別のトップレベルのキーにした。ツール名を持たない承認だからである。
+- **再生の時刻は 1 回。** learned のルールの期限は、再生の 1 回の `now` で判定する（イベントごとの時刻ではない）。
+- **seed のやり直し。** verify-m6 の版 1 は、seed のあとにルールを足したので、seed が断った。verify-m6 の `version` と `active` の 2 ドキュメントを消して、置き直した（古い版 `3d00a974118c`）。checkout-demo の seed は一度で通っている。
+- **確認用の送信。** `Console.send` に `action` の上書きを足した（`pull_request.edited` を作るため）。確認用のルールに `ignore-push` を足した（変わらないイベントも再生されることを見るため）。
+- **事前確認のノイズ。** `azd provision --preview` は、`Modify` の行に、Bicep が書かない既定値との差を多く出す。`Delete` の行がなく、一覧のリソースがすべて `rg-proagent-m0` のものであることを見て進めた（コンテナーは provision のあとで確かめた）。
+- **古い Triage イメージ。** M5 までのイメージは、`config/rules.yaml` の projects を読む。新しいイメージは projects を持たない `config/rules.yaml` を読み、プロジェクトのルールは Cosmos DB から読む。seed の前にデプロイすると、プロジェクトのルールがない状態になる。
+
+### 19.6 まだ確かめていないこと、扱っていないこと
+
+- **有効化の権限は、誤操作を防ぐためのもので、安全の境界ではない。** `rules_activate` は、`rules.py` が `az login` の ID を `members` で引いて確かめる。Cosmos DB のデータのロールを持つ人は、`rulesets` に直接書けば、このチェックを通らずに有効な版を変えられる。信頼の境界は 4.7 の承認と同じで、書ける人を限ることで守る。
+- **静かにする変更の確認は、単体テストだけ。** 緊急度の高いイベントが `wake` から `ignore` や `record` に変わる案で、`--accept-quieting` がないと断ること、通知を増やす変更は止めないことは、`tests/test_rule_admin.py` で確かめた。Azure の判断ログでは、この組み合わせのイベントを作らなかった。
+- **最後に読めた版を使い続ける動き。** 有効な版が読めない、または検証を通らないときに、Triage が最後に読めた版を使い続けること（`CachedProjectRules`）は、単体テストだけで確かめた。Azure で Cosmos DB を止める確認はしていない。
+- **有効化の競合（412）。** 有効な版の印が、置き換えの間に別の人に変えられたときに `RuleConflict` で断ることは、単体テスト（`tests/test_rule_admin.py`）だけ。
+- **眠っている Triage の読み直しの時間。** 測ったのは起きている Triage だけ（18.2 秒と 9.2 秒）。
+- **大きな判断ログの再生。** 問い合わせは 27 件までしか測っていない。件数が増えたときの RU とページ数、再生の時間は測っていない。
+- **控えの TTL。** 90 日の削除は、期間が長く観察していない。TTL は最後に書いた時刻から数え、serverless では削除に RU がかかる（出典の表）。M6 より前の判断には控えがなく、影の評価は「再生できない」として数える。
+- **`scripts/run_once.py`。** M5 から壊れていることが分かっている（M5 の注）。M6 では直していない。
+- **判断の評価の指標。** 影の評価は判断が変わる件数を出すだけで、変わった判断が正しいかどうかは、人が見る。適合率と再現率は M7（12.7）。
+- **版のドキュメントの大きさ。** 1 つの版が 2 MB（19.7）を超えるほどルールが多いときの検査と上限は作っていない。
+- **新しい Triage で判断された checkout-demo のイベント。** Azure では、checkout-demo の seed が元の YAML と一致することまでしか確かめていない。checkout-demo のイベントを送ると、エージェントを起こすものがあるので、送らなかった。判断が `project_version` つきで残ることは verify-m6 で確かめた。
+- **運用コンソールのルールの画面。** 単位 B。
+
+### 19.7 出典
+
+| 確かめたこと | 出典 | 済 / 抜粋 |
+|---|---|---|
+| 項目の最大サイズは 2 MB（JSON の UTF-8 の長さ） | [Azure Cosmos DB service quotas and default limits](https://learn.microsoft.com/azure/cosmos-db/concepts-limits#per-item-limits) | 済。版のドキュメントが 2 MB を超えるほどルールが多い場合の扱いは、作っていない（19.6） |
+| TTL は最後に更新した時刻（`_ts`）から数える。serverless では、期限切れの削除に、削除と同じ割合で RU がかかる。TTL の最大値は 2,147,483,647 秒 | [Time to live in Azure Cosmos DB](https://learn.microsoft.com/azure/cosmos-db/time-to-live) | 済 |
+| 項目の `_etag` と `If-Match` で更新を条件づけられ、合わなければ 412 | [Transactions and optimistic concurrency control](https://learn.microsoft.com/azure/cosmos-db/database-transactions-optimistic-concurrency#optimistic-concurrency-control) | 済 |
+| Python SDK で、直前の操作の請求 RU は `container.client_connection.last_response_headers['x-ms-request-charge']` に入る。クエリは、結果を反復し始めてから出る（ページごとの値を足す） | [Find the request unit charge for operations in Azure Cosmos DB for NoSQL](https://learn.microsoft.com/azure/cosmos-db/find-request-unit-charge#use-the-python-sdk)、[Get SQL query execution metrics ... Python SDK](https://learn.microsoft.com/azure/cosmos-db/query-metrics-performance-python) | 済 |
+| 412 は SDK が再試行しない。読み直してから更新し直す | [Design resilient applications with Azure Cosmos DB SDKs](https://learn.microsoft.com/azure/cosmos-db/conceptual-resilient-sdk-applications#should-my-application-retry-on-errors) | 済 |
+| 切り替えから Triage の読み直しまでの秒数、パーティションをまたぐ問い合わせの RU | Learn に記述なし。19.4 の実測だけ | 実測 |
 
 ## 参考
 

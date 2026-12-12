@@ -74,7 +74,7 @@ uv run python scripts/set_webhook_secret.py
 uv run python -m proactive_agent.console
 ```
 
-コンソールの画面で雛形のイベントを選んで送ると、Key Vault の秘密で署名して Ingest の公開 URL に POST します。署名を壊して送る、同じイベントをもう一度送る、もできます。送ったイベントが、ルールで決まったか、モデルが決めたか、重複として捨てられたかは、同じ画面のタイムラインに出ます（判断と、起こした場合の run が `event_key` でつながります）。判断のルールは `config/rules.yaml`、受け付ける送り元は `config/sources.yaml`、リポジトリとプロジェクトの対応は `config/assignments.yaml` にあります。
+コンソールの画面で雛形のイベントを選んで送ると、Key Vault の秘密で署名して Ingest の公開 URL に POST します。署名を壊して送る、同じイベントをもう一度送る、もできます。送ったイベントが、ルールで決まったか、モデルが決めたか、重複として捨てられたかは、同じ画面のタイムラインに出ます（判断と、起こした場合の run が `event_key` でつながります）。判断のルールのうち、組織のものは `config/rules.yaml`、プロジェクトのものは Cosmos DB（`scripts/rules.py` で案を作り、影の評価をして、有効にします。[19章](docs/design.md)）、受け付ける送り元は `config/sources.yaml`、リポジトリとプロジェクトの対応は `config/assignments.yaml` にあります。
 
 通しの確認は、コンソールを動かしたまま `uv run python scripts/verify_m2.py batch --state <JSON のパス>` で行います（`wait`、`late`、`report` が続きます。窓の外の重複は 12 分以上あけて `late` で送ります）。
 
