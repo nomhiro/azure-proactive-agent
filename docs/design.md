@@ -1675,7 +1675,7 @@ M5 では、承認が要るツールの呼び出しを承認待ちにして、�
 - **押す。**JS は `ap-<uuid>` を作ってカードに持ち、`POST` する。送れなかったとき（503 など）は、同じ判断をもう一度押すと同じ `event_id` で再送する。判断を変える、または結果が出て状態が変わると、新しい ID にする。送れたのに 30 秒たっても状態が変わらないときは、押し直せるようにする（新しい ID）。
 - **サーバー。**`actor_id` は `X-MS-CLIENT-PRINCIPAL` の `oid` だけから決める。本文の `actor_id`、`source`、`tenant_id` などは読まない（読まない項目は pydantic が捨てる）。`event_id` が `ap-<uuid>` の形でなければ 422。`suspension_id` と `call_id` が、そのプロジェクトの Suspension にあることだけ確かめ、なければ 404 で何も送らない。**決まったあとの call でも送る**（二度押しと再送を止めるのは worker。ここで止めると、送ったかどうかが見えなくなる）。`MessageId` = `event_id`、`SessionId` = `project_id` は、`member_message` と同じ送り口（`ServiceBusInboxSender`）を使う。inbox に送れなければ 503（同じ `event_id` でもう一度送れる）。
 - **同じパーティションの別の行。**`outbox` には、メッセージ、受領証、Suspension が同じ `project_id` に入る。メッセージの ID を `suspension_id` として送ると、`Suspension` として読めず例外になるので、404 にする（Azure で確かめた。18.8.4）。
-- **権限（最小権限）。**チャットアプリの Managed Identity は、すでに Cosmos DB の `Cosmos DB Built-in Data Contributor` をアカウントのスコープで持っている（17.8.1）。`outbox` を読むための追加のロールは作っていない。必要なのは `outbox` の読み取りだけだが、このロールは読み書きの両方を許し、アカウントのスコープなので、`outbox` を書けてしまう。コンテナーのスコープや読み取り専用のロールに狭めると SDK のメタデータの読み出しが通らないおそれがあるので（17.8.1）、広いままにしてある。コードは `outbox` を読む口（`get_suspension`）だけを `ChatService` に渡す。
+- **権限（最小権限）。**チャットアプリの Managed Identity は、すでに Cosmos DB の `Cosmos DB Built-in Data Contributor` をアカウントのスコープで持っている（17.8.1）。`outbox` を読むための追加のロールは作っていない。必要なのは `outbox` の読み取りだけだが、このロールは読み書きの両方を許し、アカウントのスコープなので、`outbox` を書けてしまう。Bicep のコメントは、コンテナーのスコープに狭めると SDK のメタデータの読み出しが通らないおそれがあるとして、アカウントのスコープにした（15章）。このアプリで狭めて試してはいないので、広いままにしてある。コードは `outbox` を読む口（`get_suspension`）だけを `ChatService` に渡す。
 
 #### 18.8.3 動かし方
 
@@ -1687,7 +1687,7 @@ M5 では、承認が要るツールの呼び出しを承認待ちにして、�
 
 | # | 確かめたこと | 結果 | 証拠 |
 |---|---|---|---|
-| 1 | カードが、保存した引数とロールと状態つきで、チャットアプリの JSON と画面に出る | 本人を `members` にロールなしで登録し、「PR 42 にコメントして」と書いた（01:03:25）。run は 12 秒で `suspended`、カードは 01:04:35 に配信された。bearer で呼んだチャネルの JSON と `/p/verify-m5` に、カードが `state=pending`、`repo`、`number=42`、本文の全文、`approver_role=leader` で出た。Cosmos DB の Suspension の引数と一致。画面のこのカードの部分にだけ `data-decision`（ボタン）がある。応答に本人の oid は出ない。`github_sim` は 2 件のまま | `40-02-request.txt`、`40-03-chat-card-pending.txt` |
+| 1 | カードが、保存した引数とロールと状態つきで、チャットアプリの JSON と画面に出る | 本人を `members` にロールなしで登録し、「PR 42 にコメントして」と書いた（01:03:25）。run は 12 秒で `suspended`、カードは 01:04:35 に配信された。bearer で呼んだチャネルの JSON に、カードが `state=pending`、`repo`、`number=42`、本文の全文、`approver_role=leader` で出て、Cosmos DB の Suspension の引数と一致した。`/p/verify-m5`（HTML）では、repo と承認者のロールが出ること、このカードの部分にだけ `data-decision`（ボタン）があることを見た（本文の全文が HTML に出ることは、単体テストとローカルのブラウザーで確かめた）。応答に本人の oid は出ない。`github_sim` は 2 件のまま | `40-02-request.txt`、`40-03-chat-card-pending.txt` |
 | 2 | 存在しないものを押すと 404 で、何も送らない | 知らない `suspension_id`、知らない `call_id`、**カードのメッセージの ID を `suspension_id` にしたもの**、知らないプロジェクトが、どれも 404（0.0 から 0.1 秒）。3 つ目は `outbox` の別の種類の行で、`Suspension` として読めない経路。何も送られないことは、単体テストで確かめた（Azure では、押下が worker に届かなかったことまでは見ていない） | `40-03-chat-card-pending.txt` |
 | 3 | ロールのない本人が、チャットアプリで承認しても実行されない | 01:05:11 に `POST` が 200（1.2 秒）。本文には偽の `actor_id`（別の ID）と `source=console` を入れた。worker は 01:05:12.9 に「承認を拒否: missing_role。エージェントは呼ばない・実行しない」、01:05:14.0 に「投稿 1 件、エージェントは呼ばない」。`Denial` の `actor_id` は偽の値ではなく本人。スレッドに「承認できません: …あなたにはそのロールがありません」が届いた。`github_sim` は 2 件のまま。拒否が記録されるのを待ってから、次に進んだ | `40-04-chat-approve-norole.txt`、`40-04-worker-log-norole.txt` |
 | 4 | 拒否のあとのカード | `state=pending`（ボタンは出たまま）、`denied=1`、`my_denial=missing_role`、画面に「あなたの押下は拒否された」 | `40-05-chat-card-after-denial.txt` |
@@ -1695,7 +1695,7 @@ M5 では、承認が要るツールの呼び出しを承認待ちにして、�
 | 6a | 同じクリックの再送（同じ `event_id`）で、2 回目は実行されない | 01:07:09 に同じ `event_id` で `POST`、200。90 秒待っても、`github_sim` は 3 件、Suspension の call は変わらず、新しい run も outbox の行もない。**worker のログに 2 回目の受信がない**（`受信` は 01:06:01.7 の 1 回だけ）。Service Bus の重複検出が落としたと考えられる（推測。重複検出の側の計測値は見ていない） | `40-08-chat-retry-same-event-id.txt`、`40-08-worker-log-same-event-id.txt` |
 | 6b | 同じカードをもう一度承認（新しい `event_id`）しても、実行されない | 01:09:09 に `POST`、200。worker は 01:09:11.5 に受信し、01:09:11.7 に「承認を無視: call は pending でない（status=approved）。何も実行しない」、「投稿 0 件、エージェントは呼ばない」。`github_sim` は 3 件のまま、新しい run はない。**これが「pending でない」経路** | `40-09-chat-approve-again-new-event-id.txt`、`40-09-worker-log-new-event-id.txt` |
 | 6c | 同じ `event_id` を別の `MessageId` で送り直しても、実行されない（再配信の代わり） | 01:09:50 に送り直し。worker は 01:09:52.9 に受信し、01:09:52.97 に「1 件は受領証がある（処理済み）。エージェントを呼ばずに配信の依頼を送り直す」。`github_sim` は 3 件のまま。**これが受領証の経路**（ライブのログでは取れず、Log Analytics で取った） | `40-10-resend-same-event-other-messageid.txt`、`40-10-worker-log-receipt-path.txt` |
-| 7 | 後片付け | 本人の `members` の行を消し、0 人に戻した。フォローアップは 0 件。replica が 0 に戻ったのは `40-12-replicas-final.txt` のとおり | `40-11-cleanup.txt`、`40-12-replicas-final.txt` |
+| 7 | 後片付け | 本人の `members` の行を消し、0 人に戻した。フォローアップは 0 件。worker は 01:12 にはすでに 0（最後の run の終了 01:06:14 の約 6 分後）、dispatcher は 01:16 までに 0、chat は 01:17 に 0（最後の chat への要求は 01:09 の押下）。ingest と triage は終始 0 | `40-11-cleanup.txt`、`40-12-replicas-final.txt` |
 
 画面の JS は、Azure ではなくローカルのブラウザー（Playwright、偽の保存先、principal の見出しを足した実際のアプリ）で動かした。(1) 最初の表示で、本文の `<b>` が要素にならず文字のまま出る。(2) inbox の送信を 1 回失敗させて押すと「送れなかった（503）」が出て、同じボタンを押し直すと**同じ `event_id`** で 200 になり、inbox に 1 件だけ届く。(3) 5 秒ごとの更新を 6 秒待つあいだ、押した直後のボタン（押せない状態）と `event_id` が残る。(4) Suspension に拒否を足すと、署名が変わって注記が出て、ボタンがまた押せるようになる。(5) `approved` にすると、「承認済み」になってボタンが消える。(6) 画面のカードを消して更新を待つと、JS が同じカードを作り直し、押すと `reject` が届く。記録は `40-local-browser-check.txt`。
 
@@ -1717,6 +1717,7 @@ M5 では、承認が要るツールの呼び出しを承認待ちにして、�
 - **同じクリックの再送を止めたのが Service Bus の重複検出であること。**worker のログに 2 回目の受信がないことからの推測（17.8.6 と同じ）。
 - **Cosmos DB の読み出しの失敗。**`outbox` が読めないとき、カードは「状態を読めない」になりボタンが消える作りだが、実際に読み出しを失敗させては見ていない。
 - **広いロール。**チャットアプリの Managed Identity は `outbox` を書ける（18.8.2）。
+- **送ったあとの押し直し。**ボタンは、送れてから 30 秒たつと、状態が変わっていなくても押せるようになる。M4 の確認では、0 台の worker が起きるまで約 31 秒かかった。起きる前に押し直すと、拒否の知らせが 2 回出ることがある（実行は 1 回のまま。関所が止める）。
 
 ## 参考
 

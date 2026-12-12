@@ -555,7 +555,7 @@ def cmd_chat_card(env: Env, args: argparse.Namespace) -> None:
         "状態は Suspension の call と同じ向き": a["state"] == call.status
         or (a["state"] == "expired" and call.status == "pending"),
         f"拒否の回数が {args.expect_denied}": a["denied"] == args.expect_denied,
-        "画面（HTML）に引数の本文の先頭とロールが出る": page.status_code == 200
+        "画面（HTML）に repo と承認者のロールが出る": page.status_code == 200
         and stored_args["repo"] in page.text
         and call.approver_role in page.text,
         "ボタンは、このカードが pending のときだけ画面に出る": (BUTTONS in card_html) == pending,
