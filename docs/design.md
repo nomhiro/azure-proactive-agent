@@ -747,14 +747,14 @@ GitHub への権限は、GitHub App を2つに分けて、読み取りと書き�
 
 | ツール | 実行する場所 | 承認 |
 |---|---|---|
-| PR、Issue、CI のログ、コミット履歴の参照 | worker（関数呼び出し。M7 で hosted agent から変えた。A2 で作る） | 不要 |
+| PR、Issue、CI のログ、コミット履歴の参照 | worker（関数呼び出し。M7 で hosted agent から変えた。A2 で作った。一覧は 20.8） | 不要 |
 | チャネルへの投稿、メンション | worker（outbox） | 不要 |
 | フォローアップの設定と取り消し | worker | 不要 |
 | Issue の担当者の設定、PR のレビュアーの付け替え | worker | リーダーの承認 |
 | PR や Issue へのコメント、ラベルの変更 | worker | リーダーの承認 |
 | チームの外（関係者のチャネルやメール）への遅延の連絡 | worker | プロジェクトマネージャーの承認 |
 
-**M5 では、書き込みのツール（`github_comment`、`github_set_assignees`）は、本物の GitHub ではなく Cosmos DB の模擬の GitHub（`github_sim`。`call_id` を ID にした「なければ作る」）に書く。本物の GitHub への書き込みは M7。** 模擬の側は、承認を実行したあとで落ちて承認のイベントが再配信されても、記録は 1 件のまま（18.4）。**本物の GitHub の書き込みには冪等キーがないので、実行したあと、結果を commit する前に落ちる窓の中では at-least-once になる。コメントの作成の REST は `body` だけを受け、冪等キーはない（M7 の単位 A1 で GitHub のドキュメントで確かめた。20.7）。この窓の扱い（実行の前に `call_id` つきの印を探す。印の文字列に加えて、コメントの作者が書き込み用 App のボットであることも条件にする）は A2 で作る。** M5 で作った書き込みは担当者の設定とコメントの 2 つで、レビュアーの付け替えとラベルの変更は作っていない。
+**M5 では、書き込みのツール（`github_comment`、`github_set_assignees`）は、本物の GitHub ではなく Cosmos DB の模擬の GitHub（`github_sim`。`call_id` を ID にした「なければ作る」）に書く。本物の GitHub への書き込みは M7。** 模擬の側は、承認を実行したあとで落ちて承認のイベントが再配信されても、記録は 1 件のまま（18.4）。**本物の GitHub の書き込みには冪等キーがないので、実行したあと、結果を commit する前に落ちる窓の中では at-least-once になる。コメントの作成の REST は `body` だけを受け、冪等キーはない（M7 の単位 A1 で GitHub のドキュメントで確かめた。20.7）。この窓の扱い（実行の前に `call_id` つきの印を探す。印の文字列に加えて、コメントの作者が書き込み用 App のボットであることも条件にする）は A2 で作った（20.8）。実機で、コメントを作った直後に worker を落として、再配信で 2 件目ができないことを確かめた（20.10）。** M5 で作った書き込みは担当者の設定とコメントの 2 つで、レビュアーの付け替えとラベルの変更は作っていない。
 
 ### 12.5 プロジェクトの charter.md の例
 
@@ -1900,11 +1900,11 @@ Azure の `rulesets` へのこの単位の書き込みは、案 `prop-1c1f8780c1
 - **画面を開いたあとに有効な版が変わったとき。**ボタンを押した時点で `rule_admin` が確かめるので、古い画面から押しても断られるだけで、黙って上書きはしない（単体テストの古い base のとおり）。画面を自動では更新しない。
 - **Teams、チャットアプリからの有効化。**この画面だけ。
 
-## 20. M7 の実装（単位 A1: GitHub とつなぐ準備）
+## 20. M7 の実装（単位 A1、A2: GitHub とつなぐ）
 
 M7 は、デモ用の公開リポジトリで 12.1 のシナリオを動かし、12.7 の評価を出すマイルストーンである。4 つの単位に分けた。単位 A は「GitHub とつなぐ」で、GitHub App を作る前後で A1 と A2 に割った。単位 B はシナリオを動かし、単位 C は評価、単位 D はブログの下書きである。
 
-A1 は、GitHub App を作る前にできる準備である。GitHub のプロジェクトごとの実行先、Key Vault の絞り込み、App を作って鍵を Key Vault に入れる script、デモ用リポジトリ、プロジェクト `demo` の骨組みを作った。App の作成とインストールはブラウザーの操作を含むので、A1 の外で、主担当が 20.3 の手順で行う。A2 は、webhook の受信、読み取りのツール、本物の書き込み、`demo` を有効にすることである（20.5）。
+A1 は、GitHub App を作る前にできる準備である。GitHub のプロジェクトごとの実行先、Key Vault の絞り込み、App を作って鍵を Key Vault に入れる script、デモ用リポジトリ、プロジェクト `demo` の骨組みを作った。App の作成とインストールはブラウザーの操作を含むので、A1 の外で、主担当が 20.3 の手順で行う。A2 は、webhook の受信、読み取りのツール、本物の書き込み、`demo` を有効にすることで、実際の Azure と公開リポジトリで確かめた（20.8 から 20.11）。20.1 から 20.7 は A1 の記録で、A2 で変わった所はその場に注記を入れた。
 
 ### 20.1 作ったもの
 
@@ -1915,16 +1915,16 @@ A1 は、GitHub App を作る前にできる準備である。GitHub のプロ�
 | `src/proactive_agent/tools.py`、`run.py`、`worker.py` | `ToolContext.repos` を `ToolContext.github`（`GitHubScope`）に置き換えた。書き込みのツールは、カードを作る前に、live の設定の有無、担当の repo、許可したログイン（担当者と本文の @メンション）を検査する。読み取りのツールが通る入口（`_live_github_repo`。sim と live の設定がないときは断る）を置いた。読み取りのツール自体は A2 |
 | `src/proactive_agent/registry.py` | 読み込みのときに `scopes_by_project` を通す（`github` が揃わない、実行先の違う2つのプロジェクトが同じ repo を担当する、を起動で落とす） |
 | `src/proactive_agent/github_app.py`、`scripts/github_app.py` | manifest のフォームを作る、ローカルで待って `code` を受ける、変換して秘密を Key Vault に書く、インストール先とリポジトリを確かめる |
-| `config/github_apps.yaml` | App の識別子（app_id、slug、client_id）。秘密ではない。`convert` が書く。いまは空 |
+| `config/github_apps.yaml` | App の識別子（app_id、slug、client_id）。秘密ではない。`convert` が書く。A1 のあと、主担当が 2 つの App の識別子を書いた |
 | `infra/resources.bicep`、`infra/main.bicep` | 2つ目の Key Vault（`kva-`）。ロールの割り当ての変更（13.2）。worker の環境変数 `AZURE_APPS_KEY_VAULT_ENDPOINT` |
 | `demo/github-repo/`、`scripts/create_demo_repo.py` | デモ用の公開リポジトリの中身と、それを作って push する script |
-| `demo/assignments.yaml`、`demo/memory/contoso/demo/`、`demo/rules/demo.yaml` | プロジェクト `demo` の担当割り当て（live）、charter、seed のルール。Azure にはまだ置いていない |
+| `demo/memory/contoso/demo/`、`demo/rules/demo.yaml` | プロジェクト `demo` の charter、seed のルール。**A2 で Azure に置いた（20.8）。担当割り当ては A2 で `config/assignments.yaml` に移し、`demo/assignments.yaml` は消した** |
 
 ### 20.2 設計から変えたところ
 
 - **12.4 からの逸脱。読み取りの鍵は worker が持つ。hosted agent は GitHub の鍵を持たない。** 12.4 は、読み取り用の App の鍵を hosted agent の Entra Agent ID が読むと書いていた。hosted agent の ID から Key Vault を読む経路は確かめていない。M1 から使っている worker の関数呼び出しの経路に、読み取りのツールを載せる。そのため、worker が2つの鍵（読み取り用、書き込み用）を持つ。書き込みの権限を hosted agent が持たない、という 12.4 の目的は保たれる（hosted agent は GitHub の資格情報を何も持たない）。失うのは、読み取りの鍵を持つ ID と書き込みの鍵を持つ ID が別、という分離である。2つの App は GitHub の側では別の権限のままで、読み取り用の鍵では書き込めない（`check --probe-write` で見る。実際の 403 は A2）。関数呼び出しの往復が増えるので、往復の上限（`DEFAULT_MAX_ROUND_TRIPS`）で足りるかは A2 で測る。
 - **GitHub の実行先は worker 全体の設定ではなく、プロジェクトごと。** スケッチの `GITHUB_WRITER=sim|github` は採らなかった。`contoso/*` は架空の名前で、同じ名前の他人の公開リポジトリがあると、全体の設定では他人のものを読み書きしうる。担当割り当ての `github` が、書き込みも読み取りも決める。`checkout-demo` と `verify-*` は `sim` のまま。
-- **`demo` の担当割り当ては `config/` に入れていない。** `config/` はすべてのイメージに入る。入れると、App をインストールした時点で、charter も seed もない `demo` に webhook が届く。`demo/assignments.yaml` に置き、入れるのは A2 の手順（20.5）にした。入れるまでは、このリポジトリの webhook は「担当なし」の判断（`routing:no-assignment`）で捨てられる。
+- **`demo` の担当割り当ては `config/` に入れていない。** `config/` はすべてのイメージに入る。入れると、App をインストールした時点で、charter も seed もない `demo` に webhook が届く。`demo/assignments.yaml` に置き、入れるのは A2 の手順（20.5）にした。入れるまでは、このリポジトリの webhook は「担当なし」の判断（`routing:no-assignment`）で捨てられる。**A2 で、`config/assignments.yaml` の `a-demo-github` に入れた（`demo/assignments.yaml` は消した。入れ先を 2 つに分けると、片方だけ古くなるため）。** イメージに入るので、Triage は最後にデプロイした。
 - **Key Vault を2つに分けた。** 20.1 と 13.2。secret 単位のロールではなく、vault を分けた。理由は 20.7。
 - **repo の二重の担当は、実行先が食い違うときだけ断る。** Triage のルーティングは、1つの repo が複数のプロジェクトに届くことを許している。そのため、同じ実行先なら許す。
 
@@ -1971,11 +1971,11 @@ uv run python scripts/github_app.py check --probe-write
 | デモ用リポジトリ | `nomhiro/proactive-agent-demo`（公開）を `scripts/create_demo_repo.py` で作った。コミットの作者と committer は GitHub の noreply アドレス。`main` への push の CI（Actions）は成功した |
 | デプロイ | worker と triage を `azd deploy` した（ingest、dispatcher、chat は変えていない）。新しい worker で `verify_m5.py` の request と approve を通した（承認待ち 1 件、承認で `RoutingGitHubWriter` から模擬の GitHub に call_id の 1 件、call は approved、エージェントが同じスレッドに結果を書いた）。新しい triage は、Ingest 経由で送った verify-m6 の `pull_request.opened` を `record-pr-opened` で record と判断した（Ingest の応答は 26.0 秒のコールドスタート）。checkout-demo のイベントは送っていない。`checkout-demo/sched-morning-brief` は、デプロイの前後で active、`armed_due=2026-12-14 00:00:00+00:00`、seq=13 のまま。最後に 5 つのアプリの replica が 0 に戻った（約 7 分） |
 
-### 20.5 `demo` を有効にする手順（A2）
+### 20.5 `demo` を有効にする手順（A2。実施済み）
 
-App を作ってインストールしたあとに、次を順に行う。いまは行っていない。
+App を作ってインストールしたあとに、次を順に行う。A2 で行った結果は 20.8 と 20.10。
 
-1. `config/assignments.yaml` に `demo/assignments.yaml` の項目を足す（`github: live` と `allowed_logins`）。`load_config` が読み込みで検査する。
+1. `config/assignments.yaml` に項目を足す（`github: live` と `allowed_logins`）。`load_config` が読み込みで検査する。
 2. `uv run python scripts/seed_memory.py`（charter と index を Blob に置く。既にあるファイルは上書きしない）。
 3. `uv run python scripts/rules.py seed --project demo`、続けて有効にする（19.3）。seed の元は `demo/rules/demo.yaml`。
 4. `uv run python scripts/members.py add --project demo --me --role leader` で、リーダーのメンバーを登録する（Entra のオブジェクト ID は、script が `az login` の本人から引く。リポジトリには入れない）。
@@ -1988,16 +1988,16 @@ App を作ってインストールしたあとに、次を順に行う。いま�
 - **GitHub の manifest のキーの名前（未確認）。** `default_permissions` に、REST の installation token の `permissions` の名前（`vulnerability_alerts` など）を使った。manifest の説明のページには、権限の名前の一覧がない。GitHub の作成の画面に出る権限の一覧で、主担当が目で確かめる。違っていれば `PERMISSIONS`（`github_app.py`）を直す。
 - **`redirect_url` に `http://localhost:<port>/...` を使ってよいか（未確認）。** ページには書いていない。動かなければ 20.3 の 4 の手順（URL の `code` を読む）に落とす。
 - **`hook_attributes` を省いた manifest（未確認）。** 書き込み用の App は webhook を持たないので省いた。ページは必須とも省略可とも明記していない。
-- **PR の作者は自分をレビュアーにできない（ドキュメントに記述なし）。** ドキュメントにない。GitHub の issue では「Review cannot be requested from pull request author」の 422 が報告されている。デモのアカウントが 1 つなので、「止まったレビュー」と「レビュアーの付け替え」は 1 アカウントでは起こせない。単位 B で場面を言い換える（App で PR を作り、ユーザーをレビュアーにする）。A2 で、実際のリポジトリで 422 を確かめる。
-- **個人のリポジトリで担当者にできる人（記述なし）。** ドキュメントには「`GET /repos/{owner}/{repo}/assignees` が割り当てられる人の一覧」と「push の権限がない人は無視される」とあるが、個人のリポジトリ向けの記述はない。担当者は `allowed_logins`（持ち主だけ）に絞るので、A1 の範囲では影響しない。A2 で、実際に担当者を付けて確かめる。
-- **担当者の追加をやり直しても結果が同じか。** 「すでに割り当てられている人は置き換えられない」とあるが、エラーにならないとは書いていない。A2 で確かめる。
-- **`author_association` の payload 上の位置。** REST の説明のページには、フィールドと値（OWNER、MEMBER、COLLABORATOR、CONTRIBUTOR、FIRST_TIMER、FIRST_TIME_CONTRIBUTOR、MANNEQUIN、NONE）がある。webhook の説明のページに、ネストした位置の記述はない。`issue.author_association`、`comment.author_association`、`pull_request.author_association`、`review.author_association` は、octokit/webhooks のサンプルの payload から読んだ（docs.github.com ではない）。A2 で実際の webhook を 1 件ずつ見て確かめる。
+- **PR の作者は自分をレビュアーにできない（ドキュメントに記述なし）。** ドキュメントにない。GitHub の issue では「Review cannot be requested from pull request author」の 422 が報告されている。デモのアカウントが 1 つなので、「止まったレビュー」と「レビュアーの付け替え」は 1 アカウントでは起こせない。単位 B で場面を言い換える（App で PR を作り、ユーザーをレビュアーにする）。A2 では確かめていない（20.11）。
+- **個人のリポジトリで担当者にできる人（記述なし）。** ドキュメントには「`GET /repos/{owner}/{repo}/assignees` が割り当てられる人の一覧」と「push の権限がない人は無視される」とあるが、個人のリポジトリ向けの記述はない。担当者は `allowed_logins`（持ち主だけ）に絞るので、A1 の範囲では影響しない。A2 で確かめた。持ち主（`nomhiro`）を担当者にできた（20.10）。
+- **担当者の追加をやり直しても結果が同じか。** 「すでに割り当てられている人は置き換えられない」とあるが、エラーにならないとは書いていない。A2 で確かめた。すでにいる持ち主を、承認の再実行で 5 回付け直しても、エラーにならず、担当者は 1 人のままだった（20.10）。
+- **`author_association` の payload 上の位置。** REST の説明のページには、フィールドと値（OWNER、MEMBER、COLLABORATOR、CONTRIBUTOR、FIRST_TIMER、FIRST_TIME_CONTRIBUTOR、MANNEQUIN、NONE）がある。webhook の説明のページに、ネストした位置の記述はない。`issue.author_association`、`comment.author_association`、`pull_request.author_association`、`review.author_association` は、octokit/webhooks のサンプルの payload から読んだ（docs.github.com ではない）。A2 で確かめたのは `issue.author_association` だけ（持ち主が作った Issue でルールが当たった）。コメント、PR、レビューの位置は確かめていない（20.11）。
 - **webhook の secret が全インストールで同じか、`metadata` の read が自動で付くか。** ドキュメントに明記がない。App は 1 つのリポジトリにだけインストールするので影響しない。
-- **Dependabot の警告の REST が、個人のリポジトリの GitHub App で使えるか。** 読み取りのツールは A2。単位 B で「Dependabot の critical」の場面を、実際の警告で起こせるかを決める。
+- **Dependabot の警告の REST が、個人のリポジトリの GitHub App で使えるか。** 読み取りのツールは A2 でも作っていない（20.11）。単位 B で「Dependabot の critical」の場面を、実際の警告で起こせるかを決める。
 - **hosted agent の ID から Key Vault を読む経路。** 確かめていない（20.2）。
-- **at-least-once の窓の扱い（12.4）。** GitHub の書き込みに冪等キーがないことは、コメントの作成のページで確かめた（`body` だけ）。`call_id` の印とボットの作者の確認は A2。
-- **読み取りのツール、本物の書き込み、webhook の受信。** A2。
-- **`checkout-demo` の実機の brief。** 2026-12-14 00:00Z に初めて新しい worker で動く。テストは通ったが、Azure ではその時刻まで見られない。デプロイのあとに worker を起動して確かめた範囲は、20.4 の「デプロイ」。
+- **at-least-once の窓の扱い（12.4）。** GitHub の書き込みに冪等キーがないことは、コメントの作成のページで確かめた（`body` だけ）。`call_id` の印とボットの作者の確認は A2 で作り、確かめた（20.10）。
+- **読み取りのツール、本物の書き込み、webhook の受信。** A2 で作り、確かめた（20.8 から 20.10）。
+- **`checkout-demo` の実機の brief。** 2026-12-14 00:00Z に初めて新しい worker で動く。A2 のあとも、予約は変わっていない（20.10）。テストは通ったが、Azure ではその時刻まで見られない。デプロイのあとに worker を起動して確かめた範囲は、20.4 の「デプロイ」。
 
 ### 20.7 出典
 
@@ -2022,6 +2022,92 @@ App を作ってインストールしたあとに、次を順に行う。いま�
 | webhook の署名は `X-Hub-Signature-256`（`sha256=` + HMAC-SHA256 の hex）。payload の上限は 25 MB | [Validating webhook deliveries](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) | 済（15.7 と同じ） |
 | 非公開（`public: false`）の App は、App を持つアカウントだけがインストールできる | [Making a GitHub App public or private](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private) | 済 |
 | 追加した vault のロールの一覧、各 ID の全ロール | Learn に記述なし。20.4 の実測だけ | 実測 |
+
+### 20.8 A2 で作ったもの
+
+| 場所 | 役割 |
+|---|---|
+| `src/proactive_agent/github_client.py` | GitHub App の認証。App の JWT（RS256）で `GET /repos/{repo}/installation` を引き、1 つのリポジトリに絞った installation token を作って、期限の 5 分前まで覚える。401 のときは token を作り直して 1 回だけやり直す。全ページ取得（上限 30 ページ。超えたら失敗）。ジョブのログは 302 の転送先（1 分だけ有効）を、Authorization なしで取りに行く。URL はログに出さない |
+| `src/proactive_agent/github_read.py` | 読み取り（`GitHubReader`）。PR とレビューの依頼、Issue とコメント、workflow run とジョブと失敗したジョブのログの末尾、最近のコミット（`path` を付けるとファイルの履歴）、1 つのコミット。出力は `{"untrusted_external_data": true, "notice": ..., "data": ...}` の封筒に入れ、14000 文字で切る。本文は 1500 文字、コメントは 800 文字で切り、直近 15 件だけ。隠しの印は取り除く |
+| `src/proactive_agent/github_live.py` | 本物の書き込み（`LiveGitHubWriter`）。コメントは、実行の前に既存のコメントを全件探し、`<!-- proactive-agent:call_id=<id> -->` の印があり、かつ作者が書き込み用 App のボット（`<slug>[bot]`）のものがあれば、作らずにその結果を返す。なければ本文の後ろに印を付けて作る。担当者は追加（set-add）で、GitHub が無視したログインがあれば結果に書く。404、410、422 は「失敗した」という結果の文にして、承認の再配信にはしない。ほかの失敗は例外にして再配信に任せる |
+| `src/proactive_agent/tools.py`、`tool_schemas.py` | 読み取りのツール 8 つ（下の表）。入口は A1 の `_live_github_repo`（sim と、担当にない repo は断る）。引数は GitHub に渡す前に検査する |
+| `src/proactive_agent/worker.py` | `build_live_github`。`AZURE_APPS_KEY_VAULT_ENDPOINT` と App の ID が揃うときだけ、2 つの鍵を `kva-` から必要になったときに読む。揃わないと live は使えない（`live_ready` が立たない）。試験用の `WORKER_FAULTS=crash_after_github_comment`（コメントを作った直後、commit の前に `os._exit(137)`。既定は無効） |
+| `src/proactive_agent/run.py` | 往復を応答の鎖にした（20.9 の 1） |
+| `src/proactive_agent/gateway.py` | workflow_run の要約に `run_id` と `head_sha` を足した（20.9 の 2） |
+| `config/assignments.yaml`、`config/schedules.yaml` | `a-demo-github`（`github: live`、`nomhiro/proactive-agent-demo`、`allowed_logins: [nomhiro]`）。`demo` の朝の brief（平日 9:00、Asia/Tokyo） |
+| `scripts/github_app.py` | `deliveries`（GitHub が送った webhook の配信の一覧。ID、event、HTTP の結果）と `redeliver`（再送） |
+| `scripts/verify_demo.py` | A2 の確認の補助（Triage の判断、run、承認待ち、スレッド、依頼と承認の送信、ログ）。承認する人の ID は表示しない |
+
+読み取りのツール。どれも読むだけで、結果は外から来たデータとして扱う（ツールの説明に書いた）。
+
+| ツール | 内容 |
+|---|---|
+| `github_list_pulls` / `github_get_pull` | PR の一覧。1 件は、レビュー、レビューの依頼（いつ依頼したか）、変更したファイル |
+| `github_list_issues` / `github_get_issue` | Issue の一覧（PR は除く）。1 件は、本文、ラベル、担当者、直近のコメント |
+| `github_list_workflow_runs` / `github_get_workflow_run` | run の一覧。1 件は、ジョブ、失敗したステップ、失敗したジョブ（最初の 3 つ）のログの末尾（既定 60 行、最大 200 行）、head のコミット、そのブランチで最後に成功したコミット |
+| `github_recent_commits` / `github_get_commit` | 最近のコミット（`path` でファイルの履歴）、1 つのコミットの差分（4000 文字まで） |
+
+Dependabot の警告の読み取りは作っていない（20.11）。
+
+### 20.9 A2 の実機で見つけて直した不具合
+
+実機で動かすまで、テストでは見つからなかったものが 3 つある。どれも直して、直したあとの実機で確かめた。
+
+1. **承認のあとの再開が、2 ターン目以降の応答からだと毎回失敗した。** 読み取りのツールを挟んで承認待ちになった run（往復 5 回）は、承認後に `previous_response_id` で分岐して再開するが、Foundry が `server_error` の `failed` を返した。承認の再実行は配信の上限（8 回）まで続いた。最初の応答が承認待ちの run は動くので、M5（18.4）では見つからなかった。原因は、往復を conversation で進めていたこと。試作で、conversation で進めた深さ 4 のターンから分岐すると失敗し（`server_error`）、往復も `previous_response_id` の鎖にすると成功することを確かめた。同じ応答を後から取得すると 403（`session_not_accessible`）になるので、再開できない応答は取り戻せない。往復を鎖にした（`run.py` の `_chain_to`）。**直す前に作った承認待ち（`susp-f86ad992fa47ea70`）は再開できないまま残り、期限は 12-15。** 18.4 の「conversation に渡すのは最初のターンだけ」が新しい決まりである。
+2. **CI 失敗の wake のイベントの要約に、run の ID がなかった。** エージェントは run の ID を知らずに読み取りを呼んだ。要約に `run_id` と `head_sha` を足した。
+3. **run の ID（11 桁）が、Issue 番号の上限（10 億）で弾かれた。** 2 の直後も同じ失敗が続いて分かった。`run_id` だけ、別の上限（2 の 53 乗）にした。
+
+3 つとも回帰テストを足した。最初の応答が承認待ちのテストだけでは 1 を見逃すので、鎖のテストは往復を挟む形にした。
+
+### 20.10 A2 で確かめたこと
+
+2026-12-12（UTC）の 20:06 から 20:55 に、Japan East の `rg-proagent-m0` と `nomhiro/proactive-agent-demo` で実測した。時刻は UTC。承認する人は、サインインしている開発者本人（`demo` のリーダー。ID はここに書かない）。証拠は、実行した場所の `m7-evidence`（`a2-` から始まる名前）に保存した。このリポジトリには入れていない。
+
+| # | 確かめたこと | 結果 |
+|---|---|---|
+| 1 | webhook の署名 | GitHub の配信の一覧（`scripts/github_app.py deliveries`）で、28 件。202 が 25、422 が 1（`installation.created`。未登録の種類で、署名の確認のあと）、500 が 2。500 の 1 件目は作成直後の `ping`、2 件目は私が `unassigned` を起こした 20:29 の配信で、どちらも Ingest のコールドスタートで GitHub の 10 秒を超えたと見ている（`ping` は応答の本文に deadline の語があった。`unassigned` は推定。利用者の決定済みの制約。`GET /healthz` で温めてから試した）。2 件目は GitHub から見て失敗でも、Triage は判断を記録していた。再送が要るなら `redeliver` を使う。`github-webhook-secret` は GitHub が作った値（19:45:30 に更新）で、署名の検証が通った |
+| 2 | push の判断 | 20:10:41 にブランチ `a2-probe-1` へ空のコミットを push。20:10:50 の配信は 202。Triage は `ignore-push` で捨てた。ブランチは最後に削除した |
+| 3 | P0 の Issue で起きる | 20:11:10 に、担当者なしの `P0` の Issue #1 を持ち主として作成。`issues.opened`（`issue-p0-opened` で wake）、`issues.labeled`（`issue-p0-labeled` で wake）、`issues.status_changed`（モデルが wake 0.40、しきい値 0.6 に届かず record）。2 件の wake は 1 つの run（`f86ad992fa47ea70`）にまとまり、20:11:21 から 20:12:02 の 41 秒、往復 5 回。`github_get_issue`、`github_recent_commits`、`list_threads`、`post_message`、`github_set_assignees`（承認待ち）の順。スレッドに状況の投稿と、担当者の承認カード。**この run の承認待ちは、20.9 の 1 で再開できなかった** |
+| 4 | 直した後の承認（担当者とコメント） | 別のスレッドで、担当者とコメントの 2 枚のカードを出させた。run `0b1de53aec121b0e` は往復 3 回で、2 つの呼び出しが承認待ち。2 枚を承認（20:29:24 と 20:29:30）。20:29:55 に受領証。Issue の担当者は `nomhiro` の 1 人、コメントは 1 件（作者は `proagent-write-nomhiro[bot]`、種類は Bot、本文の末尾に `call_id` の印）。再開した run `5f0a0e8ceb4cc831` は往復 1 回で、同じスレッドに結果を書いた |
+| 5 | もう一度承認 | 同じ event を別の MessageId で再送（`--resend`）。受理されたが、実行のログはなく、コメントは 1 件のまま、担当者も変わらない |
+| 6 | 担当者の追加のやり直し | 直す前の承認（20.9 の 1）は、担当者の設定を再配信のたびに実行した（20:13:30 から 20:15:32 の 5 回）。どれもエラーにならず、担当者は `nomhiro` の 1 人のまま |
+| 7 | コメントを作った直後に落とす | worker に `WORKER_FAULTS=crash_after_github_comment` を付けた（新しい revision）。コメントのカードを承認（20:33:24）。システムのログに、worker が終了コード 137 で終了（20:33:30）、再起動（20:33:40）。再配信を 20:33:46 に受け、「コメントは作成済み（印あり）。作らずに結果にする」と記録して、再開した。**その `call_id` の印を持つコメントは 1 件**（Issue のコメントは全部で 3 件、`call_id` は 3 つとも別）。終わったら環境変数を外し、worker の revision を作り直した。1 回目の試し（20:31:59）は、revision の切り替えの最中で、落ちたかどうかのログがないので数えていない |
+| 8 | ボット自身の書き込み | 20:13 から 20:33 の、ボットの `issues.assigned` 2 件、`issues.status_changed` 1 件、`issue_comment.created` 3 件は、すべて `ignore-bot-sender-type` で ignore。run は起きなかった。私が `gh` で担当者を外した `unassigned`（持ち主による）は record |
+| 9 | `author_association` の位置 | 持ち主が作った Issue で `issue-p0-opened`（`issue.author_association` が OWNER）が当たった。ボットのコメントの `author_association` は NONE |
+| 10 | 読み取り（依頼） | 20:07:43 に、チャットで open の PR と Issue の件数と CI の状態を尋ねた。run `a402db25bfbd0042` は往復 2 回、`github_list_pulls`、`github_list_issues`、`github_list_workflow_runs`、`post_message` の順で、「PR 0 件、Issue 0 件、main の CI は成功」と答えた |
+| 11 | CI の失敗（イベント起点） | 20:35:20 に `main` へ、テストが落ちる変更を push（run `49023150576`）。`workflow_run.completed` が `ci-default-branch-failed` で wake。最初の run（`fac16e86686170d8`）は往復 5 回で、20.9 の 2 と 3 の不具合により読めなかった。直したあと、同じ run を `gh run rerun` で再実行して 20:46:46 に wake。run `bdc91b3e2d8c0945` は 20:47:15 から 20:47:49 の 34 秒、**往復 2 回**（`github_get_workflow_run` で読み取り 1 回、あとは `list_threads` と follow-up の整理）。ログを読んで原因を特定したが、charter の「連絡してよい時間は平日の 9 時から 19 時」（日本時間の日曜 5 時台）に従い、投稿せず follow-up を設定した |
+| 12 | CI の失敗（診断の投稿） | チャットで「失敗したジョブのログを読んで報告して」と依頼。run `005060cdeeb17643` は 20:48:48 から 20:49:32、**往復 3 回**（`github_list_workflow_runs`、`github_get_workflow_run`、`post_message`）。スレッドに「`test_discount_rounds_down` が失敗。`apply_discount(999, 10)` は 900 を期待し、実際は 899。ほか 7 件は成功。原因はコミット `241359c`（nomhiro）」と書いた。ログの中身と合っている |
+| 13 | 往復の上限 | `DEFAULT_MAX_ROUND_TRIPS = 8` は変えない。CI の調査は、イベント起点で 2 回、依頼起点で 3 回、不具合で何度も呼び直した最悪の run でも 5 回だった。8 に近づく場面はなかった |
+| 14 | 片付け | `main` を revert して緑に戻した（revert 後の CI は成功、Triage は ignore）。Issue #1 は **close した（not planned）。担当者は `nomhiro` のまま、コメント 3 件は残した**（証拠として）。ラベル `P0` は残した（単位 B で使う）。ブランチ `a2-probe-1` は削除した。`demo` の follow-up は、試験でできた 2 つとも取り消し済み。worker の `WORKER_FAULTS` は外した。開発者は `demo` のリーダーのまま（単位 B のために残す）。`checkout-demo/sched-morning-brief` は A2 の前後で同じ（armed_due 2026-12-14 00:00Z、token と seq 13 が同じ）。`demo/sched-morning-brief` は同じ時刻に armed |
+| 15 | テスト | `pytest` 708 件が通る。ruff の check と format も通る。コメントの印の探索を消すとコメントの 6 件が落ち、作者がボットである条件を消すと「他人の印では止まらない」のテストが落ちることを確かめた |
+
+`demo` を有効にしたデータ操作。開発者を `demo` のリーダーに登録した（メンバー 1 人）。charter と index を Blob に置いた。ルールを seed（15 件、版 `abcfb09d5a22`）して有効にした。`timers_sync` で `demo/sched-morning-brief` を作った。ホスト型エージェントは版 5、版 6 を作った（指示の更新）。worker、chat、triage をデプロイした（triage は 2 回）。ingest と dispatcher は変えていない。
+
+### 20.11 A2 で確かめていないこと
+
+- **読み取り用の token で書き込むと 403 になること。** A1 で、書き込みの権限つきの token を求めると断られることは確かめた（`--probe-write`）。A2 では、読み取りの token で実際に書き込みを試していない。
+- **PR の作者が自分をレビュアーにできないこと（422）。** 試していない。単位 B。
+- **コメント、PR、レビューの `author_association` の位置。** 確かめたのは `issue.author_association` だけ。
+- **コメントの作成の再実行が、2 ページ以上のコメントでも印を見つけること。** 全ページの取得は、テストで確かめた（フェイクの GitHub）。実機は 1 ページだけ。
+- **token の期限切れと 401 のやり直し。** 実機では起きなかった。テストだけ。
+- **Dependabot の警告の読み取り。** 作っていない。単位 B で場面を決める。
+- **Ingest のコールドスタートで GitHub の 10 秒を超える問題。** 直していない（利用者の決定）。`redeliver` で再送できる。テストの前に `/healthz` で温めた。
+- **直す前に作った承認待ち `susp-f86ad992fa47ea70`。** 再開できないまま残る。配信の上限を超えると dead-letter になる。期限は 12-15。
+- **ホスト型エージェントの ID から Key Vault を読む経路。** 確かめていない（20.2 のまま）。
+- **2026-12-14 00:00Z の `checkout-demo` と `demo` の brief。** その時刻まで見られない。
+- **charter の「連絡してよい時間」で、イベント起点の診断が投稿されない場面。** 休日の CI 失敗は、投稿せず follow-up にする。意図どおりだが、単位 B の場面では、平日の昼に起こすこと。
+
+### 20.12 A2 の出典
+
+| 確かめたこと | 出典 | 済 / 抜粋 |
+|---|---|---|
+| ジョブのログの取得は 302 を返し、転送先の URL は 1 分だけ有効。リポジトリの read 権限で足りる | [REST: Workflow jobs](https://docs.github.com/en/rest/actions/workflow-jobs) | 済（2026-12-12 に読んだ）。実機でも、ログの中身を取れた |
+| ジョブの一覧は `GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs` | [REST: Workflow jobs](https://docs.github.com/en/rest/actions/workflow-jobs) | 済 |
+| run の一覧は `branch` と `status`（実行の状態か結論）で絞れる。1 件は `GET .../actions/runs/{run_id}`。read 権限で足りる | [REST: Workflow runs](https://docs.github.com/en/rest/actions/workflow-runs) | 済 |
+| 担当者の追加、コメントの作成、installation token、webhook の署名 | 20.7 の表 | 20.7 のとおり |
+| Issue、PR、コミット、レビューの読み取りの各エンドポイントの形 | [REST: Issues](https://docs.github.com/en/rest/issues/issues)、[Pull requests](https://docs.github.com/en/rest/pulls/pulls)、[Commits](https://docs.github.com/en/rest/commits/commits) | 実機で動いたことだけ確かめた。ページの再読は A2 ではしていない |
+| 応答の鎖（`previous_response_id`）が、深いターンからの分岐でも動くこと。conversation で進めた深いターンからの分岐は `server_error` | Learn に記述なし。20.9 の 1 の実測だけ | 実測 |
+| コンテナーの異常終了（137）、再起動、revision の切り替え | `az containerapp logs show --type system` の出力 | 実測 |
 
 ## 参考
 
