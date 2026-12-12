@@ -41,8 +41,9 @@ KEY_SECRET_NAMES: Mapping[AppKind, str] = {
     "write": "github-write-app-key",
 }
 
-# manifest の default_permissions。キーの名前は REST の installation token の permissions と同じ
-# （GitHub のドキュメントで確かめた。Dependabot alerts のキーは vulnerability_alerts）。
+# manifest の default_permissions。キーの名前は REST の installation token の permissions の名前
+# （Dependabot alerts は vulnerability_alerts）を使った。manifest が同じ名前を受けるかは、GitHub の
+# ドキュメントに明記がない（未確認。設計書 20.6）。作成の画面に出る権限の一覧で確かめる。
 PERMISSIONS: Mapping[AppKind, Mapping[str, str]] = {
     "read": {
         "metadata": "read",
@@ -334,10 +335,13 @@ def check_app(
     lines.append(f"App: {body.get('slug')} (id={body.get('id')})")
     lines.append(f"権限: {json.dumps(granted, sort_keys=True)}")
     lines.append(f"イベント: {', '.join(body.get('events', [])) or '（なし）'}")
-    if granted != dict(PERMISSIONS[app]):
-        problems.append(f"権限が想定と違う（想定 {dict(PERMISSIONS[app])}）")
-    if app == "read" and "write" in granted.values():
-        problems.append("読み取り用の App に write の権限がある")
+    expected = PERMISSIONS[app]
+    missing = {k: v for k, v in expected.items() if granted.get(k) != v}
+    extra_writes = sorted(k for k, v in granted.items() if v != "read" and expected.get(k) != v)
+    if missing:
+        problems.append(f"想定の権限が足りない・違う: {missing}")
+    if extra_writes:
+        problems.append(f"想定にない write（または admin）の権限がある: {extra_writes}")
 
     listed = client.get(
         f"{API}/app/installations", headers=_headers(token), params={"per_page": 100}

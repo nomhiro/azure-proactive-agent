@@ -20,9 +20,10 @@ from typing import Any
 from proactive_agent.approvals import GitHubWriter
 from proactive_agent.rules import Assignment, GitHubTarget
 
-# 本文の @メンション。メールアドレス（a@b.example）やパスの途中の @ は拾わない。
+# 本文の @メンション。直前が単語の文字（メールアドレス）のときだけ除く。ほかは、通知が届くか
+# 分からないので、メンションとして検査する（閉じる側に倒す）。
 # チーム（@org/team）は org / team を含む文字列全体を1つのメンションとして扱う。
-_MENTION = re.compile(r"(?<![\w@/.\-])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:/[A-Za-z0-9_.\-]+)?)")
+_MENTION = re.compile(r"(?<!\w)@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:/[A-Za-z0-9_.\-]+)?)")
 
 
 class GitHubNotConfigured(Exception):
@@ -86,19 +87,20 @@ def scopes_by_project(
     for a in assignments:
         if a.source == "github":
             found.setdefault(a.project_id, []).append(a)
-    owner_of: dict[str, str] = {}
+    target_of: dict[str, tuple[str, GitHubTarget]] = {}
     scopes: dict[str, GitHubScope] = {}
     for project, group in found.items():
         targets = {a.github for a in group}
         if len(targets) != 1:
             raise ValueError(f"{project}: 担当割り当ての github が揃っていない: {sorted(targets)}")
         repos = frozenset(r for a in group for r in a.repos)
-        for repo in repos:
-            if owner_of.setdefault(repo.lower(), project) != project:
-                raise ValueError(
-                    f"{repo} が複数のプロジェクト（{owner_of[repo.lower()]}、{project}）の担当"
-                )
         target = targets.pop()
+        for repo in repos:
+            other, other_target = target_of.setdefault(repo.lower(), (project, target))
+            if other_target != target:
+                raise ValueError(
+                    f"{repo} が実行先の違う2つのプロジェクト（{other}、{project}）の担当"
+                )
         logins = frozenset(login.lower() for a in group for login in a.allowed_logins)
         scopes[project] = GitHubScope(
             repos, target, logins if target == "live" else None, live_ready

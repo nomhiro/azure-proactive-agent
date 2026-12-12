@@ -81,11 +81,11 @@ def gated(name: str, args: dict, ctx: ToolContext) -> str | object:
 # ---- 担当割り当て ----
 
 
-def test_every_assignment_in_the_repo_config_is_sim_except_the_demo_project():
+def test_every_active_assignment_in_the_repo_config_is_sim():
+    """live の担当（demo）は、有効にするまで config に入れない（demo/assignments.yaml。20.5）。"""
     config = load_config(CONFIG)
-    targets = {a.project_id: a.github for a in config.assignments}
-    assert targets.pop("demo") == "live"
-    assert set(targets.values()) == {"sim"}
+    assert {a.github for a in config.assignments} == {"sim"}
+    assert "demo" not in {a.project_id for a in config.assignments}
 
 
 def test_assignment_defaults_to_sim_and_live_needs_allowed_logins():
@@ -101,11 +101,17 @@ def test_scopes_are_built_per_project_and_logins_are_lowercased_for_live_only():
     assert scopes["demo"].target == "live" and not scopes["demo"].live_ready
 
 
-def test_one_project_cannot_mix_targets_and_one_repo_cannot_have_two_projects():
+def test_one_project_cannot_mix_targets_and_one_repo_cannot_have_two_targets():
     with pytest.raises(ValueError, match="揃っていない"):
         scopes_by_project([LIVE, assignment("demo", ["nomhiro/other"])])
-    with pytest.raises(ValueError, match="複数のプロジェクト"):
-        scopes_by_project([SIM, assignment("other", ["Contoso/Checkout-Web"])])
+    clash = assignment("other", ["Contoso/Checkout-Web"], github="live", allowed_logins=["x"])
+    with pytest.raises(ValueError, match="実行先の違う"):
+        scopes_by_project([SIM, clash])
+    # 同じ実行先なら、repo が2つのプロジェクトに届いてよい（Triage のルーティングの仕様）
+    assert set(scopes_by_project([SIM, assignment("other", ["contoso/checkout-web"])])) == {
+        "checkout-demo",
+        "other",
+    }
 
 
 # ---- 書き込みの経路 ----
@@ -171,7 +177,10 @@ def test_live_project_with_setup_accepts_an_allowed_assignee_and_refuses_others(
         ("見てください @example-sato", True),
         ("(@Nomhiro) と @example-sato/team", True),
         ("連絡は someone@example.com へ", False),
-        ("path/@scoped/pkg", False),
+        ("path/@example-sato/pkg", True),
+        ("x.@example-sato", True),
+        ("-@example-sato", True),
+        ("@@example-sato", True),
     ],
 )
 def test_comment_mentions_are_checked_against_the_allowed_logins(body: str, refused: bool):

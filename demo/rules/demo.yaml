@@ -1,0 +1,134 @@
+# demo のプロジェクトのルール（設計書 12.3、20章）。seed の元で、Cosmos DB の `rulesets` に最初の版として置く
+# （`uv run python scripts/rules.py seed --project demo`。有効にする手順は設計書 20.5）。
+# 組織の必須ルール（config/rules.yaml の org）は Git のまま。
+#
+# 12.3 の表に、公開リポジトリのための守りを足した。誰でも Issue とコメントを書けるので、外の人の書き込みで
+# 起こしたり、モデルに回したりしない。payload の author_association（OWNER、MEMBER、COLLABORATOR、
+# CONTRIBUTOR、FIRST_TIMER、FIRST_TIME_CONTRIBUTOR、MANNEQUIN、NONE）が OWNER、MEMBER、COLLABORATOR の
+# ときだけ、起こす・モデルに回す。それ以外と、項目がないとき、知らない値のときは、起こさない。
+# 条件に「でない」の演算子がないので、許可する側を先に書き、そのあとに受け皿のルール（record か ignore）を置く。
+# 順番に意味がある（最初に当たったものを採る）。
+rules:
+  # ボットが起こしたイベントは捨てる（checkout-demo と同じ。15.7）
+  - rule_id: ignore-bot-sender-type
+    layer: project
+    match:
+      where:
+        - { path: sender.type, equals: Bot }
+    action: ignore
+    urgency: low
+
+  - rule_id: ignore-bot-sender-login
+    layer: project
+    match:
+      where:
+        - { path: sender.login, endswith: "[bot]" }
+    action: ignore
+    urgency: low
+
+  - rule_id: ignore-push
+    layer: project
+    match:
+      type: com.github.push
+    action: ignore
+    urgency: low
+
+  # main の CI の失敗。外の人が起こせるのは、マージされたあとの main だけ
+  - rule_id: ci-default-branch-failed
+    layer: project
+    match:
+      type: com.github.workflow_run.completed
+      where:
+        - { path: workflow_run.conclusion, equals: failure }
+        - { path: workflow_run.head_branch, same_as: repository.default_branch }
+    action: wake
+    urgency: high
+
+  # P0 のラベルは、ラベルを付けた人が許可したログインのときだけ起こす（ラベルを付けるには triage 以上の権限が
+  # 要る）。許可したログインは config の allowed_logins（demo/assignments.yaml）と同じにする。
+  - rule_id: issue-p0-labeled
+    layer: project
+    match:
+      type: com.github.issues.labeled
+      where:
+        - { path: label.name, equals: P0 }
+        - { path: sender.login, one_of: [nomhiro] }
+    action: wake
+    urgency: high
+
+  - rule_id: issue-p0-opened
+    layer: project
+    match:
+      type: com.github.issues.opened
+      where:
+        - { path: issue.labels.name, equals: P0 }
+        - { path: issue.author_association, one_of: [OWNER, MEMBER, COLLABORATOR] }
+    action: wake
+    urgency: high
+
+  - rule_id: record-pr-opened
+    layer: project
+    match:
+      type: com.github.pull_request.opened
+    action: record
+
+  - rule_id: record-pr-merged
+    layer: project
+    match:
+      type: com.github.pull_request.closed
+      where:
+        - { path: pull_request.merged, equals: true }
+    action: record
+
+  - rule_id: record-pr-review
+    layer: project
+    match:
+      type: com.github.pull_request_review.*
+    action: record
+
+  # Issue。許可した作者だけモデルに回す。外の人の Issue は、朝の brief で読めるよう記録だけにする
+  - rule_id: model-issues
+    layer: project
+    match:
+      type: com.github.issues.*
+      where:
+        - { path: issue.author_association, one_of: [OWNER, MEMBER, COLLABORATOR] }
+    action: triage
+
+  - rule_id: record-issues-outside
+    layer: project
+    match:
+      type: com.github.issues.*
+    action: record
+
+  # コメント。許可した作者だけモデルに回す。外の人のコメントは捨てる（件数が増えても brief を埋めない）
+  - rule_id: model-issue-comment
+    layer: project
+    match:
+      type: com.github.issue_comment.*
+      where:
+        - { path: comment.author_association, one_of: [OWNER, MEMBER, COLLABORATOR] }
+    action: triage
+
+  - rule_id: ignore-issue-comment-outside
+    layer: project
+    match:
+      type: com.github.issue_comment.*
+    action: ignore
+    urgency: low
+
+  # critical 以外の Dependabot の警告は記録だけ（critical は組織の必須ルールが起こす）
+  - rule_id: record-dependabot-alert
+    layer: project
+    match:
+      type: com.github.dependabot_alert.*
+    action: record
+
+  # どのルールにも当たらないイベントは捨てる。モデルに回すのは、上の許可した作者のルールだけにする。
+  # （受け皿がないと、外の人の PR の編集や、成功した CI の実行が、モデルの判断に流れる）
+  - rule_id: ignore-other
+    layer: project
+    match:
+      type: "*"
+    action: ignore
+    urgency: low

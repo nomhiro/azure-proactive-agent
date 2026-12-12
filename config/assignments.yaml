@@ -27,15 +27,3 @@ assignments:
     github: sim
     repos:
       - contoso/verify-m6-app
-  # M7（単位 A）。本物の公開リポジトリ（nomhiro/proactive-agent-demo）を担当する。GitHub の呼び出しは本物（live）。
-  # 担当者にできる、本文で @メンションしてよい GitHub のログインは、持ち主のアカウントだけ（本物の人に通知が
-  # 届くため）。charter（demo/memory/contoso/demo/charter.md）のメンバーと合わせる。
-  - assignment_id: a-demo-github
-    tenant_id: contoso
-    project_id: demo
-    source: github
-    github: live
-    repos:
-      - nomhiro/proactive-agent-demo
-    allowed_logins:
-      - nomhiro
