@@ -15,7 +15,7 @@ from fakes import (
 from fakes_outbox import FakeChat
 from proactive_agent.run import InvalidBatch, RunLimitExceeded
 from proactive_agent.run import run_batch as run_batch_with
-from proactive_agent.turns import Final, NeedsTools, ToolCall
+from proactive_agent.turns import AgentResponseError, Final, NeedsTools, ToolCall
 
 CHARTER = "contoso/demo/charter.md"
 
@@ -205,3 +205,97 @@ def test_every_turn_after_the_first_continues_from_the_previous_response():
 
     assert len(agent.inputs) == 1  # conversation に渡すのは最初のターンだけ
     assert [previous for previous, _ in agent.branches] == ["resp_auto_0", "resp_auto_1"]
+
+
+def server_error() -> AgentResponseError:
+    """hosted agent がモデルの 429 を包んで返す failed（設計書 20.19 で実測した形）。"""
+    return AgentResponseError("failed", status="failed", code="server_error")
+
+
+@pytest.fixture
+def waits(monkeypatch) -> list[float]:
+    slept: list[float] = []
+    monkeypatch.setattr("proactive_agent.run.sleep", slept.append)
+    return slept
+
+
+def test_a_failed_turn_is_sent_again_from_the_same_response_without_rerunning_tools(waits):
+    """往復の途中の failed で run 全体をやり直さない。同じ応答から同じ出力をもう一度渡す。"""
+    store = InMemoryStore()
+    agent = ScriptedAgent(
+        [
+            tool_turn(("c1", "memory_write", {"path": "notes/a.md", "content": "一度だけ"})),
+            server_error(),
+            Final("ok", "s1"),
+        ]
+    )
+
+    result = run_batch([make_event("e1")], store, agent)
+
+    assert result.final_text == "ok"
+    assert result.tool_names == ("memory_write",)  # ツールは 1 回だけ
+    assert len(agent.branches) == 2
+    assert agent.branches[0] == agent.branches[1]  # 同じ応答から、同じ出力
+    assert waits == [30.0]
+
+
+def test_a_turn_that_keeps_failing_gives_up_after_bounded_retries(waits):
+    agent = ScriptedAgent(
+        [tool_turn(("c1", "memory_list", {})), server_error(), server_error(), server_error()]
+    )
+
+    with pytest.raises(AgentResponseError):
+        run_batch([make_event("e1")], InMemoryStore(), agent)
+
+    assert len(agent.branches) == 3
+    assert waits == [30.0, 60.0]
+    assert agent.stopped == ["s1"]
+
+
+def test_an_incomplete_response_is_not_retried(waits):
+    incomplete = AgentResponseError("incomplete", status="incomplete", code=None)
+    agent = ScriptedAgent([tool_turn(("c1", "memory_list", {})), incomplete])
+
+    with pytest.raises(AgentResponseError):
+        run_batch([make_event("e1")], InMemoryStore(), agent)
+
+    assert len(agent.branches) == 1
+    assert waits == []
+
+
+def test_a_failed_first_turn_is_sent_again_in_a_new_conversation(waits):
+    """最初のターンが failed なら、run ごと再配信する前に、新しい conversation で送り直す。"""
+
+    class Counting(ScriptedAgent):
+        started = 0
+
+        def start_conversation(self):
+            self.started += 1
+            return super().start_conversation()
+
+    agent = Counting([server_error(), Final("ok", "s1")])
+
+    result = run_batch([make_event("e1")], InMemoryStore(), agent)
+
+    assert result.final_text == "ok"
+    assert agent.started == 2
+    assert len(agent.inputs) == 2 and agent.inputs[0] == agent.inputs[1]
+    assert waits == [30.0]
+
+
+def test_waiting_stops_when_the_run_budget_is_spent(waits, monkeypatch):
+    """1 つの run で待つ合計には上限がある（worker のロックの更新の内側に収める）。"""
+    monkeypatch.setattr("proactive_agent.run.RUN_RETRY_BUDGET", 40.0)
+    agent = ScriptedAgent(
+        [
+            tool_turn(("c1", "memory_list", {})),
+            server_error(),
+            tool_turn(("c2", "memory_list", {})),
+            server_error(),
+        ]
+    )
+
+    with pytest.raises(AgentResponseError):
+        run_batch([make_event("e1")], InMemoryStore(), agent)
+
+    assert waits == [30.0]  # 2 度目の failed は、残りの 10 秒では待たずに諦める

@@ -46,9 +46,12 @@ class InMemoryStore:
 
 
 class ScriptedAgent:
-    """決めておいた応答を順に返す。受け取った入力と、止めた session を記録する。"""
+    """決めておいた応答を順に返す。受け取った入力と、止めた session を記録する。
 
-    def __init__(self, turns: list[AgentTurn]) -> None:
+    turns に例外を入れると、その順番の呼び出しで投げる（応答が failed だった場合など）。
+    """
+
+    def __init__(self, turns: list[AgentTurn | Exception]) -> None:
         self._turns = list(turns)
         self.inputs: list[str | list[dict[str, str]]] = []
         self.branches: list[tuple[str, list[dict[str, str]]]] = []  # 中断した応答からの再開
@@ -61,6 +64,8 @@ class ScriptedAgent:
     def _next(self) -> AgentTurn:
         """次の応答。response_id が無い応答には、通し番号の ID を付ける（鎖にするため）。"""
         turn = self._turns.pop(0)
+        if isinstance(turn, Exception):
+            raise turn
         if turn.response_id is None:
             turn = replace(turn, response_id=f"resp_auto_{self._issued}")
         self._issued += 1

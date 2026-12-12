@@ -63,3 +63,13 @@ def test_final_response_joins_the_message_text():
 def test_response_that_did_not_complete_raises(status: str):
     with pytest.raises(AgentResponseError):
         parse_turn(response(call("c1"), status=status))
+
+
+def test_failed_response_keeps_the_status_and_the_error_code():
+    """hosted agent は、モデルの 429 などを server_error の failed にして返す（設計書 20.19）。"""
+    body = response(status="failed") | {
+        "error": {"code": "server_error", "message": "An internal server error occurred."}
+    }
+    with pytest.raises(AgentResponseError) as raised:
+        parse_turn(body)
+    assert (raised.value.status, raised.value.code) == ("failed", "server_error")

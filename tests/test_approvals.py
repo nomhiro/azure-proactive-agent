@@ -26,7 +26,7 @@ from proactive_agent.approvals import Suspension, parse_approvals
 from proactive_agent.events import InboxEvent
 from proactive_agent.run import resume_run
 from proactive_agent.tools import GATED_TOOLS
-from proactive_agent.turns import Final, NeedsTools, ToolCall
+from proactive_agent.turns import AgentResponseError, Final, NeedsTools, ToolCall
 from test_worker import make_deps
 
 REPO = "contoso/demo-app"
@@ -319,6 +319,23 @@ def test_approval_executes_once_and_resumes_from_the_stored_response():
     assert "コメントしました" in rig.texts("pr-42")
     assert rig.runs.statuses[-1] == "completed"
     assert agent.stopped == ["s2"]
+
+
+def test_a_failed_resume_is_sent_again_and_the_approved_call_runs_once(monkeypatch):
+    """再開の最初の応答が failed（モデルの 429。設計書 20.19）でも、待って同じ応答から送り直す。"""
+    monkeypatch.setattr("proactive_agent.run.sleep", lambda seconds: None)
+    rig = Rig()
+    suspension = rig.suspend(comment(), response_id="resp_1")
+    failed = AgentResponseError("failed", status="failed", code="server_error")
+    agent = ScriptedAgent([failed, Final("done", "s2", "resp_2")])
+
+    receiver = rig.handle([event_message(approval_event(suspension.id, "g1"))], agent)
+
+    assert receiver.settled == {"ap-1": "complete"}
+    assert rig.github.calls == ["g1"]  # 送り直しても、実行は 1 回
+    assert [previous for previous, _ in agent.branches] == ["resp_1", "resp_1"]
+    assert agent.branches[0][1] == agent.branches[1][1]
+    assert rig.runs.statuses[-1] == "completed"
 
 
 def test_second_approval_with_a_new_event_id_does_nothing(caplog):
