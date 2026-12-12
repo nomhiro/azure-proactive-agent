@@ -201,7 +201,7 @@ def test_invalid_arguments_return_an_error_to_the_model_and_make_no_suspension(b
 
     assert receiver.settled == {"e1": "complete"}
     assert rig.outbox.suspensions == {} and rig.cards() == []
-    (output,) = agent.inputs[1]
+    (output,) = agent.branches[0][1]
     assert output["output"].startswith("Error:")
     assert rig.runs.statuses == ["started", "completed"]
 
@@ -217,7 +217,7 @@ def test_invalid_assignees_are_rejected_before_a_card_is_made():
     )
     agent = ScriptedAgent([NeedsTools((bad,), "s1", "r1"), Final("", "s1", "r2")])
     rig.handle([event_message(make_event("e1", text="x"))], agent)
-    assert rig.outbox.suspensions == {} and agent.inputs[1][0]["output"].startswith("Error:")
+    assert rig.outbox.suspensions == {} and agent.branches[0][1][0]["output"].startswith("Error:")
 
 
 def test_a_valid_and_an_invalid_gated_call_in_one_turn_suspend_only_the_valid_one():

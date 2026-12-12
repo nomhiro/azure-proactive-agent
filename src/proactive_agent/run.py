@@ -249,6 +249,22 @@ def _gate(call: ToolCall, ctx: ToolContext, policy: ApprovalPolicy, gated: list[
     return _GATED
 
 
+def _chain_to(agent: AgentPort) -> Callable[[AgentTurn, list[dict[str, str]]], AgentTurn]:
+    """次のターンを、直前の応答につなげて呼ぶ（previous_response_id）。
+
+    最初のターンだけが conversation で、その先は応答の鎖にする。conversation のまま進めると、
+    2 ターン目以降の応答（承認待ちで止めたもの）から分岐する再開が、Foundry の server_error で
+    失敗する（M7 の A2 で、Azure と試作で確かめた。設計書 20.8）。鎖ならどのターンからも分岐できる。
+    """
+
+    def step(turn: AgentTurn, outputs: list[dict[str, str]]) -> AgentTurn:
+        if turn.response_id is None:
+            raise AgentResponseError("応答に id がなく、続きを渡せない")
+        return agent.respond_after(turn.response_id, outputs)
+
+    return step
+
+
 def _stop_sessions(agent: AgentPort, sessions: set[str], run_id: str) -> None:
     # 止めないと、アイドル時間が過ぎるまで session の課金が続く（設計書 4.9）。
     for session_id in sessions:
@@ -295,7 +311,7 @@ def run_batch(
         )
         text, round_trips, suspended = _drive(
             agent.respond(conversation_id, prompt),
-            lambda _turn, outputs: agent.respond(conversation_id, outputs),
+            _chain_to(agent),
             ctx,
             policy,
             run_id=run_id,
@@ -343,11 +359,6 @@ def resume_run(
     sessions: set[str] = set()
     tool_names: list[str] = []
 
-    def step(turn: AgentTurn, next_outputs: list[dict[str, str]]) -> AgentTurn:
-        if turn.response_id is None:
-            raise AgentResponseError("応答に id がなく、続きを渡せない")
-        return agent.respond_after(turn.response_id, next_outputs)
-
     try:
         log.info(
             "run %s: 再開 suspension=%s response=%s 出力=%d 件",
@@ -358,7 +369,7 @@ def resume_run(
         )
         text, round_trips, suspended = _drive(
             agent.respond_after(suspension.response_id, list(outputs)),
-            step,
+            _chain_to(agent),
             ctx,
             policy,
             run_id=run_id,

@@ -49,8 +49,9 @@ def test_agent_reads_and_writes_memory_through_function_call_round_trips():
     assert result.round_trips == 2
     assert result.tool_names == ("memory_read", "memory_write")
     assert store.files["contoso/demo/notes/a.md"] == "メモ"
-    # 2回目の入力は、1回目の呼び出しに対する function_call_output。
-    assert agent.inputs[1] == [
+    # 2回目の入力は、1回目の応答につなげた function_call_output（応答の鎖。20.8）。
+    assert agent.branches[0][0] == "resp_auto_0"
+    assert agent.branches[0][1] == [
         {"type": "function_call_output", "call_id": "c1", "output": "# 目的\n決済画面の移行"}
     ]
 
@@ -96,7 +97,7 @@ def test_round_trip_cap_aborts_the_run_and_stops_the_session():
         run_batch([make_event("e1")], InMemoryStore(), agent, max_round_trips=3)
 
     # 最初の応答 + 3回の往復 + 上限を超えた4回目の応答まで。
-    assert len(agent.inputs) == 4
+    assert len(agent.inputs) + len(agent.branches) == 4
     assert agent.stopped == ["s1"]
 
 
@@ -113,10 +114,8 @@ def test_run_at_exactly_the_cap_succeeds():
 
 def test_sessions_are_stopped_even_when_the_agent_fails():
     class Failing(ScriptedAgent):
-        def respond(self, conversation_id, input):
-            if self.inputs:
-                raise RuntimeError("agent down")
-            return super().respond(conversation_id, input)
+        def respond_after(self, previous_response_id, input):
+            raise RuntimeError("agent down")
 
     agent = Failing([tool_turn(("c1", "memory_list", {}))])
 
@@ -147,7 +146,7 @@ def test_memory_error_is_returned_to_the_model_and_the_run_continues():
     run_batch([make_event("e1")], store, agent)
 
     assert store.files[CHARTER] == "原本"
-    assert agent.inputs[1][0]["output"].startswith("Error:")
+    assert agent.branches[0][1][0]["output"].startswith("Error:")
 
 
 def test_events_of_different_projects_are_rejected():
@@ -181,7 +180,7 @@ def test_agent_can_set_a_followup_through_a_tool_round_trip():
     timer = harness.store.only()
     assert (timer.project_id, timer.note, timer.status) == ("demo", "PR #12", "active")
     assert harness.scheduler.events()[0].timer_id == timer.id
-    assert timer.id in agent.inputs[1][0]["output"]
+    assert timer.id in agent.branches[0][1][0]["output"]
 
 
 def test_prompt_has_the_current_time_and_no_pending_section_outside_a_brief():
@@ -190,3 +189,19 @@ def test_prompt_has_the_current_time_and_no_pending_section_outside_a_brief():
     prompt = agent.inputs[0]
     assert "Current time: 2026-12-11T09:00:00Z (UTC), 2026-12-11T18:00:00+09:00" in prompt
     assert "pending events" not in prompt
+
+
+def test_every_turn_after_the_first_continues_from_the_previous_response():
+    """2 ターン目以降の応答からも承認再開できるよう、往復は応答の鎖にする（設計書 20.8）。"""
+    agent = ScriptedAgent(
+        [
+            tool_turn(("c1", "memory_list", {})),
+            tool_turn(("c2", "memory_list", {})),
+            Final("ok", "s1"),
+        ]
+    )
+
+    run_batch([make_event("e1")], InMemoryStore(), agent)
+
+    assert len(agent.inputs) == 1  # conversation に渡すのは最初のターンだけ
+    assert [previous for previous, _ in agent.branches] == ["resp_auto_0", "resp_auto_1"]

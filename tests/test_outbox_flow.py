@@ -109,11 +109,13 @@ def test_failed_run_writes_nothing_to_the_outbox():
 
 def test_posts_of_a_failed_attempt_are_dropped_and_the_retry_posts_once():
     class FailAfterPosting(ScriptedAgent):
-        def respond(self, conversation_id, input):
-            if len(self.inputs) == 1:
-                self.inputs.append(input)
+        failed = False
+
+        def respond_after(self, previous_response_id, input):
+            if not self.failed:
+                self.failed = True
                 raise RuntimeError("agent down")
-            return super().respond(conversation_id, input)
+            return super().respond_after(previous_response_id, input)
 
     rig = Rig()
     turn = NeedsTools((post("ci-main", "一回目"),), None)

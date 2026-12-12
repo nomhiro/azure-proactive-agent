@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -53,18 +53,27 @@ class ScriptedAgent:
         self.inputs: list[str | list[dict[str, str]]] = []
         self.branches: list[tuple[str, list[dict[str, str]]]] = []  # 中断した応答からの再開
         self.stopped: list[str] = []
+        self._issued = 0
 
     def start_conversation(self) -> str:
         return "conv_test"
 
+    def _next(self) -> AgentTurn:
+        """次の応答。response_id が無い応答には、通し番号の ID を付ける（鎖にするため）。"""
+        turn = self._turns.pop(0)
+        if turn.response_id is None:
+            turn = replace(turn, response_id=f"resp_auto_{self._issued}")
+        self._issued += 1
+        return turn
+
     def respond(self, conversation_id: str, input: str | list[dict[str, str]]) -> AgentTurn:
         assert conversation_id == "conv_test"
         self.inputs.append(input)
-        return self._turns.pop(0)
+        return self._next()
 
     def respond_after(self, previous_response_id: str, input: list[dict[str, str]]) -> AgentTurn:
         self.branches.append((previous_response_id, input))
-        return self._turns.pop(0)
+        return self._next()
 
     def stop_session(self, session_id: str) -> None:
         self.stopped.append(session_id)
