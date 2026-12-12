@@ -24,6 +24,8 @@ v0.11 での変更（2026-12-12）: M6 の単位 A として、ルールの更�
 
 v0.12 での変更（2026-12-12）: M6 の単位 B として、運用コンソールにルールの画面を足した（19.8）。有効な版、履歴、案、影の評価の結果を見て、影の評価のやり直し、有効化、切り戻しをブラウザーから行える。確認は作り直さず、`rule_admin` の関数を呼ぶ。
 
+v0.13 での変更（2026-12-12）: M7 の単位 A1 として、GitHub とつなぐ準備を作った（20章）。GitHub の実行先を担当割り当てごとに sim か live で決める。GitHub App の鍵を置く Key Vault を分け（13章）、App を作る script と、デモ用の公開リポジトリ、プロジェクト `demo` の骨組みを作った。12.4 の「読み取りの鍵は hosted agent が持つ」から逸脱し、worker が2つの鍵を持つ（20.2）。
+
 ## 1. 目的
 
 エンタープライズの業務で使うプロアクティブなエージェントを、Azure 上に構築するリファレンス実装を作り、GitHub で公開する。あわせて、ユースケースを1つ決めてブログの事例にする。
@@ -600,7 +602,7 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 | M4（済。17章。ユーザーの決定 2026-12-12 で、Teams ボットから専用のチャットアプリに変えた。9章 D5） | Outbox、Dispatcher、チャットの保存先（`chat`）、メンバーが使うチャットアプリ。単位 a と単位 b | (1) プロジェクトのチャットのチャネルに、エージェントの通知が届く。(2) 同じ話題の続報は、同じスレッドに返る（エージェントが同じ `thread_key` を選ぶかはモデルしだい。17.4）。(3) メンバーがスレッドに書くと、エージェントが同じスレッドに返事する。(4) 配信が一時的に失敗しても（429 相当を N 回注入）、配信の途中で dispatcher が落ちても（配信の直後、`sent` を書く前）、再試行で 1 回だけ届く。429 は外から来ないので、障害を注入して確かめる。受領証により、再配信されたバッチでも同じ通知を 2 回出さないことも、この条件の一部として単体テストで確かめた |
 | M5（済。18章。単位 A、B。ロールの出どころは `members` と `config/approvals.yaml`、実行は模擬の GitHub） | 承認の流れ（deferred tool call） | 承認者のロールを持つ人が承認すると、保留していた操作が1回だけ実行される。ロールのない人が押しても実行されない。運用コンソールからの承認も同じ。**M5 では、実行先は模擬の GitHub（Cosmos DB の `github_sim`）で、承認の入口は運用コンソールとチャットアプリのカードのボタン（18.8）。本物の GitHub への書き込みは M7** |
 | M6（単位 A と B は済。19章） | ルールの更新（提案、影の評価、版と切り戻し） | 判断ログを再生して、新しいルールで判断が変わるイベントの一覧が出る。前の版に戻すと判断も戻る |
-| M7 | ユースケース（開発プロジェクトの進行管理）の実装とブログ | デモ用リポジトリで12.1のシナリオがすべて動く。12.7の評価で、Triage とエージェントそれぞれの適合率と再現率を出す |
+| M7（単位 A1 は済。20章） | ユースケース（開発プロジェクトの進行管理）の実装とブログ | デモ用リポジトリで12.1のシナリオがすべて動く。12.7の評価で、Triage とエージェントそれぞれの適合率と再現率を出す |
 
 ## 9. 決定事項と未決事項
 
@@ -712,7 +714,7 @@ D1 の決定により、ブログの事例は開発プロジェクトの進行�
 
 ### 12.2 イベントの源と担当割り当て
 
-- **GitHub の webhook**: GitHub App を組織かリポジトリに入れ、webhook を Event Gateway に送る。webhook のイベント名と署名のヘッダーは、M2 で GitHub のドキュメントに照らして確かめた（15.7）。GitHub App の権限の名前は、まだ確かめていない。外部 SaaS の経路なので、Ingest で `X-Hub-Signature-256` の HMAC 署名を検証してから CloudEvents に変換する（M2 は Container Apps の Ingest。D8 の注記）。
+- **GitHub の webhook**: GitHub App を組織かリポジトリに入れ、webhook を Event Gateway に送る。webhook のイベント名と署名のヘッダーは、M2 で GitHub のドキュメントに照らして確かめた（15.7）。GitHub App の権限の名前とイベントの対応は、M7 の単位 A1 で GitHub のドキュメントに照らして確かめた（20.7。manifest がその名前を受けるかは未確認）。外部 SaaS の経路なので、Ingest で `X-Hub-Signature-256` の HMAC 署名を検証してから CloudEvents に変換する（M2 は Container Apps の Ingest。D8 の注記）。
 - **担当割り当て**: リポジトリ（`owner/repo`）をプロジェクトに結びつける。1つのプロジェクトが複数のリポジトリを持ってよい。
 - **受け取るイベントの種類**: `pull_request`、`pull_request_review`、`issues`、`issue_comment`、`workflow_run`、`dependabot_alert`、`push` から始める。
 
@@ -730,7 +732,7 @@ D1 の決定により、ブログの事例は開発プロジェクトの進行�
 
 M2 の実装（`config/rules.yaml`、15章）は、この表のうち、同じワークフローの失敗を10分で1件にまとめるルール以外を入れた。**このまとめは M3 では作っていない。** まとめるのに要るのはタイマーではなく Triage の状態（同じワークフローの直前の失敗を覚えておくこと）なので、M6 か M7 で扱う（16.5）。`pull_request` はマージ（`pull_request.merged` が true）と作成を記録だけにしている。
 
-GitHub の本文（Issue、PR、コメント、CI のログ）は、すべて外から来たデータとして扱う。GitHub のコメントに「エージェントへ: ○○して」と書かれていても、エージェントへの指示にはしない。エージェントに頼みごとができるのは、Teams のチャネルのメンバーだけである。公開リポジトリでは誰でもコメントを書けるので、この区別が要る。
+GitHub の本文（Issue、PR、コメント、CI のログ）は、すべて外から来たデータとして扱う。GitHub のコメントに「エージェントへ: ○○して」と書かれていても、エージェントへの指示にはしない。エージェントに頼みごとができるのは、Teams のチャネルのメンバーだけである。公開リポジトリでは誰でもコメントを書けるので、この区別が要る。M7 では、payload の `author_association` が OWNER、MEMBER、COLLABORATOR のときだけ、起こす・モデルに回すルールにした（`demo/rules/demo.yaml`、20.1）。外の人の Issue は記録だけ、コメントは捨てる。
 
 ### 12.4 ツールと権限
 
@@ -738,21 +740,21 @@ GitHub への権限は、GitHub App を2つに分けて、読み取りと書き�
 
 | GitHub App | 権限 | 使う側 | 秘密鍵の置き場所 |
 |---|---|---|---|
-| 読み取り用 | PR、Issue、Actions、Checks、コンテンツの読み取りだけ | hosted agent（読み取りツール） | Key Vault。hosted agent の Entra Agent ID だけが読める |
-| 書き込み用 | Issue と PR の担当・レビュアー・ラベル・コメントの書き込み | worker（承認後に実行） | Key Vault。worker の Managed Identity だけが読める |
+| 読み取り用 | Contents、Pull requests、Issues、Actions、Checks、Dependabot alerts の読み取りだけ（metadata の read を含む）。webhook を持つ（12.2 のイベント） | **M7 では worker（読み取りツール）。** 当初は hosted agent | Key Vault `kva-`。worker の Managed Identity だけが読める（13.2）。**当初の「hosted agent の Entra Agent ID が読む」は採らなかった（20.2）** |
+| 書き込み用 | Issues と Pull requests の書き込み（担当者、レビュアー、ラベル、コメント）。webhook なし | worker（承認後に実行） | Key Vault `kva-`。worker の Managed Identity だけが読める |
 
-こうすると、hosted agent がどんな指示に操られても、GitHub に書き込む権限そのものを持っていない。4.9 の「読み取りは頭脳、書き込みは手足」を、GitHub の権限でも同じ形にした。
+こうすると、hosted agent がどんな指示に操られても、GitHub に書き込む権限そのものを持っていない。4.9 の「読み取りは頭脳、書き込みは手足」を、GitHub の権限でも同じ形にした。**M7 の単位 A1 で変えた点。** 読み取りのツールは、hosted agent ではなく worker の関数呼び出しで実行する。hosted agent の ID から Key Vault を読む経路を確かめていないためである。worker が2つの鍵を持つので、「読み取りの鍵を持つ ID と書き込みの鍵を持つ ID が別」という分離は失われた。hosted agent は GitHub の資格情報を何も持たず、2つの App の権限は GitHub の側で別のままである（20.2）。GitHub の呼び出しの実行先は、担当割り当ての `github: sim | live` で、プロジェクトごとに決める。sim の担当は、読み取りでも書き込みでも GitHub を呼ばない。
 
 | ツール | 実行する場所 | 承認 |
 |---|---|---|
-| PR、Issue、CI のログ、コミット履歴の参照 | hosted agent | 不要 |
+| PR、Issue、CI のログ、コミット履歴の参照 | worker（関数呼び出し。M7 で hosted agent から変えた。A2 で作る） | 不要 |
 | チャネルへの投稿、メンション | worker（outbox） | 不要 |
 | フォローアップの設定と取り消し | worker | 不要 |
 | Issue の担当者の設定、PR のレビュアーの付け替え | worker | リーダーの承認 |
 | PR や Issue へのコメント、ラベルの変更 | worker | リーダーの承認 |
 | チームの外（関係者のチャネルやメール）への遅延の連絡 | worker | プロジェクトマネージャーの承認 |
 
-**M5 では、書き込みのツール（`github_comment`、`github_set_assignees`）は、本物の GitHub ではなく Cosmos DB の模擬の GitHub（`github_sim`。`call_id` を ID にした「なければ作る」）に書く。本物の GitHub への書き込みは M7。** 模擬の側は、承認を実行したあとで落ちて承認のイベントが再配信されても、記録は 1 件のまま（18.4）。**本物の GitHub の書き込みには冪等キーがないので（GitHub のドキュメントでの確認は M7。未確認）、実行したあと、結果を commit する前に落ちる窓の中では at-least-once になる。この窓をどう扱うか（たとえば実行の前に `call_id` つきの印を残す）は M7 で決める。** M5 で作った書き込みは担当者の設定とコメントの 2 つで、レビュアーの付け替えとラベルの変更は作っていない。
+**M5 では、書き込みのツール（`github_comment`、`github_set_assignees`）は、本物の GitHub ではなく Cosmos DB の模擬の GitHub（`github_sim`。`call_id` を ID にした「なければ作る」）に書く。本物の GitHub への書き込みは M7。** 模擬の側は、承認を実行したあとで落ちて承認のイベントが再配信されても、記録は 1 件のまま（18.4）。**本物の GitHub の書き込みには冪等キーがないので、実行したあと、結果を commit する前に落ちる窓の中では at-least-once になる。コメントの作成の REST は `body` だけを受け、冪等キーはない（M7 の単位 A1 で GitHub のドキュメントで確かめた。20.7）。この窓の扱い（実行の前に `call_id` つきの印を探す。印の文字列に加えて、コメントの作者が書き込み用 App のボットであることも条件にする）は A2 で作る。** M5 で作った書き込みは担当者の設定とコメントの 2 つで、レビュアーの付け替えとラベルの変更は作っていない。
 
 ### 12.5 プロジェクトの charter.md の例
 
@@ -811,7 +813,8 @@ M0 の完了条件は `azd provision` が通ることである（8章）。後�
 |---|---|---|
 | Log Analytics と Application Insights | 保存30日。Application Insights は Entra ID 認証のみ（キーでの送信を拒否）、IP マスクあり | 全コンポーネントのログ |
 | User-assigned Managed Identity | worker 用 | 4.9 と D6。手足の ID |
-| Key Vault | standard、RBAC 認可、ソフト削除（90日）は AVM の既定。パージ保護は無効（本番では有効にする） | 外部 SaaS の秘密情報（4.7、12.4） |
+| Key Vault（`kv-`） | standard、RBAC 認可、ソフト削除（90日）は AVM の既定。パージ保護は無効（本番では有効にする） | webhook の署名の鍵（4.7）。**M7 から、読めるのは Ingest だけ（と書く人）** |
+| Key Vault（`kva-`。M7） | 同じ設定 | GitHub App の秘密鍵（12.4）。**読めるのは worker だけ（と書く人）** |
 | Storage | Standard_LRS、共有キー無効、`memory` コンテナー、BLOB と コンテナーのソフト削除 | 4.5 の memory |
 | Cosmos DB（NoSQL） | serverless、ローカル認証無効、データベース `agent` だけ。コンテナーは作らない（M2 以降は、そのデータを扱うマイルストーンで足した。`decisions`、`pending`、`runs`、`timers`。M6 で `rulesets`、`event_archive`） | Timer ストア、outbox、保留イベントなど（各コンテナーのパーティションキーは、そのデータを扱うマイルストーンで決める） |
 | Service Bus | Standard、ローカル認証無効。キュー `inbox`（session あり）、`events`（重複検出あり、窓10分） | 4.1 と 4.3 |
@@ -827,6 +830,8 @@ M0 の完了条件は `azd provision` が通ることである（8章）。後�
 
 **M6 での変更（19章）。** Cosmos DB のコンテナー `rulesets`（`/project_id`）と `event_archive`（`/event_key`、既定の TTL 7,776,000 秒 = 90 日）を足した。ロールは増やしていない（Triage と開発者の Cosmos DB のデータのロールがアカウント単位で付いている）。
 
+**M7 での変更（20章）。** Key Vault を2つに分けた。`kv-` は Ingest が読む webhook の署名の鍵（`github-webhook-secret`）だけを置く。`kva-` は GitHub App の秘密鍵（`github-read-app-key`、`github-write-app-key`）を置く。worker の環境変数に `AZURE_APPS_KEY_VAULT_ENDPOINT` を足し、azd の出力に `AZURE_APPS_KEY_VAULT_NAME` と `AZURE_APPS_KEY_VAULT_ENDPOINT` を足した。secret 単位のロールではなく vault を分けたのは、Microsoft Learn が vault のスコープでのロールを勧め、個別の割り当てを勧めていないためである（20.7）。
+
 ### 13.2 ロールの割り当て
 
 worker の Managed Identity と、`azd` を実行した人（`principalId`。ローカル開発用）の両方に付ける。AcrPull と Foundry Agent Consumer は worker のみで、Foundry User は `azd` を実行した人のみ。いずれもリソースのスコープで付け、サブスクリプション全体には付けない。
@@ -836,7 +841,8 @@ worker の Managed Identity と、`azd` を実行した人（`principalId`。ロ
 | Service Bus | Azure Service Bus Data Owner | |
 | Storage | Storage Blob Data Contributor | |
 | Cosmos DB | Cosmos DB Built-in Data Contributor（`00000000-0000-0000-0000-000000000002`） | アカウント内の SQL ロール。ARM の RBAC ではない |
-| Key Vault | Key Vault Secrets User | |
+| Key Vault（`kv-`） | Ingest に Key Vault Secrets User。開発者に Key Vault Secrets Officer | **M7 で変えた。** 以前は worker と開発者にも vault 全体の Secrets User を付けていた（worker は読んでいなかった）。外した |
+| Key Vault（`kva-`。M7） | worker に Key Vault Secrets User。開発者に Key Vault Secrets Officer | Ingest、Triage、Dispatcher、チャットの ID には付けない。20.4 で ID ごとの全ロールを確かめた |
 | Foundry（`azd` を実行した人） | Foundry User（`53ca6127-db72-4b80-b1b0-d745d6d5456d`） | 旧名 Azure AI User。名前の変更中なので GUID で指定する。`Cognitive Services OpenAI User` と `Azure AI Developer` は Foundry の用途に使わない |
 | Foundry のプロジェクト（worker） | Foundry Agent Consumer（`eed3b665-ab3a-47b6-8f48-c9382fb1dad6`） | worker は hosted agent を呼ぶだけなので、Foundry User は付けない（M1 で変えた。14.5）。エージェント単位のスコープは Bicep で書けないので、プロジェクトのスコープにした |
 | Application Insights | Monitoring Metrics Publisher | キーでの送信を止めたので、送る側に付ける |
@@ -1893,6 +1899,129 @@ Azure の `rulesets` へのこの単位の書き込みは、案 `prop-1c1f8780c1
 - **大きなルールの一覧や、多数の案。**画面は案をすべて読んで出す。件数が増えたときの表示と RU は測っていない。
 - **画面を開いたあとに有効な版が変わったとき。**ボタンを押した時点で `rule_admin` が確かめるので、古い画面から押しても断られるだけで、黙って上書きはしない（単体テストの古い base のとおり）。画面を自動では更新しない。
 - **Teams、チャットアプリからの有効化。**この画面だけ。
+
+## 20. M7 の実装（単位 A1: GitHub とつなぐ準備）
+
+M7 は、デモ用の公開リポジトリで 12.1 のシナリオを動かし、12.7 の評価を出すマイルストーンである。4 つの単位に分けた。単位 A は「GitHub とつなぐ」で、GitHub App を作る前後で A1 と A2 に割った。単位 B はシナリオを動かし、単位 C は評価、単位 D はブログの下書きである。
+
+A1 は、GitHub App を作る前にできる準備である。GitHub のプロジェクトごとの実行先、Key Vault の絞り込み、App を作って鍵を Key Vault に入れる script、デモ用リポジトリ、プロジェクト `demo` の骨組みを作った。App の作成とインストールはブラウザーの操作を含むので、A1 の外で、主担当が 20.3 の手順で行う。A2 は、webhook の受信、読み取りのツール、本物の書き込み、`demo` を有効にすることである（20.5）。
+
+### 20.1 作ったもの
+
+| 場所 | 役割 |
+|---|---|
+| `src/proactive_agent/rules.py` | `Assignment` に `github: sim \| live`（既定は sim）と `allowed_logins`。live は `allowed_logins` が必須 |
+| `src/proactive_agent/github_target.py` | `GitHubScope`（担当の repo、実行先、許可したログイン、live の設定の有無）。`scopes_by_project`（担当割り当ての矛盾を読み込みで断る）。`RoutingGitHubWriter`（承認後の書き込みを repo の実行先で sim か live に流す。実行先の決まらない repo は、どちらにも書かず例外にする）。`mentions_in`（本文の @メンション） |
+| `src/proactive_agent/tools.py`、`run.py`、`worker.py` | `ToolContext.repos` を `ToolContext.github`（`GitHubScope`）に置き換えた。書き込みのツールは、カードを作る前に、live の設定の有無、担当の repo、許可したログイン（担当者と本文の @メンション）を検査する。読み取りのツールが通る入口（`_live_github_repo`。sim と live の設定がないときは断る）を置いた。読み取りのツール自体は A2 |
+| `src/proactive_agent/registry.py` | 読み込みのときに `scopes_by_project` を通す（`github` が揃わない、実行先の違う2つのプロジェクトが同じ repo を担当する、を起動で落とす） |
+| `src/proactive_agent/github_app.py`、`scripts/github_app.py` | manifest のフォームを作る、ローカルで待って `code` を受ける、変換して秘密を Key Vault に書く、インストール先とリポジトリを確かめる |
+| `config/github_apps.yaml` | App の識別子（app_id、slug、client_id）。秘密ではない。`convert` が書く。いまは空 |
+| `infra/resources.bicep`、`infra/main.bicep` | 2つ目の Key Vault（`kva-`）。ロールの割り当ての変更（13.2）。worker の環境変数 `AZURE_APPS_KEY_VAULT_ENDPOINT` |
+| `demo/github-repo/`、`scripts/create_demo_repo.py` | デモ用の公開リポジトリの中身と、それを作って push する script |
+| `demo/assignments.yaml`、`demo/memory/contoso/demo/`、`demo/rules/demo.yaml` | プロジェクト `demo` の担当割り当て（live）、charter、seed のルール。Azure にはまだ置いていない |
+
+### 20.2 設計から変えたところ
+
+- **12.4 からの逸脱。読み取りの鍵は worker が持つ。hosted agent は GitHub の鍵を持たない。** 12.4 は、読み取り用の App の鍵を hosted agent の Entra Agent ID が読むと書いていた。hosted agent の ID から Key Vault を読む経路は確かめていない。M1 から使っている worker の関数呼び出しの経路に、読み取りのツールを載せる。そのため、worker が2つの鍵（読み取り用、書き込み用）を持つ。書き込みの権限を hosted agent が持たない、という 12.4 の目的は保たれる（hosted agent は GitHub の資格情報を何も持たない）。失うのは、読み取りの鍵を持つ ID と書き込みの鍵を持つ ID が別、という分離である。2つの App は GitHub の側では別の権限のままで、読み取り用の鍵では書き込めない（`check --probe-write` で見る。実際の 403 は A2）。関数呼び出しの往復が増えるので、往復の上限（`DEFAULT_MAX_ROUND_TRIPS`）で足りるかは A2 で測る。
+- **GitHub の実行先は worker 全体の設定ではなく、プロジェクトごと。** スケッチの `GITHUB_WRITER=sim|github` は採らなかった。`contoso/*` は架空の名前で、同じ名前の他人の公開リポジトリがあると、全体の設定では他人のものを読み書きしうる。担当割り当ての `github` が、書き込みも読み取りも決める。`checkout-demo` と `verify-*` は `sim` のまま。
+- **`demo` の担当割り当ては `config/` に入れていない。** `config/` はすべてのイメージに入る。入れると、App をインストールした時点で、charter も seed もない `demo` に webhook が届く。`demo/assignments.yaml` に置き、入れるのは A2 の手順（20.5）にした。入れるまでは、このリポジトリの webhook は「担当なし」の判断（`routing:no-assignment`）で捨てられる。
+- **Key Vault を2つに分けた。** 20.1 と 13.2。secret 単位のロールではなく、vault を分けた。理由は 20.7。
+- **repo の二重の担当は、実行先が食い違うときだけ断る。** Triage のルーティングは、1つの repo が複数のプロジェクトに届くことを許している。そのため、同じ実行先なら許す。
+
+### 20.3 App の作り方（主担当が行う手順）
+
+App の作成、インストール、鍵の登録は、GitHub の画面を操作する。パスワードや 2 段階の確認を求められたら、ユーザーに渡す。秘密（秘密鍵、webhook の秘密、client secret）は、画面にも、標準出力にも、ログにも、ファイルにも出さない。`convert` は変換の応答を Key Vault に直接書き、名前と長さだけを表示する。作業は、`azd` の環境（`.azure/m0/.env`）がある場所で行う。
+
+```bash
+# 読み取り用 App（webhook つき）
+uv run python scripts/github_app.py manifest --app read --serve
+# 書き込み用 App（webhook なし）
+uv run python scripts/github_app.py manifest --app write --serve
+```
+
+1. `manifest` は、フォームの HTML を `.github-app/<app>-manifest.html`（絶対パスを表示する）に書き、`http://localhost:8787/` で待つ。そのページをブラウザーで開くと、GitHub の `settings/apps/new` に manifest が自動で送られる（JavaScript が動かないときは画面のボタンを押す）。
+2. GitHub の画面で、権限とイベントの一覧が 12.4 と同じか見て、「Create GitHub App」を押す。
+3. GitHub が `http://localhost:8787/callback?code=...&state=...` に戻す。待っている script が `state` を確かめて `code` を受け、変換し、秘密を Key Vault に書き、識別子を `config/github_apps.yaml` に書く。表示されるのは、名前、文字数、app_id、slug、client_id だけ。`code` の有効時間は 1 時間（20.7）。
+4. `--serve` が止まったとき（待っていたブラウザーが別のマシンなど）は、`--serve` なしで `manifest` を実行し、出力された HTML を開く。戻り先の URL の `code=` の値を読んで、1 時間以内に `uv run python scripts/github_app.py convert --app read --code <code>` に渡す。
+5. 出力された `https://github.com/apps/<slug>/installations/new` で、インストール先を「Only select repositories」にして `proactive-agent-demo` だけを選ぶ。2つの App ともに行う（`public: false` なので、持ち主のアカウントだけがインストールできる）。
+6. 確認する。
+
+```bash
+uv run python scripts/github_app.py check --probe-write
+```
+
+`check` は、App の JWT（鍵は Key Vault からメモリに読む）で、権限、イベント、インストール先、リポジトリを出す。想定の権限が揃っているか、想定にない write がないかを見る。`--probe-write` は、読み取り用の App で、書き込みの権限つきの installation token を求めて断られることを見る。
+
+読み取り用の App の変換では、GitHub が作った webhook の secret が `github-webhook-secret`（Ingest が読む名前）に入る。`set_webhook_secret.py` が作った乱数は置き換わる。Ingest はこの値を最長 5 分覚えるので（`SECRET_CACHE_SECONDS`）、変換の直後の数分は古い値で検証して 401 になりうる。作成の直後に GitHub が送る `ping` は、署名が合えば 2xx で捨てる。
+
+### 20.4 確かめたこと
+
+| 確かめたこと | 結果 |
+|---|---|
+| `azd provision --preview` | 作るのは `kva-` の Key Vault 1 件、削除なし、すべて `rg-proagent-m0`。ほかの `Modify` は、既定値の差の表示（19.5 と同じ） |
+| `azd provision` | 3 分 9 秒で成功。イメージのタグは変わらず（5 つのアプリ） |
+| Key Vault のロール（`az role assignment list`） | `kv-` は Ingest（Secrets User）と開発者（Secrets Officer）だけ。`kva-` は worker（Secrets User）と開発者（Secrets Officer）だけ。chat、triage、dispatcher の ID は、どのスコープにも Key Vault のロールがない（5 つの ID の全ロールの一覧） |
+| 古いロールの片付け | incremental なデプロイはテンプレートから消えたロールを消さない。`kv-` に残っていた worker と開発者の Secrets User（vault 全体）を `az role assignment delete` で 2 件消した。開発者は Secrets Officer が読める |
+| テスト | `pytest` 全件通過（M6 の 515 件から増えた分は、`test_github_target.py`、`test_github_app.py`、`test_demo_project.py`）。ruff の check と format も通る |
+| checkout-demo の朝の brief | 実際の `config/` と `schedules.yaml` を読み、タイマーの予約から worker の `_handle` まで通すテスト（`test_checkout_demo_brief_runs_tools_with_the_repo_config_and_never_reaches_live`）。`memory_read`、`list_threads`、`post_message` が動き、`github_comment` が承認待ちになり、承認の前は sim にも live にも書かない |
+| sim が live に届かない | `RoutingGitHubWriter` に、呼ばれたら記録する live を渡し、sim の repo の書き込みでは 0 回、live の repo では live だけ、設定のない live では例外、担当にない repo では例外（どちらにも書かない） |
+| 許可していないログイン | live の担当者の設定と、本文の @メンションは、許可していないログインがあるとカードを作らずモデルにエラーを返す。直前が単語の文字のときだけ（メールアドレス）メンションに数えない |
+| 公開リポジトリの外の人 | seed のルールを実際のイベントに通した。`author_association` が NONE、CONTRIBUTOR、FIRST_TIMER、FIRST_TIME_CONTRIBUTOR、MANNEQUIN、知らない値、小文字、空、項目なしの 9 通りで、Issue は record、コメントは ignore になる。wake と triage のルールは、作者の許可を条件に持つことを、ルールの構造から検査する（例外は、作者を持たない 2 つ） |
+| GitHub App の script | manifest の権限が設計どおり（読み取り用はすべて read、書き込み用は issues と pull_requests の write だけで webhook なし）。秘密の値が、Key Vault への書き込み以外のどこにも出ない（標準出力、識別子のファイル）。`code` の受け口は state が違えば受けない。変換の失敗は応答の本文を出さない。`manifest` は `.github-app/` に HTML を書くところまで実行した（GitHub には送っていない） |
+| デモ用リポジトリ | `nomhiro/proactive-agent-demo`（公開）を `scripts/create_demo_repo.py` で作った。コミットの作者と committer は GitHub の noreply アドレス。`main` への push の CI（Actions）は成功した |
+| デプロイ | worker と triage を `azd deploy` した（ingest、dispatcher、chat は変えていない）。新しい worker で `verify_m5.py` の request と approve を通した（承認待ち 1 件、承認で `RoutingGitHubWriter` から模擬の GitHub に call_id の 1 件、call は approved、エージェントが同じスレッドに結果を書いた）。新しい triage は、Ingest 経由で送った verify-m6 の `pull_request.opened` を `record-pr-opened` で record と判断した（Ingest の応答は 26.0 秒のコールドスタート）。checkout-demo のイベントは送っていない。`checkout-demo/sched-morning-brief` は、デプロイの前後で active、`armed_due=2026-12-14 00:00:00+00:00`、seq=13 のまま。最後に 5 つのアプリの replica が 0 に戻った（約 7 分） |
+
+### 20.5 `demo` を有効にする手順（A2）
+
+App を作ってインストールしたあとに、次を順に行う。いまは行っていない。
+
+1. `config/assignments.yaml` に `demo/assignments.yaml` の項目を足す（`github: live` と `allowed_logins`）。`load_config` が読み込みで検査する。
+2. `uv run python scripts/seed_memory.py`（charter と index を Blob に置く。既にあるファイルは上書きしない）。
+3. `uv run python scripts/rules.py seed --project demo`、続けて有効にする（19.3）。seed の元は `demo/rules/demo.yaml`。
+4. `uv run python scripts/members.py add --project demo --me --role leader` で、リーダーのメンバーを登録する（Entra のオブジェクト ID は、script が `az login` の本人から引く。リポジトリには入れない）。
+5. `config/schedules.yaml` に、`demo` の朝の brief を足す（タイムゾーンは Asia/Tokyo）。`uv run python scripts/timers_sync.py sync`。
+6. worker、triage、chat、console を再デプロイする。worker の `RoutingGitHubWriter` に live の書き込みを渡し、`GitHubScope.live_ready` を立てる。
+7. 20.6 の確かめ方を行う。
+
+### 20.6 まだ確かめていないこと、扱っていないこと
+
+- **GitHub の manifest のキーの名前（未確認）。** `default_permissions` に、REST の installation token の `permissions` の名前（`vulnerability_alerts` など）を使った。manifest の説明のページには、権限の名前の一覧がない。GitHub の作成の画面に出る権限の一覧で、主担当が目で確かめる。違っていれば `PERMISSIONS`（`github_app.py`）を直す。
+- **`redirect_url` に `http://localhost:<port>/...` を使ってよいか（未確認）。** ページには書いていない。動かなければ 20.3 の 4 の手順（URL の `code` を読む）に落とす。
+- **`hook_attributes` を省いた manifest（未確認）。** 書き込み用の App は webhook を持たないので省いた。ページは必須とも省略可とも明記していない。
+- **PR の作者は自分をレビュアーにできない（ドキュメントに記述なし）。** ドキュメントにない。GitHub の issue では「Review cannot be requested from pull request author」の 422 が報告されている。デモのアカウントが 1 つなので、「止まったレビュー」と「レビュアーの付け替え」は 1 アカウントでは起こせない。単位 B で場面を言い換える（App で PR を作り、ユーザーをレビュアーにする）。A2 で、実際のリポジトリで 422 を確かめる。
+- **個人のリポジトリで担当者にできる人（記述なし）。** ドキュメントには「`GET /repos/{owner}/{repo}/assignees` が割り当てられる人の一覧」と「push の権限がない人は無視される」とあるが、個人のリポジトリ向けの記述はない。担当者は `allowed_logins`（持ち主だけ）に絞るので、A1 の範囲では影響しない。A2 で、実際に担当者を付けて確かめる。
+- **担当者の追加をやり直しても結果が同じか。** 「すでに割り当てられている人は置き換えられない」とあるが、エラーにならないとは書いていない。A2 で確かめる。
+- **`author_association` の payload 上の位置。** REST の説明のページには、フィールドと値（OWNER、MEMBER、COLLABORATOR、CONTRIBUTOR、FIRST_TIMER、FIRST_TIME_CONTRIBUTOR、MANNEQUIN、NONE）がある。webhook の説明のページに、ネストした位置の記述はない。`issue.author_association`、`comment.author_association`、`pull_request.author_association`、`review.author_association` は、octokit/webhooks のサンプルの payload から読んだ（docs.github.com ではない）。A2 で実際の webhook を 1 件ずつ見て確かめる。
+- **webhook の secret が全インストールで同じか、`metadata` の read が自動で付くか。** ドキュメントに明記がない。App は 1 つのリポジトリにだけインストールするので影響しない。
+- **Dependabot の警告の REST が、個人のリポジトリの GitHub App で使えるか。** 読み取りのツールは A2。単位 B で「Dependabot の critical」の場面を、実際の警告で起こせるかを決める。
+- **hosted agent の ID から Key Vault を読む経路。** 確かめていない（20.2）。
+- **at-least-once の窓の扱い（12.4）。** GitHub の書き込みに冪等キーがないことは、コメントの作成のページで確かめた（`body` だけ）。`call_id` の印とボットの作者の確認は A2。
+- **読み取りのツール、本物の書き込み、webhook の受信。** A2。
+- **`checkout-demo` の実機の brief。** 2026-12-14 00:00Z に初めて新しい worker で動く。テストは通ったが、Azure ではその時刻まで見られない。デプロイのあとに worker を起動して確かめた範囲は、20.4 の「デプロイ」。
+
+### 20.7 出典
+
+| 確かめたこと | 出典 | 済 / 抜粋 |
+|---|---|---|
+| Key Vault は、アプリごと、環境ごとに vault を分けて、vault のスコープでロールを付けることを勧める。secret 単位の割り当ては、ユーザーごとの鍵や、アプリ間で共有する secret のような限られた場合だけ | [Azure RBAC for Key Vault。個別の割り当てのベストプラクティス](https://learn.microsoft.com/azure/key-vault/general/rbac-guide#best-practices-for-individual-keys-secrets-and-certificates-role-assignments) | 済。これが vault を分けた理由。secret 単位は、scope が secret の ID なので、secret が先に要る（Bicep のデプロイが secret を作らないので、順番が合わない。推測） |
+| 別の仕組みとして ABAC の条件（secret 名の接頭辞）がある。いまはプレビュー | [Key Vault の ABAC の条件（プレビュー）](https://learn.microsoft.com/azure/key-vault/general/rbac-abac) | 済。プレビューなので使わなかった |
+| 追加の Key Vault に費用はかからない。secret を隔離する方法の 1 つが、複数の vault | [アプリケーションの secret の保護](https://learn.microsoft.com/power-platform/well-architected/security/application-secrets#key-design-strategies) | 済 |
+| 追加の vault のスコープでロールを付ける考え方（マルチテナントの隔離） | [Key Vault in a multitenant solution](https://learn.microsoft.com/azure/architecture/guide/multitenant/service/key-vault#isolation-models) | 済 |
+| manifest のフォームの送り先（個人は `https://github.com/settings/apps/new`）、フォームの項目 `manifest`、`state`、manifest のキー（`name`、`url`、`hook_attributes`、`redirect_url`、`public`、`default_events`、`default_permissions` ほか）、`hook_attributes` に secret のキーがないこと、`code` を `redirect_url` の query で返すこと、3 つの手順を 1 時間以内に行うこと | [Registering a GitHub App from a manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) | 済（20.6 の未確認を除く） |
+| `POST /app-manifests/{code}/conversions` は認証なし。応答に `id`、`slug`、`client_id`、`client_secret`、`webhook_secret`、`pem`。webhook の secret は GitHub が作る | [Create a GitHub App from a manifest](https://docs.github.com/en/rest/apps/apps#create-a-github-app-from-a-manifest) | 済。認証が要らないことは、例に Authorization がないことから読んだ |
+| 権限のキー名（`metadata`、`contents`、`pull_requests`、`issues`、`actions`、`checks`、`vulnerability_alerts` ほか）と値（read、write） | [REST: Apps（installation token の `permissions`）](https://docs.github.com/en/rest/apps/apps) | 済。manifest が同じ名前を受けるかは未確認（20.6） |
+| webhook のイベントと必要な権限。`push` は Contents、`issues` と `issue_comment` は Issues、`pull_request` と `pull_request_review` は Pull requests、`workflow_run` は Actions、`dependabot_alert` は Dependabot alerts の read | [Webhook events and payloads](https://docs.github.com/en/webhooks/webhook-events-and-payloads) | 済 |
+| App の JWT。RS256、`exp` は 10 分以内、`iss` は client ID か App ID | [JWT for a GitHub App](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app) | 済 |
+| installation token（`POST /app/installations/{id}/access_tokens`。JWT で呼ぶ。有効 1 時間。`permissions` と `repositories` で絞れ、App の権限を超えられない） | [Authenticating as a GitHub App installation](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)、[REST: Apps](https://docs.github.com/en/rest/apps/apps) | 済 |
+| `GET /app/installations`、`GET /installation/repositories` | [REST: Apps](https://docs.github.com/en/rest/apps/apps)、[REST: Installations](https://docs.github.com/en/rest/apps/installations) | 済 |
+| API のバージョン。`2022-11-28` は 2028-03-10 まで使える。ヘッダーを省くと `2022-11-28` | [API versions](https://docs.github.com/en/rest/about-the-rest-api/api-versions) | 済 |
+| Issue、コメント、PR、レビューの `author_association` の値 | [REST: Issues](https://docs.github.com/en/rest/issues/issues)、[Comments](https://docs.github.com/en/rest/issues/comments)、[Pull requests](https://docs.github.com/en/rest/pulls/pulls)、[Reviews](https://docs.github.com/en/rest/pulls/reviews) | 済。payload 上の位置は docs.github.com にない（20.6） |
+| コメントの作成に冪等キーはない（`body` だけ）。担当者の追加は、すでにいる人を置き換えず、権限のない人は黙って無視される。1 回に 10 人まで | [REST: Issue comments](https://docs.github.com/en/rest/issues/comments)、[REST: Assignees](https://docs.github.com/en/rest/issues/assignees) | 済。冪等キーがないことは、ページに記述がないことから読んだ |
+| レビュアーの依頼は、リポジトリの書き込み権限が要る。コラボレーターでない人は 422 | [REST: Review requests](https://docs.github.com/en/rest/pulls/review-requests)、[Requesting a pull request review](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/requesting-a-pull-request-review) | 済。PR の作者が自分を頼めないことは、ドキュメントにない（20.6） |
+| App の権限ごとの REST。コメントと担当者の追加は、Issues か Pull requests の write。レビュアーの依頼は Pull requests の write。Dependabot の警告の一覧は Dependabot alerts の read | [Permissions required for GitHub Apps](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps)、[REST: Dependabot alerts](https://docs.github.com/en/rest/dependabot/alerts) | 済 |
+| webhook の署名は `X-Hub-Signature-256`（`sha256=` + HMAC-SHA256 の hex）。payload の上限は 25 MB | [Validating webhook deliveries](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) | 済（15.7 と同じ） |
+| 非公開（`public: false`）の App は、App を持つアカウントだけがインストールできる | [Making a GitHub App public or private](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private) | 済 |
+| 追加した vault のロールの一覧、各 ID の全ロール | Learn に記述なし。20.4 の実測だけ | 実測 |
 
 ## 参考
 
