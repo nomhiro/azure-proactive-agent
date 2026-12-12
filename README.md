@@ -117,7 +117,7 @@ uv run python scripts/seed_memory.py
 
 ## メンバーが使うチャットアプリ（M4）
 
-プロジェクトのメンバーが、エージェントと同じチャネルで話す Web 画面です。Container Apps 組み込みの認証（Easy Auth）で Entra ID にサインインし、プロジェクトのスレッドを読み、新しいスレッドを始め、返信します。書き込みは inbox に `member_message` として入り、エージェントが同じスレッドに返事します。ディレクトリにサインインできる人は、全プロジェクトを読み書きできます（ロールは M5）。
+プロジェクトのメンバーが、エージェントと同じチャネルで話す Web 画面です。Container Apps 組み込みの認証（Easy Auth）で Entra ID にサインインし、プロジェクトのスレッドを読み、新しいスレッドを始め、返信します。書き込みは inbox に `member_message` として入り、エージェントが同じスレッドに返事します。ディレクトリにサインインできる人は、全プロジェクトを読み書きできます。承認が要る操作は、スレッドに出る承認カードのボタンで承認します。押したことは inbox に `approval_result` として入り、承認できるロールを持つ人かどうかは worker が確かめます（M5。[18章](docs/design.md)）。
 
 ```bash
 # 1. Entra のアプリ登録を作る（冪等。クライアントシークレットは作らない。個人アカウントでは Graph の Bicep が使えないため script）
@@ -133,6 +133,11 @@ uv run python scripts/verify_chat.py edge     # 未認証の扱い、偽の見�
 uv run python scripts/verify_chat.py post     # 新しいスレッドと返信、エージェントの返事
 uv run python scripts/verify_chat.py retry    # 同じ message_id の再送が二重にならないこと
 uv run python scripts/verify_chat.py origin   # 別のオリジンからの POST を断ること
+
+# 4. 承認カードのボタン（M5。承認待ちを作ってから、本人のロールを scripts/members.py で付け外しして押す）
+uv run python scripts/verify_m5.py request
+uv run python scripts/verify_m5.py chat-card --negatives
+uv run python scripts/verify_m5.py chat-approve --expect denied-missing-role   # ロールがなければ実行されない
 ```
 
 URL は `azd env get-values` の `AZURE_CHAT_URL` です。ブラウザーで開くとサインインに転送されます。構成と確かめた結果は [docs/design.md の17章](docs/design.md) にあります。
