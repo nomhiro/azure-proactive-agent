@@ -32,6 +32,7 @@ MAX_COMMENT_CHARS = 4000
 MAX_ASSIGNEES = 10
 MAX_GATED_PER_TURN = 5  # 1ターンに承認待ちにできる呼び出しの数
 MAX_ISSUE_NUMBER = 10**9
+MAX_GITHUB_ID = 2**53  # workflow run の ID は 11 桁ある（A2 の実機で、番号の上限に阻まれた）
 GITHUB_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 DEFAULT_THREAD_LIST = 10
 MAX_THREAD_LIST = 30
@@ -259,9 +260,9 @@ def _ref_arg(args: dict[str, Any], key: str, *, required: bool = False) -> str:
     return value
 
 
-def _positive_int(args: dict[str, Any], key: str) -> int:
+def _positive_int(args: dict[str, Any], key: str, maximum: int = MAX_ISSUE_NUMBER) -> int:
     value = args.get(key)
-    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_ISSUE_NUMBER:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
         raise ToolArgumentError(f"{key} は 1 以上の整数で指定する")
     return value
 
@@ -317,7 +318,7 @@ def _github_list_workflow_runs(ctx: ToolContext, args: dict[str, Any]) -> str:
 
 def _github_get_workflow_run(ctx: ToolContext, args: dict[str, Any]) -> str:
     repo, reader = _read(ctx, args)
-    run_id = _positive_int(args, "run_id")
+    run_id = _positive_int(args, "run_id", MAX_GITHUB_ID)
     lines = args.get("log_lines", LOG_LINES_DEFAULT)
     if isinstance(lines, bool) or not isinstance(lines, int) or not 1 <= lines <= LOG_LINES_MAX:
         raise ToolArgumentError(f"log_lines は 1 から {LOG_LINES_MAX} の整数で指定する")

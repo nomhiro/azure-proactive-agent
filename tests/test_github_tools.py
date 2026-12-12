@@ -154,6 +154,14 @@ def test_arguments_the_model_wrote_are_checked_before_they_reach_a_url(name: str
     assert out.startswith("Error:") and api.calls == []
 
 
+def test_a_real_workflow_run_id_of_eleven_digits_is_accepted():
+    """実機（A2）で、run の ID（49023150576）が issue 番号の上限に阻まれた。"""
+    gone = Api(GitHubApiError(404, "Not Found"))
+    args = {"repo": LIVE_REPO, "run_id": 49023150576}
+    out = call("github_get_workflow_run", args, context(LIVE, gone))
+    assert "404" in out and gone.calls == ["/actions/runs/49023150576"]
+
+
 def test_a_missing_target_goes_back_to_the_model_but_an_outage_raises():
     gone = Api(GitHubApiError(404, "Not Found"))
     out = call("github_get_issue", {"repo": LIVE_REPO, "number": 99}, context(LIVE, gone))
