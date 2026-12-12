@@ -20,6 +20,13 @@
             --resend は、同じ event_id を別の MessageId で送り直す（再配信の代わり）
   console   本物のコンソール（console/__main__.py の build_console と FastAPI のルート）で承認する。
             画面の「承認」ボタンと同じ POST /approve を通る
+  chat-card   チャットアプリ（bearer）のチャネルの JSON と画面から、承認カードを見る。
+              状態（--expect-state）、拒否の回数（--expect-denied）、ボタンの有無、保存した引数との一致、
+              自分の oid が応答に出ないこと。--negatives で、知らない suspension、知らない call、
+              カードのメッセージの ID を suspension として押すと 404 になることも見る
+  chat-approve  チャットアプリの承認の口（POST /api/projects/<id>/approvals）で、本人として押す。
+              本文には偽の actor_id と source を入れる（無視されることを見る）。--expect は同じ
+              --event-id で同じクリックの再送、--retry は「その event_id はすでに送った」場合
   logs      worker のログ（Log Analytics）から、承認の関所の行を取り出す
   status    承認待ち、github_sim、メンバー表の人数、replica 数を出す
   cleanup   この確認でエージェントが作ったフォローアップを取り消す
@@ -32,6 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -44,6 +52,7 @@ from datetime import UTC, datetime, timedelta
 from azure.identity import DefaultAzureCredential
 from azure.servicebus import ServiceBusClient, ServiceBusMessage
 from fastapi.testclient import TestClient
+from verify_chat import Chat
 
 from proactive_agent.approvals import Suspension, mask_actor
 from proactive_agent.chat import Author, thread_id_for
@@ -482,6 +491,147 @@ def cmd_console(env: Env, args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+# ---- chat-card / chat-approve（チャットアプリの承認カードとボタン） ----
+
+BUTTONS = 'data-decision="approve"'
+
+
+def chat_cards(chat: Chat) -> list[dict]:
+    """チャネルの JSON にある承認カード（メッセージの ID つき）。古い順。"""
+    threads = chat.request("GET", f"/api/projects/{PROJECT}/channel").json()
+    found = [
+        m | {"thread_key": t["key"]}
+        for t in threads
+        for m in t["messages"]
+        if m.get("approval") is not None
+    ]
+    return sorted(found, key=lambda m: m["created_at"])
+
+
+def pick_card(chat: Chat, suspension_id: str) -> dict:
+    cards = chat_cards(chat)
+    if suspension_id:
+        cards = [c for c in cards if c["approval"]["suspension_id"] == suspension_id]
+    if not cards:
+        sys.exit("チャットに承認カードがない")
+    return cards[-1]
+
+
+def cmd_chat_card(env: Env, args: argparse.Namespace) -> None:
+    chat = Chat()
+    oid = signed_in_oid(env.credential)
+    card = pick_card(chat, args.suspension_id)
+    a = card["approval"]
+    stored = env.suspension(a["suspension_id"])
+    assert stored is not None
+    call = stored.call(a["call_id"])
+    assert call is not None
+    say(
+        f"カード message={card['id']} thread={card['thread_key']} suspension={a['suspension_id']} "
+        f"call={a['call_id']} state={a['state']} role={a['approver_role']} denied={a['denied']} "
+        f"my_denial={a['my_denial']} expires={a['expires_at']}"
+    )
+    say(f"  対象 {a['repo']}#{a['number']} 本文: {(a['body'] or '')[:160]!r}")
+    stored_args = json.loads(call.arguments)
+    channel_text = json.dumps(chat_cards(chat), ensure_ascii=False)
+    page = chat.request("GET", f"/p/{PROJECT}")
+    pending = a["state"] == "pending"
+    # このカードの部分だけ（ほかのカードのボタンを数えない）
+    card_html = re.split(r'<div class="msg ', page.text.split(f'data-call="{a["call_id"]}"')[1])[0]
+    checks = {
+        f"状態が {args.expect_state}": a["state"] == args.expect_state,
+        "保存した引数と同じ（repo、番号、本文の全文）": (
+            a["repo"],
+            a["number"],
+            a["body"],
+            a["approver_role"],
+        )
+        == (
+            stored_args["repo"],
+            stored_args["number"],
+            stored_args.get("body"),
+            call.approver_role,
+        ),
+        "状態は Suspension の call と同じ向き": a["state"] == call.status
+        or (a["state"] == "expired" and call.status == "pending"),
+        f"拒否の回数が {args.expect_denied}": a["denied"] == args.expect_denied,
+        "画面（HTML）に引数の本文の先頭とロールが出る": page.status_code == 200
+        and stored_args["repo"] in page.text
+        and call.approver_role in page.text,
+        "ボタンは、このカードが pending のときだけ画面に出る": (BUTTONS in card_html) == pending,
+        "自分の oid が JSON に出ていない": oid not in channel_text,
+    }
+    if args.negatives:
+        post = f"/api/projects/{PROJECT}/approvals"
+        base = {"suspension_id": a["suspension_id"], "call_id": a["call_id"], "decision": "approve"}
+        for name, change in {
+            "知らない suspension": {"suspension_id": "susp-nope"},
+            "知らない call": {"call_id": "call_nope"},
+            "カードのメッセージの ID を suspension として押す": {"suspension_id": card["id"]},
+        }.items():
+            status = chat.request(
+                "POST", post, json=base | change | {"event_id": f"ap-{uuid.uuid4()}"}
+            ).status_code
+            checks[f"{name} は 404（何も送らない）"] = status == 404
+        status = chat.request(
+            "POST",
+            "/api/projects/no-such-project/approvals",
+            json=base | {"event_id": f"ap-{uuid.uuid4()}"},
+        ).status_code
+        checks["知らないプロジェクトは 404（何も送らない）"] = status == 404
+    report(checks)
+
+
+def cmd_chat_approve(env: Env, args: argparse.Namespace) -> None:
+    chat = Chat()
+    target = env.suspension(args.suspension_id) if args.suspension_id else env.latest_waiting()
+    if target is None:
+        sys.exit("その suspension がない")
+    call_id = args.call_id or target.calls[0].call_id
+    actor = signed_in_oid(env.credential)
+    event_id = args.event_id or f"ap-{uuid.uuid4()}"
+    before = env.snapshot(target.id)
+    say(
+        f"チャットアプリで {args.decision}（本人 {mask_actor(actor)}）: event_id={event_id} "
+        f"suspension={target.id} call={call_id}。期待={args.expect}"
+    )
+    env.show_suspension(target)
+    response = chat.request(
+        "POST",
+        f"/api/projects/{PROJECT}/approvals",
+        json={
+            "event_id": event_id,
+            "suspension_id": target.id,
+            "call_id": call_id,
+            "decision": args.decision,
+            "actor_id": "00000000-0000-0000-0000-00000000dead",  # 無視される
+            "source": "console",
+        },
+    )
+    say(f"  応答 {response.status_code} {response.text[:200]}")
+    if response.status_code != 200:
+        sys.exit("チャットアプリが 200 を返さなかった")
+    event = env.approval_event(target.id, call_id, args.decision).model_copy(
+        update={"event_id": event_id, "source": "chat"}
+    )
+    verify_outcome(
+        env, args.expect, event, target.id, call_id, before, args.settle_seconds, args.retry
+    )
+    after = env.suspension(target.id)
+    call = after.call(call_id) if after else None
+    assert call is not None
+    if args.expect.startswith("denied"):
+        denial = next(d for d in call.denials if d.event_id == event_id)
+        report(
+            {
+                "拒否に記録された actor は、本文の偽の値ではなくプリンシパルの本人": denial.actor_id
+                == actor
+            }
+        )
+    elif args.expect in ("executed", "rejected"):
+        report({"決めた人は、本文の偽の値ではなくプリンシパルの本人": call.decided_by == actor})
+
+
 # ---- logs / status / cleanup ----
 
 
@@ -568,7 +718,17 @@ def cmd_cleanup(env: Env, args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "command", choices=["request", "approve", "console", "logs", "status", "cleanup"]
+        "command",
+        choices=[
+            "request",
+            "approve",
+            "console",
+            "chat-card",
+            "chat-approve",
+            "logs",
+            "status",
+            "cleanup",
+        ],
     )
     parser.add_argument(
         "--text",
@@ -587,6 +747,10 @@ def main() -> None:
     parser.add_argument("--call-id", default="")
     parser.add_argument("--event-id", default="", help="approve: 既存の event_id を使う（再送）")
     parser.add_argument("--resend", action="store_true", help="approve: 別の MessageId で送る")
+    parser.add_argument("--expect-state", default="pending", help="chat-card: 期待する状態")
+    parser.add_argument("--expect-denied", type=int, default=0, help="chat-card: 拒否の回数")
+    parser.add_argument("--negatives", action="store_true", help="chat-card: 404 の確認も行う")
+    parser.add_argument("--retry", action="store_true", help="chat-approve: event_id は送信済み")
     parser.add_argument("--settle-seconds", type=int, default=180)
     parser.add_argument("--source", choices=["live", "analytics"], default="live")
     parser.add_argument("--tail", type=int, default=300, help="logs（live、最大300）: 末尾の行数")
@@ -601,6 +765,8 @@ def main() -> None:
             "request": cmd_request,
             "approve": cmd_approve,
             "console": cmd_console,
+            "chat-card": cmd_chat_card,
+            "chat-approve": cmd_chat_approve,
             "logs": cmd_logs,
             "status": cmd_status,
             "cleanup": cmd_cleanup,
