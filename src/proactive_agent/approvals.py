@@ -24,6 +24,8 @@ Role = str
 Decision = Literal["approve", "reject"]
 CallStatus = Literal["pending", "approved", "rejected"]
 SuspensionStatus = Literal["waiting", "resumed", "expired"]
+# 画面に出す call の状態。pending のまま期限を過ぎたものは expired として見せる
+CallState = Literal["pending", "approved", "rejected", "expired"]
 DenialReason = Literal["not_member", "missing_role"]
 
 DEFAULT_EXPIRY_HOURS = 72
@@ -183,6 +185,18 @@ class Suspension(BaseModel):
         calls = [updated if c.call_id == updated.call_id else c for c in self.calls]
         return self.model_copy(update={"calls": calls})
 
+    def state_of(self, call: GatedCall, now: datetime) -> CallState:
+        """call の状態。決まっていればその結果。pending のまま期限が過ぎていれば expired。
+
+        worker の関所は、期限切れを「承認のイベントを受けたとき」に初めて Suspension に書く。
+        画面はそれを待たず、時計で期限切れと見せる（関所の判断と同じ条件）。
+        """
+        if call.status != "pending":
+            return call.status
+        if self.status == "expired" or now >= self.expires_at:
+            return "expired"
+        return "pending"
+
 
 class SuspensionReader(Protocol):
     def get_suspension(self, project_id: str, suspension_id: str) -> Suspension | None: ...
@@ -205,6 +219,10 @@ _TOOL_TITLES = {
 }
 
 
+def tool_title(tool: str) -> str:
+    return _TOOL_TITLES.get(tool, tool)
+
+
 def card_for(suspension: Suspension, call: GatedCall) -> ApprovalCard:
     """カードは、worker が検証して保存した引数から描く。モデルが書いた要約は使わない。"""
     args = call.parsed_arguments()
@@ -223,7 +241,7 @@ def card_for(suspension: Suspension, call: GatedCall) -> ApprovalCard:
 def card_text(card: ApprovalCard, expires_at: datetime) -> str:
     """カードの本文。ボタンの出ない画面でも、何を承認するのかが全文で読める。"""
     lines = [
-        f"承認が必要です: {_TOOL_TITLES.get(card.tool, card.tool)}",
+        f"承認が必要です: {tool_title(card.tool)}",
         f"対象: {card.repo}#{card.number}",
         f"承認できるロール: {card.approver_role}",
         f"期限: {expires_at:%Y-%m-%d %H:%M} UTC",

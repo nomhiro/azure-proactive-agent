@@ -8,6 +8,9 @@
 - メンバーの書き込みは、`chat` に書いてから inbox に `member_message` を送る。メッセージ ID は
   呼び出し側が決める（`cm-<uuid>`）ので、同じ ID の再送は二重にならない。
   新しいスレッドの key も ID から決める。
+- 承認カードの承認と却下は、inbox に `approval_result` を送るだけにする（M5 の単位 B）。
+  `actor_id` はこの見出しの `oid` だけから決める。ロールはここでは見ない（確かめるのは worker）。
+  イベント ID は呼び出し側が決める（`ap-<uuid>`）ので、同じクリックの再送は同じ ID で届く。
 """
 
 from __future__ import annotations
@@ -29,14 +32,16 @@ from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError
 
+from proactive_agent.approvals import Decision, Suspension, SuspensionReader, mask_actor
 from proactive_agent.chat import (
     Author,
     ChatMessage,
     ChatThread,
     thread_id_for,
 )
+from proactive_agent.chat_app.cards import ApprovalView, approval_view
 from proactive_agent.events import InboxEvent
 
 log = logging.getLogger(__name__)
@@ -44,6 +49,7 @@ HERE = Path(__file__).parent
 MESSAGE_ID_PATTERN = re.compile(
     r"^cm-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
+EVENT_ID_PATTERN = re.compile(r"^ap-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 TEXT_MAX_CHARS = 4000
 THREADS_SHOWN = 15
 MESSAGES_SHOWN = 30
@@ -116,6 +122,15 @@ class PostMessage(BaseModel):
     thread_id: str | None = None  # 省くと新しいスレッド
 
 
+class DecideApproval(BaseModel):
+    """承認の口の本文。actor は受け取らない（書いてあっても無視する）。"""
+
+    event_id: str
+    suspension_id: str = Field(max_length=100)
+    call_id: str = Field(max_length=100)
+    decision: Decision
+
+
 @dataclass(frozen=True)
 class Posted:
     project_id: str
@@ -130,11 +145,13 @@ class ChatService:
     def __init__(
         self,
         chat: ChatStore,
+        suspensions: SuspensionReader,
         inbox: InboxSender,
         projects: Mapping[str, str],
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.chat = chat
+        self._suspensions = suspensions
         self._inbox = inbox
         self.projects = dict(projects)  # project_id -> tenant_id
         self._clock = clock
@@ -200,6 +217,84 @@ class ChatService:
             )
         )
 
+    def decide(
+        self,
+        member: Member,
+        project_id: str,
+        event_id: str,
+        suspension_id: str,
+        call_id: str,
+        decision: Decision,
+    ) -> InboxEvent:
+        """承認か却下を inbox に送る。ロールは見ない（関所は worker）。
+
+        Suspension と call がこのプロジェクトにあることだけ確かめる。決まったあとの call でも
+        送る（再送と二度押しを止めるのは worker。ここで止めると、送ったかどうかが見えなくなる）。
+        """
+        if project_id not in self.projects:
+            raise HTTPException(404, f"プロジェクト {project_id!r} はない")
+        if not EVENT_ID_PATTERN.fullmatch(event_id):
+            raise HTTPException(422, "event_id は ap-<uuid> の形にする")
+        suspension = self._suspension(project_id, suspension_id)
+        if suspension is None or suspension.call(call_id) is None:
+            raise HTTPException(404, "その承認待ちはない")
+        event = InboxEvent(
+            event_id=event_id,
+            tenant_id=suspension.tenant_id,
+            project_id=project_id,
+            kind="approval_result",
+            actor_id=member.id,
+            source=SOURCE,
+            received_at=self._clock(),
+            suspension_id=suspension_id,
+            call_id=call_id,
+            decision=decision,
+        )
+        try:
+            self._inbox.send(event)
+        except Exception:
+            log.exception("inbox に送れなかった project=%s event=%s", project_id, event_id)
+            raise HTTPException(
+                503, "inbox に送れなかった。同じ event_id でもう一度送れる"
+            ) from None
+        log.info(
+            "承認を送った: %s event=%s suspension=%s call=%s actor=%s",
+            decision,
+            event_id,
+            suspension_id,
+            call_id,
+            mask_actor(member.id),
+        )
+        return event
+
+    def _suspension(self, project_id: str, suspension_id: str) -> Suspension | None:
+        try:
+            return self._suspensions.get_suspension(project_id, suspension_id)
+        except ValidationError:
+            return None  # 同じパーティションにある、Suspension でない行（メッセージ、受領証）の ID
+
+    def approval_views(
+        self, member: Member, project_id: str, threads: list[tuple[ChatThread, list[ChatMessage]]]
+    ) -> dict[str, ApprovalView]:
+        """承認カードのメッセージごとの表示。メッセージ ID から引く。Suspension は 1 回だけ読む。"""
+        now = self._clock()
+        read: dict[str, Suspension | None] = {}
+        views: dict[str, ApprovalView] = {}
+        for _, messages in threads:
+            for m in messages:
+                if m.approval is None:
+                    continue
+                sid = m.approval.suspension_id
+                if sid not in read:
+                    try:
+                        read[sid] = self._suspension(project_id, sid)
+                    except Exception:
+                        # 読めなくても、チャットは見せる。カードは「状態を読めない」でボタンなし
+                        log.exception("Suspension を読めなかった project=%s id=%s", project_id, sid)
+                        read[sid] = None
+                views[m.id] = approval_view(m.approval, read[sid], member.id, now)
+        return views
+
     def channel(self, project_id: str) -> list[tuple[ChatThread, list[ChatMessage]]]:
         if project_id not in self.projects:
             raise HTTPException(404, f"プロジェクト {project_id!r} はない")
@@ -209,7 +304,9 @@ class ChatService:
         ]
 
 
-def _message_json(m: ChatMessage, member: Member) -> dict[str, object]:
+def _message_json(
+    m: ChatMessage, member: Member, approval: ApprovalView | None
+) -> dict[str, object]:
     # 他のメンバーのオブジェクト ID は返さない。自分の書き込みかどうかだけ返す。
     return {
         "id": m.id,
@@ -218,6 +315,7 @@ def _message_json(m: ChatMessage, member: Member) -> dict[str, object]:
         "mine": m.author.kind == "member" and m.author.id == member.id,
         "text": m.text,
         "created_at": m.created_at.isoformat(),
+        "approval": approval.model_dump(mode="json") if approval else None,
     }
 
 
@@ -266,12 +364,14 @@ def create_app(service: ChatService) -> FastAPI:
     @app.get("/p/{project_id}")
     def channel_page(request: Request, project_id: str):
         member = member_of(request)
+        threads = service.channel(project_id)
         return templates.TemplateResponse(
             request,
             "channel.html",
             {
                 "project": project_id,
-                "threads": service.channel(project_id),
+                "threads": threads,
+                "approvals": service.approval_views(member, project_id, threads),
                 "me": member,
                 "new_id": lambda: f"cm-{uuid.uuid4()}",
             },
@@ -309,15 +409,17 @@ def create_app(service: ChatService) -> FastAPI:
     @app.get("/api/projects/{project_id}/channel")
     def api_channel(request: Request, project_id: str):
         member = member_of(request)
+        threads = service.channel(project_id)
+        approvals = service.approval_views(member, project_id, threads)
         return [
             {
                 "id": thread.id,
                 "key": thread.key,
                 "title": thread.title,
                 "last_message_at": thread.last_message_at.isoformat(),
-                "messages": [_message_json(m, member) for m in messages],
+                "messages": [_message_json(m, member, approvals.get(m.id)) for m in messages],
             }
-            for thread, messages in service.channel(project_id)
+            for thread, messages in threads
         ]
 
     @app.post("/api/projects/{project_id}/messages")
@@ -329,6 +431,23 @@ def create_app(service: ChatService) -> FastAPI:
             "thread_id": posted.thread_id,
             "message_id": posted.message_id,
             "created": posted.created,
+        }
+
+    @app.post("/api/projects/{project_id}/approvals")
+    def api_decide(request: Request, project_id: str, body: DecideApproval):
+        event = service.decide(
+            member_of(request),
+            project_id,
+            body.event_id,
+            body.suspension_id,
+            body.call_id,
+            body.decision,
+        )
+        return {
+            "event_id": event.event_id,
+            "suspension_id": event.suspension_id,
+            "call_id": event.call_id,
+            "decision": event.decision,
         }
 
     return app

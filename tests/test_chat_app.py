@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from fakes import NOW
-from fakes_outbox import FakeChat
+from fakes_outbox import FakeChat, FakeOutbox
 from proactive_agent.chat import AGENT_AUTHOR, thread_id_for
 from proactive_agent.chat_app.app import ChatService, create_app, member_from_headers
 from proactive_agent.chat_app.server import known_projects
@@ -45,9 +45,14 @@ class FakeInbox:
 class World:
     def __init__(self) -> None:
         self.chat = FakeChat()
+        self.outbox = FakeOutbox()
         self.inbox = FakeInbox()
         self.service = ChatService(
-            self.chat, self.inbox, {PROJECT: "contoso", "verify-m4": "contoso"}, lambda: NOW
+            self.chat,
+            self.outbox,
+            self.inbox,
+            {PROJECT: "contoso", "verify-m4": "contoso"},
+            lambda: NOW,
         )
         self.client = TestClient(create_app(self.service), base_url="https://chat.example.test")
 

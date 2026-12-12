@@ -1,12 +1,43 @@
 {% extends "base.html" %}
 {% block title %}{{ project }} - チャット{% endblock %}
 {% block body %}
-{% macro message(m, mine) %}
+{% set state_labels = {"pending": "承認待ち", "approved": "承認済み（実行した）", "rejected": "却下済み（実行していない）", "expired": "期限切れ（実行していない）", "unknown": "状態を読めない"} %}
+{# chat.js の cardEl と同じ作り。更新は .state、.notes、.actions だけを作り直す #}
+{% macro card(a) %}
+<div class="title">{{ a.title }}</div>
+<div class="target">対象: {{ a.repo }}#{{ a.number }}</div>
+<div class="role">承認できるロール: {{ a.approver_role }}</div>
+{% if a.body is not none %}<div class="label">本文:</div><div class="text body">{{ a.body }}</div>{% endif %}
+{% if a.assignees is not none %}<div class="text assignees">担当者: {{ a.assignees | join(", ") }}</div>{% endif %}
+<div class="state {{ a.state }}">{{ state_labels[a.state] }}{% if a.expires_at and a.state == "pending" %}（期限 <time datetime="{{ a.expires_at.isoformat() }}">{{ a.expires_at.strftime("%Y-%m-%d %H:%M") }} UTC</time>）{% endif %}</div>
+<div class="notes">
+  {% if a.denied %}<div>ロールのない人の押下が {{ a.denied }} 回あった（拒否済み。実行していない）</div>{% endif %}
+  {% if a.my_denial == "missing_role" %}<div>あなたの押下は拒否された。あなたには {{ a.approver_role }} のロールがない</div>{% endif %}
+  {% if a.my_denial == "not_member" %}<div>あなたの押下は拒否された。このプロジェクトのメンバーとして登録されていない</div>{% endif %}
+</div>
+<div class="actions">
+  {% if a.state == "pending" %}
+  <button type="button" class="approve" data-decision="approve">承認する</button>
+  <button type="button" class="reject" data-decision="reject">却下する</button>
+  {% endif %}
+  <span class="result" role="status"></span>
+</div>
+{% endmacro %}
+
+{% macro message(m, mine, a) %}
+{% if a %}
+<div class="msg agent approval" data-id="{{ m.id }}" data-suspension="{{ a.suspension_id }}" data-call="{{ a.call_id }}" data-sig="{{ a.signature }}">
+  <div class="meta"><span class="who">エージェント（承認カード）</span>
+    <time datetime="{{ m.created_at.isoformat() }}">{{ m.created_at.strftime("%Y-%m-%d %H:%M") }} UTC</time></div>
+  {{ card(a) }}
+</div>
+{% else %}
 <div class="msg {{ m.author.kind }}{% if mine %} mine{% endif %}" data-id="{{ m.id }}">
   <div class="meta"><span class="who">{{ "エージェント" if m.author.kind == "agent" else m.author.name }}</span>
     <time datetime="{{ m.created_at.isoformat() }}">{{ m.created_at.strftime("%Y-%m-%d %H:%M") }} UTC</time></div>
   <div class="text">{{ m.text }}</div>
 </div>
+{% endif %}
 {% endmacro %}
 
 <p><a href="/">プロジェクト</a> / <strong>{{ project }}</strong></p>
@@ -25,7 +56,7 @@
   <section class="thread" id="t-{{ thread.id }}" data-thread="{{ thread.id }}">
     <h2>{{ thread.title }} <code>{{ thread.key }}</code></h2>
     <div class="messages">
-      {% for m in messages %}{{ message(m, m.author.kind == "member" and m.author.id == me.id) }}{% endfor %}
+      {% for m in messages %}{{ message(m, m.author.kind == "member" and m.author.id == me.id, approvals.get(m.id)) }}{% endfor %}
     </div>
     <form method="post" action="/p/{{ project }}/threads/{{ thread.id }}/reply" class="reply">
       <input type="hidden" name="message_id" value="{{ new_id() }}">

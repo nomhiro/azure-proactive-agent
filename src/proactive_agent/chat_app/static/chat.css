@@ -18,4 +18,15 @@ h1 { font-size: 1.3rem; } h2 { font-size: 1.05rem; margin: 0 0 .5rem; } code { f
 .text { white-space: pre-wrap; overflow-wrap: anywhere; }
 textarea { width: 100%; box-sizing: border-box; font: inherit; padding: .4rem; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: .3rem; }
 form { margin-top: .6rem; } button { margin-top: .3rem; cursor: pointer; font: inherit; padding: .3rem .9rem; }
+.msg.approval { max-width: 100%; border-left-color: #f9ab00; }
+.approval .title { font-weight: 600; } .approval .label { font-size: .8rem; color: var(--muted); margin-top: .3rem; }
+.approval .body { border: 1px solid var(--line); border-radius: .3rem; padding: .3rem .5rem; background: var(--bg); }
+.approval .state { margin-top: .4rem; font-weight: 600; }
+.approval .state.approved { color: #188038; } .approval .state.rejected, .approval .state.expired { color: #b3261e; }
+.approval .state.unknown { color: var(--muted); }
+.approval .notes { font-size: .85rem; color: var(--muted); }
+.approval .actions { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+.approval button.approve { background: #188038; color: #fff; border: 0; border-radius: .3rem; }
+.approval button.reject { background: transparent; color: var(--fg); border: 1px solid var(--line); border-radius: .3rem; }
+.approval button:disabled { opacity: .5; cursor: default; }
 .projects { padding-left: 1.2rem; line-height: 2; }

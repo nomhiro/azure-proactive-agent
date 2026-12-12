@@ -35,8 +35,10 @@ def main() -> None:
     settings = ChatSettings.from_env()
     credential = DefaultAzureCredential()  # Container Apps では AZURE_CLIENT_ID の Managed Identity
     projects = known_projects()
+    containers = Containers(settings.cosmos, credential)
     service = ChatService(
-        Containers(settings.cosmos, credential).chat,
+        containers.chat,
+        containers.outbox,  # 承認待ち（Suspension）を読む。書かない
         ServiceBusInboxSender(ServiceBusClient(settings.servicebus_fqdn, credential)),
         projects,
     )
