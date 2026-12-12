@@ -485,52 +485,56 @@ def cmd_console(env: Env, args: argparse.Namespace) -> None:
 # ---- logs / status / cleanup ----
 
 
-def cmd_logs(env: Env, args: argparse.Namespace) -> None:
-    az = shutil.which("az") or "az"
-    workspace = subprocess.run(
-        [
-            az,
-            "monitor",
-            "log-analytics",
-            "workspace",
-            "show",
-            "-g",
-            os.environ["AZURE_RESOURCE_GROUP"],
-        ]
-        + [
-            "-n",
-            os.environ["AZURE_LOG_ANALYTICS_WORKSPACE_NAME"],
-            "--query",
-            "customerId",
-            "-o",
-            "tsv",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-        env={**os.environ, "PYTHONUTF8": "1"},
-        encoding="utf-8",
-    ).stdout.strip()
-    app = os.environ["AZURE_WORKER_APP_NAME"]
-    query = (
-        f"ContainerAppConsoleLogs | where ContainerAppName startswith '{app}' "
-        f"| where TimeGenerated > ago({args.minutes}m) "
-        "| project TimeGenerated, Log | order by TimeGenerated asc"
-    )
+def _az(*args: str) -> str:
+    """az の出力を文字列にする。Windows の az は UTF-8 でなく、ロケールの文字コードで出す。"""
     out = subprocess.run(
-        [az, "monitor", "log-analytics", "query", "-w", workspace, "--analytics-query", query]
-        + ["-o", "json"],
-        capture_output=True,
-        text=True,
-        check=True,
-        env={**os.environ, "PYTHONUTF8": "1"},
-        encoding="utf-8",
+        [shutil.which("az") or "az", *args], capture_output=True, check=True
     ).stdout
-    rows = json.loads(out)
-    keep = [r for r in rows if not args.grep or args.grep in r["Log"]]
-    for r in keep:
-        print(f"{r['TimeGenerated']} {r['Log']}")
-    say(f"{len(keep)} 行（全 {len(rows)} 行から。条件 {args.grep!r}）")
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        return out.decode("cp932", errors="replace")
+
+
+def cmd_logs(env: Env, args: argparse.Namespace) -> None:
+    """worker のログ。live は動いている replica から直接読む（すぐ読めるが、0 台に戻ると消える）。
+    analytics は Log Analytics から読む（残るが、取り込みに数分かかる）。"""
+    app = os.environ["AZURE_WORKER_APP_NAME"]
+    group = os.environ["AZURE_RESOURCE_GROUP"]
+    if args.source == "live":
+        text = _az(
+            "containerapp", "logs", "show", "-g", group, "-n", app,
+            "--type", "console", "--tail", str(args.tail), "--format", "text",
+        )  # fmt: skip
+        lines = text.replace("\r", "").split("\n")
+    else:
+        name = os.environ["AZURE_LOG_ANALYTICS_WORKSPACE_NAME"]
+        workspace = _az(
+            "monitor", "log-analytics", "workspace", "show", "-g", group, "-n", name,
+            "--query", "customerId", "-o", "tsv",
+        ).strip()  # fmt: skip
+        query = (
+            f"ContainerAppConsoleLogs | where ContainerAppName startswith '{app}' "
+            f"| where TimeGenerated > ago({args.minutes}m) "
+            "| project TimeGenerated, Log | order by TimeGenerated asc"
+        )
+        found = json.loads(
+            _az(
+                "monitor",
+                "log-analytics",
+                "query",
+                "-w",
+                workspace,
+                "--analytics-query",
+                query,
+                "-o",
+                "json",
+            )
+        )
+        lines = [f"{r['TimeGenerated']} {r['Log']}" for r in found]
+    keep = [line for line in lines if line and (not args.grep or args.grep in line)]
+    print("\n".join(keep))
+    say(f"{len(keep)} 行（全 {len(lines)} 行から。条件 {args.grep!r}、source={args.source}）")
 
 
 def cmd_status(env: Env, args: argparse.Namespace) -> None:
@@ -584,7 +588,9 @@ def main() -> None:
     parser.add_argument("--event-id", default="", help="approve: 既存の event_id を使う（再送）")
     parser.add_argument("--resend", action="store_true", help="approve: 別の MessageId で送る")
     parser.add_argument("--settle-seconds", type=int, default=180)
-    parser.add_argument("--minutes", type=int, default=60, help="logs: 何分前から")
+    parser.add_argument("--source", choices=["live", "analytics"], default="live")
+    parser.add_argument("--tail", type=int, default=300, help="logs（live、最大300）: 末尾の行数")
+    parser.add_argument("--minutes", type=int, default=60, help="logs（analytics）: 何分前から")
     parser.add_argument("--grep", default="", help="logs: この文字列を含む行だけ")
     parser.add_argument("--hours", type=float, default=3)
     args = parser.parse_args()

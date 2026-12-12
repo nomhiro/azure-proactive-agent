@@ -16,6 +16,8 @@ v0.7 での変更（2026-12-12）: M4 の通知と承認の経路を、Teams ボ
 
 v0.8 での変更（2026-12-12）: M4 の単位 b として、メンバーが使うチャットアプリを作った（17章）。Container Apps 組み込みの認証（Entra ID、クライアントシークレットなし）でサインインし、書き込みは inbox の `member_message` になる。本番の画面はこのチャットアプリで、Teams は `ChannelAdapter` の裏に後から足す（11章）。
 
+v0.9 での変更（2026-12-12）: M5 の単位 A として、承認の流れ（deferred tool call）を作った（18章）。承認の関所は worker だけに置き、承認できる人はロール（Cosmos DB の `members`）と `config/approvals.yaml` で決める。4.7、6章、8章、12.4 を、作ったものに合わせて直した。
+
 ## 1. 目的
 
 エンタープライズの業務で使うプロアクティブなエージェントを、Azure 上に構築するリファレンス実装を作り、GitHub で公開する。あわせて、ユースケースを1つ決めてブログの事例にする。
@@ -340,10 +342,10 @@ D2 で hosted agent を選んだので、会話の記録は Foundry の **conver
 |---|---|---|
 | 資格情報をエージェントに渡さない | 副作用のあるツールは hosted agent の中では実行しない。関数呼び出しとして worker に返させ、worker が自分の Managed Identity で実行する（4.9）。外部 SaaS の秘密情報は Key Vault に置く。書き込みに使う秘密情報は worker だけが読み、読み取り専用のものだけを hosted agent に読ませる（GitHub の例は12.4）。どちらもモデルの文脈には一切入れない | 設計 |
 | エージェントの ID | Foundry ではエージェントごとに Entra Agent ID（blueprint から作る特別なサービスプリンシパル）が作られる。ユーザーのトークンがあれば代理（OBO）で、バックグラウンドでは自分の ID で呼ぶ。モデル推論と session ストレージ以外へのアクセスは、RBAC で手動で付与する | 済 |
-| ツールごとの可否 | ツールに `allow` / `deny` / `require_approval` のポリシーを持たせる。読み取りと下書きは `allow`、送信、支払い、削除、外部への書き込みは `require_approval` にする | 設計 |
-| 承認の流れ | deferred tool call として扱う。hosted agent が承認の要るツールを呼ぶと、その関数呼び出しが worker に返る。worker はそれを実行せずに PendingToolCall として保存し、承認要求を outbox に書いて run を終える。承認カードの結果は inbox のイベントとして戻る。worker はそこでツールを実行し、結果を `function_call_output` として同じ conversation に渡して会話を再開する。待っている間 worker は他のイベントを処理できる | 抜粋 |
-| 承認者 | 承認できる人はロールで決める。どの操作をどのロールが承認するかは `charter.md` に書き、PendingToolCall に `approver_role` として持たせる。Teams ボットは承認カードを押した人の ID を受け取り、そのロールを持つ人の操作だけを inbox に入れる。運用コンソールからの承認も同じ確認を通す。コンソールは Entra ID でサインインさせ、サインインした人のロールを `charter.md` で引く。ロールの確認は inbox に書く手前の共通の処理に置き、Teams とコンソールで別々に実装しない | 設計 |
-| 承認の期限切れ | 承認要求と同時にフォローアップのタイマーを設定する。期限が来たら、催促するか取り下げるかをエージェントが判断する | 設計 |
+| ツールごとの可否 | ツールに `allow` / `require_approval` のポリシーを持たせる（M5 は `deny` を作っていない。持たないツールは、そもそも定義しない）。読み取りと下書きは `allow`、送信、支払い、削除、外部への書き込みは `require_approval` にする。M5 で `github_comment` と `github_set_assignees` が `require_approval`。**引数は承認待ちを作る前に検証し、通らなければ承認カードを出さず、エラーをモデルに返す** | 済（18.4） |
+| 承認の流れ | deferred tool call として扱う。hosted agent が承認の要るツールを呼ぶと、その関数呼び出しが worker に返る。worker はそれを実行せずに、`Suspension`（中断した応答の ID、同じターンで実行済みの出力、承認待ちの呼び出し）として保存し、承認カードを outbox に書いて run を終える。保存と投稿と受領証は、同じパーティションの 1 回のトランザクショナルバッチで書く（承認待ちは `outbox` コンテナーの `type="suspension"`）。承認の結果は inbox の `approval_result` として戻る。worker は関所で確かめたうえでツールを実行し、承認待ちの呼び出しがすべて決まったら、**中断した応答から `previous_response_id` で分岐して**再開する（`conversation` は付けない。両方を渡すと 400、進んだ conversation に同じ出力を重ねると `failed` になる。18.4）。待っている間 worker は他のイベントを処理できる | 済（18.4） |
+| 承認者 | 承認できる人はロールで決める。**変更（M5）: `charter.md` ではなく、`members`（Cosmos DB。プロジェクトごとの Entra オブジェクト ID とロール。管理者が `scripts/members.py` で登録）と、`config/approvals.yaml`（どのツールをどのロールが承認するか。プロジェクトごとの上書きもできる。公開してよい設定）で決める。** `charter.md` の「承認」の節は説明で、判断には使わない。**承認の関所は worker だけに置く（実行する側が確認する）。** 送る側（運用コンソール、将来のチャットアプリや Teams）はロールを確認せず、サインインした人の ID を `actor_id` にして `approval_result` を inbox に入れるだけ。worker は、`actor_id` が `members` にいなければ `not_member`、承認者のロールを持たなければ `missing_role` として拒否し、エージェントは呼ばない（呼び出しは `pending` のまま、拒否は記録され、スレッドに知らせる）。すでに決まった呼び出しへの承認は何も実行せず無視する。**既知の限界（信頼の境界）: worker は `actor_id` が本物の押した人であることを確かめない。送る側がそれを保証する前提で、inbox に書ける人（Service Bus の送信権限を持つ人やアプリ）は `actor_id` を偽れる。M5 の送る側は、運用コンソール（サインインしている人の az トークンの oid）だけ。チャットアプリや Teams ボットを承認の入口にするときは、Entra のトークンを検証した ID だけを送る必要がある** | 済（18.4。限界は 18.6） |
+| 承認の期限切れ | 承認待ちには期限（既定 72 時間。`config/approvals.yaml` の `expiry_hours`）がある。期限を過ぎたあとの承認は拒否し、Suspension を `expired` にしてスレッドに知らせる。**期限が来たら催促するか取り下げるかをエージェントに判断させるフォローアップのタイマーは、M5 では作っていない（18.6）** | 一部（期限の判定だけ。18.4 は単体テスト） |
 | プロンプトインジェクション | 外部から来た内容は run の中で検査する。Azure AI Content Safety の Prompt Shields を候補とする | 未 |
 
 承認待ちのために長く待ち続けるプロセスを作らないことが、この設計の要点である。run を終わらせて状態を保存すれば、Durable Functions のような待機の仕組みが要らなくなる。待機を Durable Functions で実装する場合は、外部イベントに必ずタイマーを並べること、イベントが少なくとも1回は届く前提で重複を除くことが必要になる（[出典](https://learn.microsoft.com/azure/durable-task/common/durable-task-human-interaction)、済）。
@@ -403,7 +405,7 @@ D2 の決定により、エージェント本体は Foundry の hosted agent に
 
 1. worker が inbox からイベントの束を受け取り、memory と保留イベントを読む。
 2. worker が hosted agent を呼ぶ。続きの run なら conversation ID を渡す。入力には、イベントの束と memory の要約を入れる。worker 側のツールの定義は agent の version に固定してあるので、入力には入れない。ツールの集合を変えるときは、新しい version をデプロイする。
-3. hosted agent が worker 側のツールを呼ぶと、組のない `function_call` が返る。worker は権限ポリシーを見て、`allow` なら実行して結果を返し、`require_approval` なら保存して run を終える。
+3. hosted agent が worker 側のツールを呼ぶと、組のない `function_call` が返る。worker は権限ポリシーを見て、`allow` なら実行して結果を返し、`require_approval` なら Suspension として保存して run を終える（4.7、18章）。
 4. hosted agent が最終の応答を返したら、worker は session を止めてアイドル中の課金を切る。
 
 #### 注意点
@@ -526,14 +528,25 @@ class Timer:                 # M3 で作った形は 16.2。ここは当初の�
     note: str                # 起きたときにエージェントへ渡す説明
     status: Literal["pending", "fired", "cancelled"]
 
-class PendingToolCall:
-    call_id: str
-    session_id: str
-    tool: str
-    arguments: dict
-    reason: str              # エージェントが承認を求める理由
-    approver_role: str       # 承認できるロール。charter.md のロール表で引く
+class Suspension:            # 承認待ち。outbox コンテナーの type = "suspension"（M5。18.2）
+    id: str                  # "susp-<run_id>"
+    project_id: str
+    run_id: str
+    response_id: str         # 中断した応答。承認が出そろったら、ここから分岐して再開する
+    ready_outputs: list      # 同じターンで実行済みの呼び出しの出力
+    calls: list[GatedCall]
+    status: Literal["waiting", "resumed", "expired"]
     expires_at: datetime
+
+class GatedCall:             # Suspension の中の、承認待ちの1件
+    call_id: str             # モデルが振った ID。模擬の GitHub の冪等キーにもなる
+    tool: str
+    arguments: str           # JSON。承認カードもコンソールの一覧も、これだけから作る
+    approver_role: str       # config/approvals.yaml で引く（charter.md ではない）
+    thread_key: str          # 結果を知らせるスレッド
+    status: Literal["pending", "approved", "rejected"]
+    decided_by: str | None
+    denials: list            # 拒否の記録（not_member、missing_role）。拒否しても pending のまま
 
 class OutboxMessage:
     message_id: str          # 冪等キー（run_id + 連番）
@@ -550,6 +563,8 @@ class OutboxMessage:
 M2 で作った型は、上のスケッチから次の点が違う（15.2）。`GatewayEvent` は CloudEvents 1.0 の必須項目 `specversion` を持つ。`TriageDecision` は `id`、`tenant_id`、`status`（`decided`、`delivered`）、`sequence_number`、`confidence`、`event_type`、`subject`、`received_at`、`decided_at` を持ち、`probabilities` はモデルが返した値そのままの辞書（`wake`、`record`、`ignore` の確率）である。`Assignment` は GitHub の repo 単位の `repos` を持つ（M2 は管理者が登録した有効なものだけ）。`TriageRule` の `match` は、`type` のパターンと、`data` のドット区切りパスへの条件（`equals`、`one_of`、`contains`、`endswith`、`same_as`、`exists`）で、`action` に `triage`（モデルに回す）がある。
 
 M4 で作った `OutboxMessage` は、上のスケッチと違う（17.2）。`message_id` は `id` で、`<run_id>-<連番 2 桁>`。`channel` は `chat` だけ。`thread_id`、`mentions`、`kind`、`body`、`not_before` は持たず、代わりに `thread_key`（エージェントが付ける話題の名前）と `text`、`run_id`、`seq`、`created_at`、`attempts`、`sent_at`、`last_error` を持つ。同じコンテナーに、run が受け取ったイベントごとの処理済みの印として `RunReceipt` を置く。勤務時間外の送信の遅延（`not_before`）は M4 に入れていない。
+
+M5 で作った承認待ちは、上のスケッチの `PendingToolCall` が `Suspension` と `GatedCall` に分かれた（18.2、18.5）。`PendingToolCall.session_id` と `reason` は持たない（応答の鎖で持つ、理由は承認カードに出る引数で足りる）。`InboxEvent` は `approval_result` のとき `actor_id`、`suspension_id`、`call_id`、`decision` が必須。
 
 M3 で作った `Timer` は、上のスケッチの `due_at` と `status: pending / fired` を持たない。起きる回ごとに乱数の `arm_token` を振り、`armed_*`（いま予約している回）、`fired_*`（最後に受けた回）、`completed_token`（run が終わった回）で回を管理する（16.2）。`InboxEvent` は `timer_id`、`arm_token`、`due_at` を持つ（`kind` が `timer` のときだけ）。followup が再開する `session_id` は持たない（followup は新しい run を始める）。
 
@@ -573,7 +588,7 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 | M2（済。15章） | Event Gateway、Triage、運用コンソール（イベント送信とタイムライン） | 運用コンソールから GitHub の webhook と同じ形の CloudEvent を送ると、ルールで決まるものは決まり、決まらないものはモデルが判断する。GitHub の署名検証が通る。同じイベントを2回送っても1回しか処理されない。判断ログに全件が残る |
 | M3（済。16章） | Timers（Follow-up、Schedule） | 毎朝の brief が届き、保留イベントがまとめて報告される。フォローアップが期限どおりに起きる |
 | M4（済。17章。ユーザーの決定 2026-12-12 で、Teams ボットから専用のチャットアプリに変えた。9章 D5） | Outbox、Dispatcher、チャットの保存先（`chat`）、メンバーが使うチャットアプリ。単位 a と単位 b | (1) プロジェクトのチャットのチャネルに、エージェントの通知が届く。(2) 同じ話題の続報は、同じスレッドに返る（エージェントが同じ `thread_key` を選ぶかはモデルしだい。17.4）。(3) メンバーがスレッドに書くと、エージェントが同じスレッドに返事する。(4) 配信が一時的に失敗しても（429 相当を N 回注入）、配信の途中で dispatcher が落ちても（配信の直後、`sent` を書く前）、再試行で 1 回だけ届く。429 は外から来ないので、障害を注入して確かめる。受領証により、再配信されたバッチでも同じ通知を 2 回出さないことも、この条件の一部として単体テストで確かめた |
-| M5 | 承認の流れ（deferred tool call） | 承認者のロールを持つ人が承認カードを押すと、保留していた操作が1回だけ実行される。ロールのない人が押しても実行されない。運用コンソールからの承認も同じ |
+| M5（済。18章。単位 A。ロールの出どころは `members` と `config/approvals.yaml`、実行は模擬の GitHub） | 承認の流れ（deferred tool call） | 承認者のロールを持つ人が承認すると、保留していた操作が1回だけ実行される。ロールのない人が押しても実行されない。運用コンソールからの承認も同じ。**M5 では、実行先は模擬の GitHub（Cosmos DB の `github_sim`）で、承認の入口は運用コンソールだけ（チャットアプリのボタンは作っていない）。本物の GitHub への書き込みは M7** |
 | M6 | ルールの更新（提案、影の評価、版と切り戻し） | 判断ログを再生して、新しいルールで判断が変わるイベントの一覧が出る。前の版に戻すと判断も戻る |
 | M7 | ユースケース（開発プロジェクトの進行管理）の実装とブログ | デモ用リポジトリで12.1のシナリオがすべて動く。12.7の評価で、Triage とエージェントそれぞれの適合率と再現率を出す |
 
@@ -587,7 +602,7 @@ pstack の原則のうち、この設計に特に効くものを書いておく�
 | D2 | エージェントの実行方式 | Foundry の hosted agent を worker から呼ぶ | 頭脳は hosted agent、手足は worker に分ける（4.9） |
 | D3 | モデルとリージョン | Japan East、Global Standard | Japan East の Global Standard では gpt-6.2-sol と gpt-6.2-astra が使える（[出典](https://learn.microsoft.com/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure-region-availability)、抜粋）。Global Standard では推論が Japan East 以外のリージョンで処理されることがある。データの所在に要件がある顧客向けには Data Zone Standard に切り替えられるよう、デプロイの種類は Bicep のパラメーターにする |
 | D4 | Timers の実装 | 自前の Timer ストアと、Service Bus の scheduled message（起こす時計） | 理由は 4.4。**注記（2026-12-11、ユーザーの決定）: 当初の決定は「自前の Timer ストアと、1分ごとにストアを見る Scheduler」だったが、Service Bus の scheduled message に変えた。理由は、待機中の料金がかからないこと（Scheduler は毎分コンテナーを起こす）、期限からの遅れが秒単位になること、動かすプロセスが1つ減ること。ストアは正本のまま残し、scheduled message は起こすだけにする。代わりに、arm が失われたとき（キューの作り直しなど）にその回が起きない弱点があり、`timers sync`（冪等）で arm し直す（16.5）** |
-| D5 | 通知と承認の経路 | 専用のチャットアプリ（Cosmos DB の `chat` を読み書きする Web 画面。Entra ID でサインイン）。Teams ボットは `ChannelAdapter` の裏に足せる形で残す。**注記（2026-12-12、ユーザーの決定）: 当初の決定は「Teams ボット（M365 Agents SDK）」で、補足は「アプリを事前にインストールする管理者の作業が要る」だった。Azure のテナント（既定のディレクトリ）に Microsoft 365 のライセンスがなく Teams を使えないため、配信先を専用のチャットアプリにした。Dispatcher は `ChannelAdapter` を通して配信するので、Teams のアダプターは、チャット以外のチャネルとして後から足せる** | Teams のアダプターは、配信の直後に落ちる窓の中では at-least-once になる（4.8）。承認の経路（M5）は、チャットアプリでどう出すかをそのとき決める |
+| D5 | 通知と承認の経路 | 専用のチャットアプリ（Cosmos DB の `chat` を読み書きする Web 画面。Entra ID でサインイン）。Teams ボットは `ChannelAdapter` の裏に足せる形で残す。**注記（2026-12-12、ユーザーの決定）: 当初の決定は「Teams ボット（M365 Agents SDK）」で、補足は「アプリを事前にインストールする管理者の作業が要る」だった。Azure のテナント（既定のディレクトリ）に Microsoft 365 のライセンスがなく Teams を使えないため、配信先を専用のチャットアプリにした。Dispatcher は `ChannelAdapter` を通して配信するので、Teams のアダプターは、チャット以外のチャネルとして後から足せる** | Teams のアダプターは、配信の直後に落ちる窓の中では at-least-once になる（4.8）。承認の経路（M5）は、チャットアプリでどう出すかをそのとき決める。**M5 では、承認の入口を運用コンソールだけにした（チャットアプリはカードの文面を表示するだけで、ボタンはない。18.5 の（l））** |
 | D6 | 下流 API を呼ぶ ID | 読み取りは hosted agent の Entra Agent ID、それ以外は worker の Managed Identity | D2 の決定に合わせて決めた（4.9） |
 | D7 | 実行基盤のホスティング | Container Apps | KEDA の azure-servicebus スケーラーでスケールし、認証に Managed Identity を使う |
 | D8 | Event Gateway の前段 | API Management + Ingest Function | 社内向けの Entra 認証と送り元ごとの流量制限は API Management、SaaS ごとの署名検証と正規化は Function で行う。**注記（2026-12-11、ユーザーの決定）: M2 では API Management を後回しにし、Ingest は Azure Functions ではなく Container Apps（worker と同じイメージと環境）で動かして GitHub の webhook を直接受ける。API Management を前に置くのは、社内システムをつなぐとき** |
@@ -727,6 +742,8 @@ GitHub への権限は、GitHub App を2つに分けて、読み取りと書き�
 | PR や Issue へのコメント、ラベルの変更 | worker | リーダーの承認 |
 | チームの外（関係者のチャネルやメール）への遅延の連絡 | worker | プロジェクトマネージャーの承認 |
 
+**M5 では、書き込みのツール（`github_comment`、`github_set_assignees`）は、本物の GitHub ではなく Cosmos DB の模擬の GitHub（`github_sim`。`call_id` を ID にした「なければ作る」）に書く。本物の GitHub への書き込みは M7。** 模擬の側は、承認を実行したあとで落ちて承認のイベントが再配信されても、記録は 1 件のまま（18.4）。**本物の GitHub の書き込みには冪等キーがないので（GitHub のドキュメントでの確認は M7。未確認）、実行したあと、結果を commit する前に落ちる窓の中では at-least-once になる。この窓をどう扱うか（たとえば実行の前に `call_id` つきの印を残す）は M7 で決める。** M5 で作った書き込みは担当者の設定とコメントの 2 つで、レビュアーの付け替えとラベルの変更は作っていない。
+
 ### 12.5 プロジェクトの charter.md の例
 
 ```markdown
@@ -754,6 +771,8 @@ GitHub への権限は、GitHub App を2つに分けて、読み取りと書き�
 - 担当の割り当て、レビュアーの付け替え、GitHub へのコメント: リーダー
 - チームの外への連絡: プロジェクトマネージャー
 ```
+
+**注記（M5）: 承認できる人は、この表ではなく `members`（Cosmos DB）と `config/approvals.yaml` で決める（18.5 の（a））。「承認」の節は人への説明で、worker は読まない。**
 
 GitHub のアカウントと Teams のユーザーの対応はこの表で持つ。エージェントは GitHub のイベントに出てくる人を、この表で Teams のメンションに変える。
 
@@ -1488,6 +1507,149 @@ Ingest と Triage を通る経路（`checkout-demo` に「main の CI が失敗�
 | 組み込みの認証で `Authorization: Bearer <トークン>` を検証する | [Troubleshoot MCP servers on Azure Container Apps（Authentication）](https://learn.microsoft.com/azure/container-apps/mcp-troubleshooting#authentication) | 合った（v2 のトークンが通る） |
 | `authConfigs` の設定（`globalValidation`、`identityProviders.azureActiveDirectory`、`allowedAudiences`） | [Microsoft.App containerApps/authConfigs](https://learn.microsoft.com/azure/templates/microsoft.app/containerapps/authconfigs) | Bicep で通った |
 | Graph の Bicep 拡張は、個人の Microsoft アカウントでは、サービスプリンシパルのデプロイが「Not supported」。アプリケーションのパスワード（シークレット）も Bicep では作れない | [Microsoft.Graph servicePrincipals](https://learn.microsoft.com/graph/templates/bicep/reference/serviceprincipals?view=graph-bicep-1.0#permissions)、[Microsoft.Graph applications](https://learn.microsoft.com/graph/templates/bicep/reference/applications?view=graph-bicep-1.0#permissions)、[制限](https://learn.microsoft.com/graph/templates/bicep/limitations) | 個人アカウントのゲストなので script にした |
+
+## 18. M5 の実装
+
+M5 では、承認が要るツールの呼び出しを承認待ちにして、承認が出たら 1 回だけ実行し、エージェントを同じ応答の続きから再開する流れを作った。承認が要るのは GitHub への書き込みの 2 つ（`github_comment`、`github_set_assignees`）で、M5 では本物の GitHub ではなく、Cosmos DB の模擬の GitHub（`github_sim`）に書く。本物の GitHub への書き込みは M7。承認する人は Cosmos DB の `members` に登録したロール（`leader`、`pm`、`member`）で決め、どのツールをどのロールが承認するかは公開してよい設定ファイル `config/approvals.yaml` に置いた。承認を受け付けて確かめる関所は worker だけにある。承認は inbox の `approval_result` として届き、押した場所（運用コンソール、将来のチャットアプリや Teams）は問わない。
+
+### 18.1 作ったもの
+
+| 場所 | 役割 |
+|---|---|
+| `src/proactive_agent/approvals.py` | 承認の型（`Suspension`、`GatedCall`、`Denial`、`Member`）、`config/approvals.yaml` の読み込みと検証（`ApprovalPolicy`）、承認カードの組み立て（`card_for`、`card_text`）、`mask_actor`（ログには ID の先頭 4 文字だけ出す）。`GitHubWriter` と `MemberReader` はプロトコル |
+| `src/proactive_agent/gate.py` | 承認の関所（`process_approval`）。到着した `approval_result` を 1 件ずつ、順に処理する。呼ばれる条件、拒否の理由、実行の順序は 18.2 |
+| `src/proactive_agent/commit.py` | run の結果を 1 回のバッチで書く（`commit_outcome`）。投稿、承認カード、受領証、Suspension を同じバッチに入れる |
+| `src/proactive_agent/members.py`、`scripts/members.py` | `members` コンテナーの読み書きと、管理者が登録する script（`add`、`remove`、`list`。`--me` は az login の本人を実行時に引く。ID は先頭の数文字だけ表示する） |
+| `src/proactive_agent/github_sim.py` | 模擬の GitHub。`call_id` を ID にして「なければ作る」。すでにあれば、保存してある結果を返す（実行は 1 回だけ） |
+| `src/proactive_agent/identity.py` | サインインしている人の oid を、az login のトークンから実行時に引く。署名は検証しない（自分のトークンを読むだけで、他人を信じる処理ではない） |
+| `src/proactive_agent/tools.py`、`tool_schemas.py` | `ToolSpec` が `policy`（`allow` か `require_approval`）と引数の検証を持つ。`github_comment`（repo、番号、本文、`thread_key`）と `github_set_assignees`（repo、番号、担当者、`thread_key`）。**引数は Suspension を作る前に検証する。** 検証に通らなければ、承認カードは出さず、エラーの文字列をモデルに返す。repo は担当割り当てにあるものだけ、本文は 1 から 4000 文字、担当者は 10 人まで、1 ターンに承認待ちにできるのは 5 件まで |
+| `src/proactive_agent/run.py` | ツールのループを共通にした（`_drive`）。承認が要る呼び出しに出会うと、そのターンのほかの呼び出しは実行して結果を持ち、`SuspendedTurn`（`response_id`、準備済みの出力、承認待ちの呼び出し）を返して run を終える。`resume_run` は、承認が出そろったあと、中断した応答から続ける |
+| `src/proactive_agent/agent_client.py`、`turns.py` | `AgentTurn` が `response_id` を持つ。`respond_after(previous_response_id, input)` は、`conversation` を付けずに `previous_response_id` だけで続きを呼ぶ |
+| `src/proactive_agent/outbox.py`、`chat.py`、`dispatcher.py` | outbox に `type="suspension"` の行（Suspension）を置く。承認カードは `approval` を持つ outbox のメッセージ（チャットのメッセージも同じ）。`commit_run` は、新しい行を作り、既存の行を `if_match_etag` つきで置き換える |
+| `src/proactive_agent/worker.py` | `approval_result` を `run_batch` の外で、到着順に 1 件ずつ処理する（`_handle_approvals`）。ほかのイベントは今までどおり 1 回の run にまとめる |
+| `src/proactive_agent/console/` | 承認待ちの一覧（保存した引数のまま）と、承認・却下のボタン（`POST /approve`、`/api/approve`、`GET /api/approvals`）。コンソールはロールを確認せず、サインインした人の oid を `actor_id` にして inbox に送るだけ |
+| `agent/main.py`、`scripts/deploy_agent.py` | 承認が要るツールの使い方、承認が出るまで run が終わること、結果は後でスレッドに知らせること、却下されたら頼み直さないこと。hosted agent の version 4 |
+| `config/approvals.yaml`、`config/assignments.yaml`、`config/schedules.yaml` | 承認の設定。確認用プロジェクト `verify-m5` の担当 repo（`contoso/verify-m5-app`）と、周期の仕事のない登録 |
+| `infra/resources.bicep` | Cosmos DB の `members`（`/project_id`）、`github_sim`（`/repo`）。ロールの追加はない（worker は `Cosmos DB Built-in Data Contributor` をアカウント全体で持つ） |
+| `scripts/verify_m5.py` | Azure での通しの確認（`request`、`approve`、`console`、`logs`、`status`、`cleanup`） |
+| `tests/test_approvals.py`、`tests/test_console_approvals.py` | 振る舞いのテスト 39 件 |
+
+### 18.2 データの形（作ったとおり）
+
+| 項目 | 内容 |
+|---|---|
+| 承認待ちの置き場 | **`outbox` コンテナーの `type="suspension"`**。別のコンテナー（`approvals`）は作らない。同じ `/project_id` のパーティションに、メッセージ、受領証、Suspension の 3 種類が入る。run の投稿、承認カード、受領証、Suspension を、同じトランザクショナルバッチで書く（全部成功か全部失敗） |
+| `Suspension` | `id`（`susp-<run_id>`）、`type`、`project_id`、`tenant_id`、`run_id`、`response_id`（中断した応答）、`ready_outputs`（同じターンで実行済みの呼び出しの出力）、`calls`、`status`（`waiting`、`resumed`、`expired`）、`created_at`、`expires_at`（既定は 72 時間後）。Cosmos DB の `_etag` を持ち、更新は `if_match_etag` つき |
+| `GatedCall` | `call_id`（モデルが振った ID）、`tool`、`arguments`（JSON の文字列。**承認カードもコンソールの一覧も、この保存した引数からだけ作る**）、`approver_role`、`thread_key`（結果を知らせるスレッド）、`status`（`pending`、`approved`、`rejected`）、`decided_by`、`decided_at`、`output`、`denials` |
+| `Denial` | 拒否の記録。`event_id`、`actor_id`、`decision`、`reason`（`not_member`、`missing_role`）、`at`。拒否は何回でも積める。`GatedCall` は `pending` のまま |
+| 承認カード | 承認カードは outbox の `OutboxMessage`（`approval` つき）。`ApprovalCard` は `suspension_id`、`call_id`、`tool`、`approver_role`、`repo`、`number`、`body`、`assignees`。チャットのメッセージも `approval` を持つ。本文の `text` は、日本語の説明（対象、承認できるロール、期限、本文）を持つので、`approval` を描けない画面でも読める |
+| `InboxEvent`（`kind="approval_result"`） | `actor_id`、`suspension_id`、`call_id`、`decision`（`approve` か `reject`）がすべて必須。ほかの `kind` では持てない。`event_id` は冪等キー |
+| `RunRecord.status` | `suspended` が加わった。関所だけで終わるイベント（拒否、無視）は `RunRecord` を書かない（エージェントを呼んでいないため）。エージェントを呼んだとき（再開）だけ書く |
+| 再開した run の `run_id` | `run_id_for([承認のイベント])`。決定的なので、同じ承認のイベントからは同じ ID（受領証が効く） |
+| `Member`（`members`、`/project_id`） | `id`（ユーザーの Entra オブジェクト ID。`member_id` は別に持たない）、`project_id`、`name`、`roles`、`updated_at` |
+| `config/approvals.yaml` | `roles`（使えるロールの一覧）、`defaults`（ツールごとの既定の承認者）、`projects`（プロジェクトごとの上書き）、`expiry_hours`（既定 72、1 から 168）。承認が要るツールに既定の承認者がなければ、worker は起動しない（`load_approvals`） |
+| 模擬の GitHub（`github_sim`、`/repo`） | `id` = `call_id`、`repo`、`tool`、`arguments`、`output`、`created_at`。「なければ作る」で、すでにあれば保存した `output` を返す |
+
+関所（`process_approval`）の判断は、次の順に行う。
+
+1. その Suspension か呼び出しがなければ、無視する（ログに出す）。
+2. 呼び出しがもう `pending` でなければ、無視する。何も実行せず、ログに「`pending` でない（status=…）。何も実行しない」と出す。
+3. 期限が切れていれば、拒否する。実行せず、Suspension を `expired` にし、スレッドに知らせる。
+4. 承認した人（`actor_id`）が `members` にいなければ `not_member`、呼び出しの `approver_role` を持っていなければ `missing_role` として、拒否を `Denial` に記録し、スレッドに「承認できません」を出す。**エージェントは呼ばない。呼び出しは `pending` のまま。**
+5. 承認なら、`GitHubWriter` で実行する（冪等。`call_id` で 1 回だけ）。却下なら実行せず、「却下された。実行していない」という出力を作る。呼び出しを `approved` か `rejected` にする。
+6. その Suspension の承認待ちの呼び出しがすべて決まったら、保存した `response_id` から再開する（`previous_response_id`）。再開した応答が新しい承認待ちを出せば、新しい Suspension を作る。
+
+実行は、結果を書く（commit する）より前に行う。そのため、実行したあとで落ちると、同じ承認のイベントが再配信されたときに、もう一度実行しようとする。模擬の GitHub は `call_id` で「なければ作る」なので、結果は 1 回分のまま。本物の GitHub には冪等キーがないので、この窓の中では at-least-once になる（12.4）。
+
+### 18.3 動かし方
+
+前提は 13 章から 17 章までが済んでいること。
+
+1. `azd provision --preview`（what-if）: 差分が `rg-proagent-m0` の中の `members` と `github_sim` の追加だけで、削除や置き換えがないことを確かめる（`rg-proactive-dev` には触らない）。
+2. `azd provision`: Cosmos DB のコンテナー 2 つ。
+3. `azd deploy worker`、`azd deploy dispatcher`。古い worker は、新しい `approval_result` の項目を `extra="forbid"` で拒んで dead-letter にするので、確認の前に worker を入れ替える。
+4. `uv run python scripts/deploy_agent.py`（承認が要るツールの定義と新しい指示）。
+5. `uv run python scripts/seed_memory.py`（確認用プロジェクト `verify-m5` の charter を置く）。
+6. 確認: `scripts/members.py add --project verify-m5 --me [--role leader]` で、自分をメンバーに入れる（ロールの付け外しで、承認できる人とできない人を切り替える）。`scripts/verify_m5.py request`、`approve --expect denied-missing-role | denied-not-member | executed | rejected | ignored`、`console`、`logs`、`status`、`cleanup`。
+7. 終わったら `members.py remove` で自分の行を消し、`cleanup` でフォローアップを取り消す。
+
+### 18.4 確かめたこと
+
+2026-12-12（UTC）の 00:35 から 00:45 に、Japan East の `rg-proagent-m0` で実測した。時刻は UTC。承認する人は、サインインしている開発者本人の Entra アカウント（ID は `<developer-oid>`、画面とログには先頭 4 文字だけ出る）。ロールの有無は、本人の `members` の行を付けたり消したりして切り替えた（新しいディレクトリユーザーは作っていない）。ログと応答は実行した場所の `m5-evidence`（番号つき）に保存した。このリポジトリには入れていない。
+
+実装の前に、再開の仕組みを試作で確かめた（`resume_probe.py`、`resume_probe2.py`）。結果は次のとおり。
+
+| 確かめたこと | 結果 |
+|---|---|
+| `previous_response_id` だけで続きを呼ぶ（`conversation` なし） | 動く。結果を渡した次のターンも、`previous_response_id` で鎖にできる（3 段の鎖） |
+| `conversation` と `previous_response_id` を一緒に渡す | HTTP 400（`invalid_payload`: Cannot provide both 'previous_response_id' and 'conversation' in the same request） |
+| 進んだ conversation に、すでに渡した出力をもう一度渡す | 応答が `status=failed`。承認の再開は、同じ応答から分岐するので、この問題を踏まない |
+| session を `:stop` で止めたあとに、止める前の応答から分岐する | 動く。同じ応答から 2 回分岐しても動く |
+| 1 つの入力に、複数の `function_call_output` を渡す | 動く（同じターンに複数の呼び出しがあっても、まとめて返せる） |
+
+承認の流れの確認（`verify-m5`）は次のとおり。
+
+| # | 確かめたこと | 結果 | 証拠 |
+|---|---|---|---|
+| 1 | ロールのない人の依頼で、承認待ちと承認カードができ、実行されない | 本人を `members` にロールなしで登録し、メンバーとして「PR 42 にコメントしてください」と送った（00:35:18）。run `23476b9a6060d341` は 12 秒（00:35:24 から 00:35:36）、往復 1 回で `github_comment` を呼び、ツールは `<gated>` のまま実行されず、`suspended` で終わった。Suspension `susp-23476b9a6060d341` は `waiting`、呼び出しは `pending`、`approver_role=leader`。承認カードは outbox から `sent`（`attempts=1`）で、チャットのスレッドに `author.kind=agent`、`approval` つきで入った。カードの repo、番号、本文は、保存した引数と一致した。`github_sim` は 0 件 | `02_request.txt` |
+| 2 | ロールのない人が承認しても実行されない | 本人（ロールなし）が承認を送った（00:35:51）。worker は 00:35:55.8 に受け取り、00:35:56.0 に「承認を拒否: missing_role。エージェントは呼ばない・実行しない」とログに出した。拒否は `Denial`（`missing_role`）に記録され、呼び出しは `pending`、Suspension は `waiting` のまま。スレッドに「承認できません: …あなたにはそのロールがありません」が届いた。この event の run は作られず、`github_sim` は 0 件。拒否の記録を確かめてから次に進んだ | `03_approve_norole.txt`、`22_worker_log_gate_lines.txt` |
+| 3 | メンバーでない人が承認しても実行されない | 本人の `members` の行を消してから、同じ呼び出しを承認した（00:36:22）。00:36:26.9 に「承認を拒否: not_member」。`Denial` は 2 件（`missing_role`、`not_member`）、呼び出しは `pending` のまま、スレッドに「このプロジェクトのメンバーとして登録されていません」が届いた。run なし、`github_sim` は 0 件 | `05_approve_nonmember.txt`、`22_worker_log_gate_lines.txt` |
+| 4 | 承認者のロールを持つ人が承認すると、1 回だけ実行され、エージェントが同じスレッドに結果を書く | 本人に `leader` を付けて承認した（00:36:49）。00:36:53.5 に「承認を受理して実行した」、続けて「承認が出そろった。中断した応答 `caresp_0a9b03ae4…` から再開する」。再開した run `cdaed1afade2efa8` は 14 秒（00:36:53 から 00:37:07）、往復 1 回で `post_message` を呼び、`completed`。`github_sim` に `call_XB55Rrm5aL8mgqcoWXDT2LhA` の 1 件が入った。呼び出しは `approved`（決めたのは本人）、Suspension は `resumed`。同じスレッドに「PR 42 へのコメント完了」のメッセージが `sent` になった。承認を送ってからスレッドに結果が出るまで約 18 秒。承認待ちを作ってから再開までは約 77 秒 | `07_approve_leader.txt`、`22_worker_log_gate_lines.txt` |
+| 5a | 同じカードをもう一度承認する（新しい event_id） | 00:37:29 に送り、00:37:33.7 に「承認を無視: call は pending でない（status=approved）。何も実行しない」。`github_sim` は 1 件のまま、Suspension の呼び出しは変わらず、run も outbox の行も増えなかった（投稿 0 件、エージェントは呼ばない） | `08_approve_again.txt`、`22_worker_log_gate_lines.txt` |
+| 5b | 同じ event を送り直す（`event_id` は同じ、`MessageId` は別） | 00:37:47 に送り、00:37:51.2 に「1 件は受領証がある（処理済み）。エージェントを呼ばずに配信の依頼を送り直す」（受領証 `rcpt-cdaed1afade2efa8`）。**これは `pending` でない経路ではなく、受領証の経路。** `github_sim` は 1 件のまま、run も outbox の行も増えず、90 秒待っても状態は同じ。同じ `MessageId` で送ると、inbox の重複検出（1 時間）が先に弾くので、別の `MessageId` で送った | `09_resend_same_event.txt`、`23_worker_log_receipt_lines.txt` |
+| 6 | 本物のコンソールのコードで承認すると、同じ振る舞いになる | `build_console`（本物のコンソール）を FastAPI の `TestClient` で動かした。承認待ちの 2 件目（PR 43）を作り、`GET /`（HTTP 200）の一覧にその Suspension と呼び出しの ID が出ることを確かめ、`POST /approve` が HTTP 303 を返した（00:41:23）。コンソールが送った `approval_result` の `actor_id` は、サインインしている本人の oid。00:41:25 に実行、run `2c41f530bea180b9` が 12 秒で `completed`、`github_sim` は 2 件、同じスレッドに結果が `sent`。同じコンソールの経路で、ロールを外した本人が 3 件目のカードを承認すると、`missing_role` で拒否され（00:42:06）、実行されなかった。コンソールはロールを確認せず、関所が確認している | `10_request_console.txt`、`11_console_approve.txt`、`14_console_norole.txt` |
+| 7 | 却下すると実行されず、エージェントが却下を受けて返事する | `leader` を付けた本人が、3 件目（PR 44）を却下した（00:43:53）。再開した run `c298f34e2b49b783` は 13 秒、`post_message` を呼び、同じスレッドに「承認者に却下されたため、コメントは投稿されていません」が届いた。呼び出しは `rejected`、`github_sim` は 2 件のまま。エージェントはコメントを頼み直さなかった | `16_reject.txt` |
+| 8 | 後片付け | 本人の `members` の行を消し、0 人に戻した。エージェントが作ったフォローアップは 0 件（`cleanup` で取り消したのも 0 件）。周期の仕事は登録していない。worker と dispatcher の replica が 0 に戻ったことは、18.6 に書く | `40_cleanup.txt` |
+
+関所のテストは、単体では次のとおり（`tests/test_approvals.py` 35 件、`tests/test_console_approvals.py` 4 件。全体で 410 件が通る）。ロールがある人の承認は 1 回だけ実行する、同じ承認の再送は実行しない、ロールがない人とメンバーでない人は実行せずエージェントも呼ばない、期限切れは拒否する、却下は実行しない、検証に通らない引数は承認カードを作らない、複数の承認待ちを決めるまで再開しない、再開した応答が新しい承認待ちを出せば新しい Suspension になる、コンソールがロールを見ずに `approval_result` を送る。関所の判断を壊した版（拒否の理由を落とす）では、拒否のテストが落ちることを確かめた。
+
+### 18.5 設計から変えたところ
+
+- **（a）ロールの出どころを `charter.md` から `config/approvals.yaml` と `members` に変えた。** 4.7 は、どの操作をどのロールが承認するかを `charter.md` に書くとしていた。M5 では、承認の判断を `charter.md`（エージェントが読む説明）に任せず、公開してよい設定ファイルと、管理者が登録する `members` に置いた（ユーザーの決定）。`charter.md` の「承認」の節は、エージェントと人への説明のままで、判断には使わない。
+- **（b）ロールの確認は inbox に書く手前ではなく、worker の関所だけに置いた。** 4.7 は「ロールの確認は inbox に書く手前の共通の処理に置く」としていた。実行する側が確認する形にした。送る側（コンソールや将来のチャットアプリ、Teams）はロールを知らなくてよく、確認を迂回する経路ができない。その代わり、worker が `actor_id` を信じる前提になる（4.7 に既知の限界として書いた）。
+- **（c）承認待ちを別のコンテナーにせず、`outbox` の `type="suspension"` にした。** 投稿、承認カード、受領証と同じバッチで書くため（全部成功か全部失敗）。承認カードの有無と、承認待ちの有無が食い違わない。
+- **（d）再開は `conversation` ではなく `previous_response_id` で、中断した応答から分岐する。** 4.7 の当初の案（「同じ conversation に `function_call_output` を渡す」）は、承認のような長い待ちで、進んだ conversation に出力を重ねて渡す問題（`status=failed`。18.4 の試作）を持つ。決定済みの案で、試作で確かめた。
+- **（e）`Member` に別の `member_id` を持たせない。** `id` が Entra のオブジェクト ID。
+- **（f）`thread_key` は `Suspension` ではなく `GatedCall` に持たせた。** 1 つの Suspension の中の呼び出しごとに、結果を知らせるスレッドが違いうるため。
+- **（g）Suspension の ID は `susp-<run_id>`。** 6 章の `PendingToolCall` は、`Suspension` と `GatedCall` に分かれた（`PendingToolCall` の `reason` と `session_id` は持たない。理由はカードの本文に出る引数で足りる、session は応答の鎖で持つため）。
+- **（h）関所だけで終わるイベントは `RunRecord` を書かない。** エージェントを呼んでいないため。拒否の記録は `Suspension.calls[].denials` にある。再開で呼んだときだけ `RunRecord` を書く。
+- **（i）同じ event の再送を止めるのは、受領証の経路。** 「`pending` でない」経路ではない（18.4 の 5b）。`pending` でない経路を通るのは、新しい `event_id` の承認（5a）。
+- **（j）引数の検証は Suspension を作る前。** 承認する人に、実行できない操作を見せない。
+- **（k）承認の期限は 72 時間（`expiry_hours`）。** 4.7 は「承認要求と同時にフォローアップのタイマーを設定する」としていたが、M5 では作っていない（18.6）。期限は、承認のイベントを受けたときの判定だけ。
+- **（l）承認の入口は、運用コンソールだけ。** 9章 D5 の「承認の経路は、チャットアプリでどう出すかをそのとき決める」は、チャットアプリに承認のボタンを足すことを M5 に入れなかった。チャットアプリはカードの本文（`text`）を表示するが、ボタンはない。
+- **（m）`scripts/run_once.py` は M3 から壊れたまま。** M5 では触っていない。
+
+### 18.6 まだ確かめていないこと、扱っていないこと
+
+**確かめていないこと**
+
+- **承認待ちが数時間から数日続いたあとの再開。** 実測は、承認待ちを作ってから再開まで 56 秒から 173 秒だけ。Learn で確かめられたのは、Responses API のデータは既定で 30 日保持されること（出典 18.7）で、hosted agent の応答が `previous_response_id` として使える期間は書いたものが見つからなかった（**未確認**）。承認の期限（72 時間）は 30 日より短くしてある。
+- **期限切れの拒否は単体テストだけ。** 72 時間待つ確認は Azure ではしていない。
+- **`etag` の競合（別の書き込みが Suspension を先に書き換えたとき）の経路。** Azure でも単体テストでも確かめていない（模擬のストアは `etag` を比べるが、競合を起こすテストは書いていない）。Azure では、`if_match_etag` つきの置き換えが通ることだけを、承認の実行のたびに通った（18.4 の 4 から 7）。バッチの操作ごとの `if_match_etag` は Learn にある（出典 18.7）。session が 1 つの受け手に固定されるので、競合は通常は起きない。
+- **複数の承認待ちを同じターンで出した場合の Azure での実測。** 1 つの Suspension に 2 つ以上の呼び出しがある場合は、単体テストだけ。Azure では 1 回に 1 つだった。
+- **本物のブラウザーでの承認ボタン。** コンソールは、FastAPI の `TestClient` で、本物のコンソールのコードと本物の Azure に対して動かした（画面の HTML の出力と、フォームと同じ `POST /approve`）。ブラウザーでクリックしてはいない。
+- **配信（outbox、dispatcher）の 2 つ以上の承認カード。** 1 つの run が複数の承認カードを出すときの配信。
+- **replica が 0 に戻ること。** 18.4 の 8 と、この節の最後の行を参照。
+
+**扱っていないこと（意図して残した）**
+
+- **一部の呼び出しだけが決まり、残りが期限切れになるケース。** 実行した結果がエージェントに伝わらない（再開しないため）。実行した結果は `github_sim` に残る。
+- **期限切れのあとの自動のフォローアップ（催促か取り下げ）。** 作っていない。期限を過ぎた Suspension は、次の承認のイベントを受けて初めて `expired` になる。
+- **中断した応答が永久に使えなくなった場合。** 承認して実行したあとで再開できず、結果が commit されない。実行した結果は残るが、エージェントは知らない。再承認は「`pending` のまま」なので、実行は冪等で、再開をやり直せる設計だが、Azure では確かめていない。
+- **再開した run が上限（`RunLimitExceeded`）に達した場合。** その承認のメッセージは dead-letter になり、呼び出しは `pending` のまま残る。
+- **actor_id の信頼。** worker は、`actor_id` が本物の押した人であることを確かめられない。送る側が保証する前提で、4.7 に既知の限界として書いた。
+- **本物の GitHub への書き込み、冪等キーのない側の at-least-once（12.4）。** M7。
+- **承認の取り消し、同じ呼び出しを別の人が上書きすること。** 最初に決まった結果が最後まで残る。
+
+### 18.7 出典
+
+| 確かめたこと | 出典 | 済 / 抜粋 |
+|---|---|---|
+| Responses API のデータは既定で 30 日保持される。`previous_response_id` で会話をつなげる。応答は ID で取得・削除できる | [Use the Azure OpenAI Responses API](https://learn.microsoft.com/azure/foundry/openai/how-to/responses) | 抜粋（hosted agent の応答が同じ期間 `previous_response_id` として使えるかは未確認） |
+| トランザクショナルバッチの操作ごとに `if_match_etag` を渡せる。1 回に 100 操作まで、2 MB まで、失敗した操作以外は 424、すでにある項目の作成は 409 | [Transactional batch operations in Azure Cosmos DB](https://learn.microsoft.com/azure/cosmos-db/transactional-batch#how-to-create-a-transactional-batch-operation)、[Azure Cosmos DB SQL API client library for Python](https://learn.microsoft.com/python/api/overview/azure/cosmos-readme?view=azure-python#examples) | 済 |
+| `execute_item_batch` の `CosmosBatchOperationError`（どの操作が失敗したかを持つ） | [ContainerProxy](https://learn.microsoft.com/python/api/azure-cosmos/azure.cosmos.container.containerproxy?view=azure-python)、[CosmosBatchOperationError](https://learn.microsoft.com/python/api/azure-cosmos/azure.cosmos.exceptions.cosmosbatchoperationerror?view=azure-python) | 済 |
+| 30 日間使われない hosted agent の session は削除される | 4.9 の出典 | 4.9 のまま |
+| `previous_response_id` と `conversation` の同時指定は 400、進んだ conversation への同じ出力の再送は `failed`、`:stop` のあとの分岐が動くこと | Learn に記述なし。試作（18.4）の実測だけ | 実測 |
 
 ## 参考
 
