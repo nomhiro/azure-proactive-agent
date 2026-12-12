@@ -1,3 +1,15 @@
-# GitHub App の識別子（設計書 20章）。秘密ではない。scripts/github_app.py convert が書く。
+# GitHub App の識別子（設計書 20章）。秘密ではない。github_app.py convert が書く。
 # 秘密鍵は Key Vault（kva-）の github-read-app-key、github-write-app-key にある。
-apps: {}
+apps:
+  read:
+    app_id: 6186485
+    slug: proagent-read-nomhiro
+    client_id: Iv23liMt8DgAFQOr7RTB
+    html_url: https://github.com/apps/proagent-read-nomhiro
+    owner: nomhiro
+  write:
+    app_id: 6186486
+    slug: proagent-write-nomhiro
+    client_id: Iv23liilbaybcIbir8OV
+    html_url: https://github.com/apps/proagent-write-nomhiro
+    owner: nomhiro
