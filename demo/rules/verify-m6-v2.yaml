@@ -6,3 +6,9 @@ rules:
     match:
       type: com.github.pull_request.opened
     action: ignore
+
+  - rule_id: ignore-push
+    layer: project
+    match:
+      type: com.github.push
+    action: ignore

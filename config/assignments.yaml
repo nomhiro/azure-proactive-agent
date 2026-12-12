@@ -16,3 +16,10 @@ assignments:
     source: github
     repos:
       - contoso/verify-m5-app
+  # M6 の確認用。ルールの版の切り替えで判断が変わることを見る。verify-m5 とは別の repo にする。
+  - assignment_id: a-verify-m6-github
+    tenant_id: contoso
+    project_id: verify-m6
+    source: github
+    repos:
+      - contoso/verify-m6-app

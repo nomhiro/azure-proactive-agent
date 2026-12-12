@@ -6,3 +6,10 @@ rules:
     match:
       type: com.github.pull_request.opened
     action: record
+
+  # 影の評価で「変わらないイベント」にするため、push は v1 でも v2 でも捨てる。
+  - rule_id: ignore-push
+    layer: project
+    match:
+      type: com.github.push
+    action: ignore

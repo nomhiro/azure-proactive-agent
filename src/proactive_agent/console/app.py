@@ -157,9 +157,20 @@ class Console:
         )
         return event
 
-    def send(self, sample_key: str, *, tamper: bool = False) -> Sent:
+    def send(
+        self,
+        sample_key: str,
+        *,
+        tamper: bool = False,
+        repo: str | None = None,
+        action: str | None = None,
+    ) -> Sent:
+        """雛形のイベントを送る。repo は担当の選択、action は type を変えるために上書きできる。"""
         sample = BY_KEY[sample_key]
-        body = json.dumps(sample.build(sample.repo), ensure_ascii=False).encode()
+        payload = sample.build(repo or sample.repo)
+        if action is not None:
+            payload["action"] = action
+        body = json.dumps(payload, ensure_ascii=False).encode()
         return self._post(
             uuid.uuid4().hex[:16],
             sample.key,
