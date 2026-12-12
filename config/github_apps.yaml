@@ -1,0 +1,3 @@
+# GitHub App の識別子（設計書 20章）。秘密ではない。scripts/github_app.py convert が書く。
+# 秘密鍵は Key Vault（kva-）の github-read-app-key、github-write-app-key にある。
+apps: {}
