@@ -11,7 +11,8 @@ from proactive_agent.approvals import ApprovalPolicy, Member, load_approvals
 from proactive_agent.console.samples import BY_KEY
 from proactive_agent.events import InboxEvent
 from proactive_agent.gateway import GatewayEvent
-from proactive_agent.registry import Config, load_config
+from proactive_agent.registry import Config, load_config, load_project_rules_file
+from proactive_agent.rules import ProjectRules, rules_version
 from proactive_agent.store import RunRecord
 from proactive_agent.timer_service import TimerService
 from proactive_agent.timers import Timer, TimerConflict, TimerKind
@@ -130,6 +131,32 @@ def real_config() -> Config:
     return load_config(REPO_ROOT / "config")
 
 
+def seed_rules(name: str = "checkout-demo") -> ProjectRules:
+    """demo/rules/<name>.yaml（seed の元）から作った、プロジェクトのルールの版。"""
+    rules = load_project_rules_file(REPO_ROOT / "demo" / "rules" / f"{name}.yaml")
+    return ProjectRules(name, rules_version(rules), tuple(rules))
+
+
+class FakeProjectRules:
+    """Triage が読むプロジェクトのルール。ないプロジェクトは、プロジェクトのルールなし。"""
+
+    def __init__(self, *rules: ProjectRules) -> None:
+        self.by_project = {r.project_id: r for r in rules}
+        self.reads: list[str] = []
+
+    def get(self, project_id: str) -> ProjectRules:
+        self.reads.append(project_id)
+        return self.by_project.get(project_id, ProjectRules(project_id, None))
+
+
+class FakeArchive:
+    def __init__(self) -> None:
+        self.events: dict[str, GatewayEvent] = {}
+
+    def add(self, event: GatewayEvent, at: datetime) -> None:
+        self.events.setdefault(event.event_key, event)
+
+
 class FakeDecisions:
     def __init__(self) -> None:
         self.docs: dict[str, TriageDecision] = {}
@@ -220,11 +247,14 @@ class Harness:
     pending: FakePending
     inbox: FakeInbox
     model: FakeModel
+    rules: FakeProjectRules
+    archive: FakeArchive
 
 
 def make_harness(model: FakeModel | None = None) -> Harness:
     decisions, pending, inbox = FakeDecisions(), FakePending(), FakeInbox()
     model = model or FakeModel()
+    rules, archive = FakeProjectRules(seed_rules()), FakeArchive()
     deps = TriageDeps(
         config=real_config(),
         decisions=decisions,
@@ -232,9 +262,11 @@ def make_harness(model: FakeModel | None = None) -> Harness:
         inbox=inbox,
         model=model,
         charter=lambda tenant, project: f"charter of {tenant}/{project}",
+        rules=rules,
+        archive=archive,
         clock=lambda: NOW,
     )
-    return Harness(deps, decisions, pending, inbox, model)
+    return Harness(deps, decisions, pending, inbox, model, rules, archive)
 
 
 def github_event(

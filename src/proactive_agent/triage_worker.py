@@ -3,6 +3,8 @@
 peek-lock で受信し、判断を判断ログに保存して配信してから complete する。途中で落ちたら
 メッセージは再配信され、triage_one が保存した判断で続きから進める。
 Triage は memory を読むだけで、書かない（Blob には Storage Blob Data Reader しか付けない）。
+プロジェクトのルールは Cosmos DB の有効な版を 30 秒ごとに読み直す（M6）。受信の待ちが明けるたびにも
+読み直すので、メッセージが来ない間も、有効化と切り戻しがログに出る。
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ import logging
 import signal
 import sys
 import time
+from collections.abc import Callable
 
 from azure.identity import DefaultAzureCredential
 from azure.servicebus import ServiceBusClient, ServiceBusMessage, ServiceBusReceiver
@@ -21,6 +24,7 @@ from azure.servicebus.exceptions import ServiceBusError
 from azure.storage.blob import BlobServiceClient
 from pydantic import ValidationError
 
+from proactive_agent.active_rules import CachedProjectRules
 from proactive_agent.config import (
     EVENTS_QUEUE,
     INBOX_QUEUE,
@@ -90,8 +94,11 @@ def handle_message(receiver: ServiceBusReceiver, message, deps: TriageDeps) -> N
     receiver.complete_message(message)
 
 
-def serve_forever(client: ServiceBusClient, deps: TriageDeps) -> None:
+def serve_forever(
+    client: ServiceBusClient, deps: TriageDeps, refresh_rules: Callable[[], None]
+) -> None:
     while True:
+        refresh_rules()
         try:
             with client.get_queue_receiver(EVENTS_QUEUE, max_wait_time=WAIT_SECONDS) as receiver:
                 for message in receiver.receive_messages(
@@ -152,6 +159,7 @@ def main() -> None:
     credential = DefaultAzureCredential()  # Container Apps では AZURE_CLIENT_ID の Managed Identity
     config = load_config(config_dir_from_env())
     containers = Containers(settings.cosmos, credential)
+    rules = CachedProjectRules(containers.rules, config.ruleset.org)
     blobs = BlobStore(
         BlobServiceClient(settings.blob_endpoint, credential=credential).get_container_client(
             settings.memory_container
@@ -171,15 +179,17 @@ def main() -> None:
                 settings.decisions_endpoint, settings.model_deployment, credential
             ),
             charter=charter,
+            rules=rules,
+            archive=containers.archive,
         )
         log_token_identity(credential, TOKEN_SCOPE)
         log.info(
-            "triage 開始 queue=%s ruleset=%s model=%s",
+            "triage 開始 queue=%s org_ruleset=%s model=%s",
             EVENTS_QUEUE,
             config.ruleset.version,
             settings.model_deployment,
         )
-        serve_forever(client, deps)
+        serve_forever(client, deps, rules.refresh_due)
 
 
 if __name__ == "__main__":

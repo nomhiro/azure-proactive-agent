@@ -29,6 +29,7 @@ CallState = Literal["pending", "approved", "rejected", "expired"]
 DenialReason = Literal["not_member", "missing_role"]
 
 DEFAULT_EXPIRY_HOURS = 72
+DEFAULT_RULES_ACTIVATE_ROLE = "leader"
 
 
 def suspension_id_for(run_id: str) -> str:
@@ -50,6 +51,8 @@ class _ApprovalsFile(BaseModel):
     roles: list[Role]
     defaults: dict[str, Role]
     projects: dict[str, dict[str, Role]] = {}
+    # ルールの有効化と切り戻しができるロール（M6）。承認が要るツールではない
+    rules_activate: Role = DEFAULT_RULES_ACTIVATE_ROLE
     expiry_hours: int = Field(default=DEFAULT_EXPIRY_HOURS, ge=1, le=24 * 7)
 
 
@@ -61,6 +64,7 @@ class ApprovalPolicy:
     defaults: Mapping[str, Role]
     projects: Mapping[str, Mapping[str, Role]]
     expiry: timedelta
+    rules_activate: Role = DEFAULT_RULES_ACTIVATE_ROLE
 
     def role_for(self, project_id: str, tool: str) -> Role:
         return self.projects.get(project_id, {}).get(tool) or self.defaults[tool]
@@ -84,11 +88,14 @@ def parse_approvals(raw: dict[str, Any], gated_tools: Iterable[str]) -> Approval
             raise ValueError(f"{tool} は承認が要るツールではない")
         if role not in roles:
             raise ValueError(f"{tool} の承認者 {role!r} が roles にない")
+    if body.rules_activate not in roles:
+        raise ValueError(f"rules_activate の {body.rules_activate!r} が roles にない")
     return ApprovalPolicy(
         frozenset(roles),
         dict(body.defaults),
         {project: dict(tools) for project, tools in body.projects.items()},
         timedelta(hours=body.expiry_hours),
+        body.rules_activate,
     )
 
 

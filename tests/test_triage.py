@@ -1,6 +1,9 @@
+from datetime import timedelta
+
 import pytest
 
-from fakes import FakeModel, github_event, make_harness, verdict
+from fakes import NOW, FakeModel, github_event, make_harness, verdict
+from fakes_rules import project_rules, rule
 from proactive_agent.triage import inbox_event_id, triage_one
 
 PROJECT = "checkout-demo"
@@ -17,7 +20,10 @@ def test_rule_decided_wake_reaches_the_inbox_without_calling_the_model():
         "ci-default-branch-failed",
     )
     assert decision.status == "delivered"
-    assert decision.ruleset_version == h.deps.config.ruleset.version
+    org_version = h.deps.config.ruleset.version
+    project_version = h.rules.by_project[PROJECT].version
+    assert (decision.org_version, decision.project_version) == (org_version, project_version)
+    assert decision.ruleset_version == f"{org_version}+{project_version}"
     assert h.model.calls == []
     (sent,) = h.inbox.sent
     assert sent.event_id == inbox_event_id(event.event_key, PROJECT)
@@ -208,3 +214,112 @@ def test_redelivery_after_a_brief_read_the_pending_event_does_not_unread_it():
 
     (after,) = h.pending.items.values()
     assert after.read_by == "sched-morning-brief:t1"
+
+
+# ---- M6: 控え、版の記録、学習したルール ----
+
+
+def test_an_event_with_an_assignment_is_archived_before_it_is_decided():
+    h = make_harness()
+    event = github_event("pr-opened")
+    triage_one(event, 1, h.deps)
+    assert h.archive.events == {event.event_key: event}
+
+
+def test_an_event_nobody_is_assigned_to_is_not_archived():
+    h = make_harness()
+    triage_one(github_event("other-repo"), 1, h.deps)
+    assert h.archive.events == {}
+
+
+def test_a_failure_to_archive_leaves_no_decision_without_a_body():
+    h = make_harness()
+
+    def broken(event, at):
+        raise RuntimeError("Cosmos DB に書けない")
+
+    h.deps.archive.add = broken
+    with pytest.raises(RuntimeError):
+        triage_one(github_event("pr-opened"), 1, h.deps)
+    assert h.decisions.docs == {}
+
+
+def test_every_decision_records_the_org_version_and_the_project_version_it_used():
+    h = make_harness()
+    org_version = h.deps.config.ruleset.version
+    project_version = h.rules.by_project[PROJECT].version
+    (ruled,) = triage_one(github_event("ci-failed", delivery_id="a"), 1, h.deps)
+    (modeled,) = triage_one(github_event("untriaged-bug", delivery_id="b"), 2, h.deps)
+    (dup,) = triage_one(github_event("ci-failed", delivery_id="a"), 9, h.deps)
+    (unassigned,) = triage_one(github_event("other-repo"), 3, h.deps)
+
+    for d in (ruled, modeled, dup):
+        assert (d.org_version, d.project_version) == (org_version, project_version)
+    assert (unassigned.org_version, unassigned.project_version) == (org_version, None)
+    assert unassigned.ruleset_version == f"{org_version}+-"
+
+
+def test_a_project_without_a_version_still_gets_the_org_rules_and_the_model():
+    h = make_harness()
+    h.rules.by_project.clear()
+    (org_hit,) = triage_one(github_event("dependabot-critical"), 1, h.deps)
+    (modeled,) = triage_one(github_event("pr-opened", delivery_id="x"), 2, h.deps)
+    assert (org_hit.decision, org_hit.decided_by, org_hit.project_version) == ("wake", "rule", None)
+    assert (modeled.decided_by, modeled.rule_id) == ("model", None)
+
+
+def test_the_decision_follows_the_active_version_and_goes_back_when_it_does():
+    h = make_harness()
+    v1 = h.rules.by_project[PROJECT]
+    v2 = project_rules(
+        rule("ignore-pr", "ignore", "com.github.pull_request.opened"), project_id=PROJECT
+    )
+
+    (before,) = triage_one(github_event("pr-opened", delivery_id="1"), 1, h.deps)
+    h.rules.by_project[PROJECT] = v2
+    (during,) = triage_one(github_event("pr-opened", delivery_id="2"), 2, h.deps)
+    h.rules.by_project[PROJECT] = v1
+    (after,) = triage_one(github_event("pr-opened", delivery_id="3"), 3, h.deps)
+
+    assert [(d.decision, d.project_version) for d in (before, during, after)] == [
+        ("record", v1.version),
+        ("ignore", v2.version),
+        ("record", v1.version),
+    ]
+
+
+def test_a_learned_rule_decides_what_the_project_routed_to_the_model():
+    h = make_harness()
+    comment = github_event("issue-comment")
+    learned = rule(
+        "learned-comment",
+        "ignore",
+        comment.type,
+        layer="learned",
+        expires_at=NOW + timedelta(days=30),
+    )
+    base = h.rules.by_project[PROJECT]
+    h.rules.by_project[PROJECT] = project_rules(*base.rules, learned, project_id=PROJECT)
+
+    (decision,) = triage_one(comment, 1, h.deps)
+
+    assert (decision.decided_by, decision.rule_id, decision.decision) == (
+        "rule",
+        "learned-comment",
+        "ignore",
+    )
+    assert h.model.calls == []
+
+
+def test_the_models_own_choice_is_recorded_even_when_the_threshold_turns_it_into_record():
+    h = make_harness(FakeModel(verdict("wake", 0.55, 0.4, 0.05)))
+    (fallback,) = triage_one(github_event("untriaged-bug", delivery_id="a"), 1, h.deps)
+    assert (fallback.decision, fallback.model_choice) == ("record", "wake")
+
+    h.model.verdict = verdict("ignore", 0.05, 0.05, 0.9)
+    (chosen,) = triage_one(github_event("untriaged-bug", delivery_id="b"), 2, h.deps)
+    assert (chosen.decision, chosen.model_choice) == ("ignore", "ignore")
+
+    h.model.verdict = verdict(None, 0, 0, 0)
+    (refused,) = triage_one(github_event("untriaged-bug", delivery_id="c"), 3, h.deps)
+    assert (refused.decision, refused.model_choice) == ("record", None)

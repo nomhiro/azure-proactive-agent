@@ -1,0 +1,8 @@
+# verify-m6 のルールの人の案 v2。PR を opened にしたら、捨てる（v1 は record）。
+# `uv run python scripts/rules.py propose-from-yaml --project verify-m6 --file demo/rules/verify-m6-v2.yaml`
+rules:
+  - rule_id: ignore-pr-opened
+    layer: project
+    match:
+      type: com.github.pull_request.opened
+    action: ignore

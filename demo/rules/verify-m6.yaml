@@ -1,0 +1,8 @@
+# verify-m6（M6 の確認用）のプロジェクトのルール v1。PR を opened にしたら、保留に記録する（起こさない）。
+# `uv run python scripts/rules.py seed --project verify-m6` で最初の版として置く（設計書 19章）。
+rules:
+  - rule_id: record-pr-opened
+    layer: project
+    match:
+      type: com.github.pull_request.opened
+    action: record

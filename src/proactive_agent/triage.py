@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict
 from proactive_agent.events import InboxEvent, Urgency
 from proactive_agent.gateway import GatewayEvent, summarize
 from proactive_agent.registry import Config
-from proactive_agent.rules import Assignment, RuleHit, apply_rules, route
+from proactive_agent.rules import Assignment, ProjectRules, RuleHit, apply_rules, route
 
 log = logging.getLogger(__name__)
 
@@ -47,8 +47,15 @@ class TriageDecision(BaseModel):
     decision: Decision
     decided_by: Literal["dedupe", "rule", "model"]
     rule_id: str | None = None
+    # 組織のルール（Git）の版と、プロジェクトの有効な版。M6 より前の判断には org_version と
+    # project_version がない。ruleset_version は両方を合わせたもの（combined_version）
     ruleset_version: str
+    org_version: str | None = None
+    project_version: str | None = None
     probabilities: dict[str, float] | None = None  # モデルが返した値そのまま
+    # モデルが選んだ判断そのもの（しきい値で record に倒す前。拒否なら None）。集計の案は、これが
+    # decision と同じ判断だけを数える（M6）。M6 より前の判断にはない
+    model_choice: Decision | None = None
     confidence: float | None = None
     urgency: Urgency = "normal"
     reason: str
@@ -121,6 +128,18 @@ class CharterReader(Protocol):
     def __call__(self, tenant_id: str, project_id: str) -> str: ...
 
 
+class ProjectRulesSource(Protocol):
+    def get(self, project_id: str) -> ProjectRules:
+        """プロジェクトの有効な版のルール。読めず、最後に読めた版もなければ例外にする。"""
+        ...
+
+
+class EventArchiveWriter(Protocol):
+    def add(self, event: GatewayEvent, at: datetime) -> None:
+        """なければ書く。影の評価がイベントの本文を引き直すための控え（M6）。"""
+        ...
+
+
 @dataclass(frozen=True)
 class TriageDeps:
     config: Config
@@ -129,7 +148,14 @@ class TriageDeps:
     inbox: InboxSender
     model: DecisionPort
     charter: CharterReader
+    rules: ProjectRulesSource
+    archive: EventArchiveWriter
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+
+
+def combined_version(org_version: str, project_version: str | None) -> str:
+    """判断ログの ruleset_version。組織の版とプロジェクトの版を合わせる。"""
+    return f"{org_version}+{project_version or '-'}"
 
 
 def inbox_event_id(event_key: str, project_id: str) -> str:
@@ -144,6 +170,9 @@ def triage_one(event: GatewayEvent, sequence_number: int, deps: TriageDeps) -> l
     届いた同じイベント（窓の外の重複）は、dedupe の判断を別の id で足して、配信しない。
     """
     targets = route(event, deps.config.assignments)
+    if targets:
+        # 担当のあるイベントだけを残す。判断より前に書くので、判断のあるイベントには必ず本文がある。
+        deps.archive.add(event, deps.clock())
     return [_triage_for(event, sequence_number, a, deps) for a in targets or [None]]
 
 
@@ -182,10 +211,14 @@ def _decide(
     event: GatewayEvent, sequence_number: int, assignment: Assignment | None, deps: TriageDeps
 ) -> TriageDecision:
     now = deps.clock()
-    ruleset = deps.config.ruleset
+    org = deps.config.ruleset
+    project = deps.rules.get(assignment.project_id) if assignment else None
+    project_version = project.version if project else None
     base = {
         "event_key": event.event_key,
-        "ruleset_version": ruleset.version,
+        "ruleset_version": combined_version(org.version, project_version),
+        "org_version": org.version,
+        "project_version": project_version,
         "sequence_number": sequence_number,
         "event_type": event.type,
         "subject": event.subject,
@@ -212,7 +245,8 @@ def _decide(
         "project_id": assignment.project_id,
         "tenant_id": assignment.tenant_id,
     }
-    hit = apply_rules(event, assignment.project_id, ruleset)
+    assert project is not None
+    hit = apply_rules(event, org.org, project.rules, now)
     if hit is not None and hit.rule.action != "triage":
         return _by_rule(scope, hit)
     return _by_model(scope, event, assignment, hit, deps)
@@ -260,6 +294,7 @@ def _by_model(
         decided_by="model",
         rule_id=rule_id,
         probabilities=verdict.probabilities,
+        model_choice=verdict.choice,
         confidence=verdict.confidence,
         urgency=verdict.urgency,
         reason=reason,
@@ -277,7 +312,9 @@ def _duplicate_of(
         tenant_id=doc.tenant_id,
         decision="ignore",
         decided_by="dedupe",
-        ruleset_version=deps.config.ruleset.version,
+        ruleset_version=doc.ruleset_version,
+        org_version=doc.org_version,
+        project_version=doc.project_version,
         urgency="low",
         reason=f"重複。{doc.id} は sequence {doc.sequence_number} で処理済み（{doc.decision}）",
         status="delivered",

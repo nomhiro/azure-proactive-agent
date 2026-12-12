@@ -14,6 +14,11 @@ defaults:
   github_comment: leader
   github_set_assignees: leader
 
+# ルールの有効化と切り戻しができるロール（設計書 4.2、19章。D11 の「人の承認」）。members でこのロールを
+# 持つ人だけが、scripts/rules.py の activate と rollback を通せる。承認が要るツールではないので defaults には
+# 置かない。誤操作を防ぐ確認で、セキュリティの境界ではない（Cosmos DB に書ける人は迂回できる。19章）。
+rules_activate: leader
+
 # プロジェクトごとの上書き。例: checkout-demo の担当者の設定だけを pm が承認するなら、
 #   projects:
 #     checkout-demo:

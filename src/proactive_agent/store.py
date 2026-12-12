@@ -10,6 +10,8 @@
 | chat | /project_id | dispatcher のチャットアダプター、チャットアプリ。chat.py |
 | members | /project_id | 管理者の script（scripts/members.py）。worker が承認の関所で読む |
 | github_sim | /repo | worker（承認した GitHub への書き込みの模擬。M5）。github_sim.py |
+| rulesets | /project_id | scripts/rules.py（ルールの版、有効な印、案。M6）。Triage が読む |
+| event_archive | /event_key | Triage（担当のあるイベントの本文。M6、TTL 90 日）。影の評価が読む |
 
 認証は Entra ID のみ（ローカル認証は無効）。
 """
@@ -17,6 +19,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
@@ -30,11 +33,13 @@ from azure.cosmos.exceptions import (
 )
 from pydantic import BaseModel, ConfigDict
 
+from proactive_agent.archive import EVENT_ARCHIVE, CosmosEventArchive
 from proactive_agent.chat import CHAT, CosmosChatStore
 from proactive_agent.config import CosmosSettings
 from proactive_agent.github_sim import GITHUB_SIM, CosmosSimulatedGitHub
 from proactive_agent.members import MEMBERS, CosmosMemberStore
 from proactive_agent.outbox import OUTBOX, CosmosOutboxStore
+from proactive_agent.rulestore import RULESETS, CosmosRuleStore
 from proactive_agent.timers import Timer, TimerConflict, TimerKind
 from proactive_agent.triage import PendingEvent, TriageDecision
 
@@ -73,6 +78,15 @@ def _dump(model: BaseModel) -> dict[str, Any]:
     return model.model_dump(mode="json")
 
 
+@dataclass(frozen=True)
+class DecisionQuery:
+    """判断ログの問い合わせの結果と、かかった費用（ページごとの x-ms-request-charge の合計）。"""
+
+    items: list[TriageDecision]
+    request_charge: float
+    pages: int
+
+
 class CosmosDecisionStore:
     def __init__(self, container: ContainerProxy) -> None:
         self._container = container
@@ -101,6 +115,30 @@ class CosmosDecisionStore:
             enable_cross_partition_query=True,
         )
         return [TriageDecision.model_validate(i) for i in items]
+
+    def for_project_since(self, project_id: str, since: datetime) -> DecisionQuery:
+        """プロジェクトの、since 以降の判断。/event_key のコンテナーなので、パーティションをまたぐ。
+
+        重複（dedupe）は除く。ページごとの費用を足す（最後のページの値だけでは足りない）。
+        """
+        pager = self._container.query_items(
+            "SELECT * FROM c WHERE c.project_id = @project AND c.decided_at >= @since "
+            "AND c.decided_by != 'dedupe'",
+            parameters=[
+                {"name": "@project", "value": project_id},
+                {"name": "@since", "value": since.isoformat()},
+            ],
+            enable_cross_partition_query=True,
+        ).by_page()
+        items: list[TriageDecision] = []
+        charge = 0.0
+        pages = 0
+        for page in pager:
+            items.extend(TriageDecision.model_validate(i) for i in page)
+            headers = self._container.client_connection.last_response_headers
+            charge += float(headers.get("x-ms-request-charge", 0))
+            pages += 1
+        return DecisionQuery(items, charge, pages)
 
     def for_event(self, event_key: str) -> list[TriageDecision]:
         items = self._container.query_items(
@@ -271,3 +309,5 @@ class Containers:
         self.chat = CosmosChatStore(database.get_container_client(CHAT))
         self.members = CosmosMemberStore(database.get_container_client(MEMBERS))
         self.github = CosmosSimulatedGitHub(database.get_container_client(GITHUB_SIM))
+        self.rules = CosmosRuleStore(database.get_container_client(RULESETS))
+        self.archive = CosmosEventArchive(database.get_container_client(EVENT_ARCHIVE))
