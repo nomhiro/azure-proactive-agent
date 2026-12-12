@@ -32,7 +32,7 @@ MANIFEST_FORM_URL = "https://github.com/settings/apps/new"
 # 2022-11-28 は 2028-03-10 まで使える。ヘッダーを省いたときの既定でもある。
 API_VERSION = "2022-11-28"
 APP_IDS_FILE = "github_apps.yaml"
-DEFAULT_CALLBACK_PORT = 8765
+DEFAULT_CALLBACK_PORT = 8787  # 運用コンソール（8765）と重ならない番号
 CALLBACK_PATH = "/callback"
 
 # 秘密鍵を置く secret の名前。2つ目の Key Vault（kva-）。worker だけが読める（13.2）

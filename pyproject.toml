@@ -48,7 +48,8 @@ line-length = 100
 target-version = "py312"
 src = ["src", "tests"]
 # ruff は Markdown 内のコードブロックも整形するため、設計書のスケッチを書き換えないよう外す。
-extend-exclude = ["*.md"]
+# demo/github-repo は GitHub に置く別のプロジェクトの元で、この設定を使わない。
+extend-exclude = ["*.md", "demo/github-repo"]
 
 [tool.ruff.lint]
 # E/F: pycodestyle と pyflakes、I: import の並び順、UP: 新しい文法への更新、B: バグになりやすい書き方
