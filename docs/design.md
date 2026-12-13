@@ -1963,7 +1963,7 @@ uv run python scripts/github_app.py check --probe-write
 | `azd provision --preview` | 作るのは `kva-` の Key Vault 1 件、削除なし、すべて `rg-proagent-m0`。ほかの `Modify` は、既定値の差の表示（19.5 と同じ） |
 | `azd provision` | 3 分 9 秒で成功。イメージのタグは変わらず（5 つのアプリ） |
 | Key Vault のロール（`az role assignment list`） | `kv-` は Ingest（Secrets User）と開発者（Secrets Officer）だけ。`kva-` は worker（Secrets User）と開発者（Secrets Officer）だけ。chat、triage、dispatcher の ID は、どのスコープにも Key Vault のロールがない（5 つの ID の全ロールの一覧） |
-| 古いロールの片付け | incremental なデプロイはテンプレートから消えたロールを消さない。`kv-` に残っていた worker と開発者の Secrets User（vault 全体）を `az role assignment delete` で 2 件消した。開発者は Secrets Officer が読める |
+| 古いロールの片付け | incremental なデプロイはテンプレートから消えたロールを消さない。`kv-` に残っていた worker と開発者の Secrets User（vault 全体）を `az role assignment delete` で 2 件消した。開発者は Secrets Officer が読める。**消したのは利用者に確かめる前だったので、あとで確かめ、消したままにすると決めた（2026-12-13）** |
 | テスト | `pytest` 全件通過（M6 の 515 件から増えた分は、`test_github_target.py`、`test_github_app.py`、`test_demo_project.py`）。ruff の check と format も通る |
 | checkout-demo の朝の brief | 実際の `config/` と `schedules.yaml` を読み、タイマーの予約から worker の `_handle` まで通すテスト（`test_checkout_demo_brief_runs_tools_with_the_repo_config_and_never_reaches_live`）。`memory_read`、`list_threads`、`post_message` が動き、`github_comment` が承認待ちになり、承認の前は sim にも live にも書かない |
 | sim が live に届かない | `RoutingGitHubWriter` に、呼ばれたら記録する live を渡し、sim の repo の書き込みでは 0 回、live の repo では live だけ、設定のない live では例外、担当にない repo では例外（どちらにも書かない） |
