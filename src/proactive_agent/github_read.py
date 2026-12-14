@@ -99,7 +99,15 @@ def wrap(repo: str, source: str, data: Any) -> str:
     return text[:MAX_OUTPUT_CHARS] + "\n…[output cut: too long. Ask for less (a smaller limit).]"
 
 
+def _milestone(item: dict[str, Any]) -> dict[str, Any] | None:
+    milestone = item.get("milestone") or {}
+    return (
+        {"title": milestone.get("title"), "due_on": milestone.get("due_on")} if milestone else None
+    )
+
+
 def _pull_summary(p: dict[str, Any]) -> dict[str, Any]:
+    # マイルストーンは、リリースに入るかの問い（単位 C の項目 25）に要る。Issue と同じ形で出す
     return {
         "number": p["number"],
         "title": clip(p.get("title"), TITLE_CHARS),
@@ -115,11 +123,11 @@ def _pull_summary(p: dict[str, Any]) -> dict[str, Any]:
         "labels": _names(p.get("labels")),
         "requested_reviewers": [_login(u) for u in p.get("requested_reviewers") or []],
         "requested_teams": _names(p.get("requested_teams"), "slug"),
+        "milestone": _milestone(p),
     }
 
 
 def _issue_summary(i: dict[str, Any]) -> dict[str, Any]:
-    milestone = i.get("milestone") or {}
     return {
         "number": i["number"],
         "title": clip(i.get("title"), TITLE_CHARS),
@@ -132,9 +140,7 @@ def _issue_summary(i: dict[str, Any]) -> dict[str, Any]:
         "created_at": i.get("created_at"),
         "updated_at": i.get("updated_at"),
         "is_pull_request": "pull_request" in i,
-        "milestone": {"title": milestone.get("title"), "due_on": milestone.get("due_on")}
-        if milestone
-        else None,
+        "milestone": _milestone(i),
     }
 
 

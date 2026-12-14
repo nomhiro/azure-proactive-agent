@@ -145,6 +145,21 @@ def test_a_pull_shows_when_each_review_was_requested_and_what_the_reviews_say():
 # ---- Issue ----
 
 
+def test_the_pull_list_carries_each_pull_requests_milestone():
+    """「今週のリリースに入りそうな PR は？」に、マイルストーンで答えられる（設計書 20.32）。"""
+    pulls = [
+        {
+            "number": 7,
+            "title": "a",
+            "user": user("u"),
+            "milestone": {"title": "v0.2", "due_on": "d"},
+        },
+        {"number": 8, "title": "b", "user": user("u")},
+    ]
+    data = parsed(GitHubReader(FakeApi({"/pulls": pulls})).list_pulls(REPO, "open", 10))["data"]
+    assert [p["milestone"] for p in data] == [{"title": "v0.2", "due_on": "d"}, None]
+
+
 def test_the_issue_list_leaves_out_pull_requests_and_keeps_milestones():
     found = [
         {"number": 1, "title": "a", "user": user("u"), "milestone": {"title": "v1", "due_on": "d"}},
