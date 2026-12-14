@@ -10,7 +10,7 @@
 | chat | /project_id | dispatcher のチャットアダプター、チャットアプリ。chat.py |
 | members | /project_id | 管理者の script（scripts/members.py）。worker が承認の関所で読む |
 | github_sim | /repo | worker（承認した GitHub への書き込みの模擬。M5）。github_sim.py |
-| rulesets | /project_id | scripts/rules.py（ルールの版、有効な印、案。M6）。Triage が読む |
+| rulesets | /project_id | scripts/rules.py（M6）。Triage が読み、collapse.py も書く |
 | event_archive | /event_key | Triage（担当のあるイベントの本文。M6、TTL 90 日）。影の評価が読む |
 
 認証は Entra ID のみ（ローカル認証は無効）。
@@ -35,6 +35,7 @@ from pydantic import BaseModel, ConfigDict
 
 from proactive_agent.archive import EVENT_ARCHIVE, CosmosEventArchive
 from proactive_agent.chat import CHAT, CosmosChatStore
+from proactive_agent.collapse import CosmosCollapseStore
 from proactive_agent.config import CosmosSettings
 from proactive_agent.github_sim import GITHUB_SIM, CosmosSimulatedGitHub
 from proactive_agent.members import MEMBERS, CosmosMemberStore
@@ -310,4 +311,6 @@ class Containers:
         self.members = CosmosMemberStore(database.get_container_client(MEMBERS))
         self.github = CosmosSimulatedGitHub(database.get_container_client(GITHUB_SIM))
         self.rules = CosmosRuleStore(database.get_container_client(RULESETS))
+        # 同じコンテナー（rulesets）に type=collapse の文書として置く。増設はしない
+        self.collapse = CosmosCollapseStore(database.get_container_client(RULESETS))
         self.archive = CosmosEventArchive(database.get_container_client(EVENT_ARCHIVE))

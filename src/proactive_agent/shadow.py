@@ -11,14 +11,22 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
 from proactive_agent.events import Urgency
 from proactive_agent.gateway import GatewayEvent
-from proactive_agent.rules import ProjectRules, TriageRule, apply_rules
+from proactive_agent.rules import (
+    LastWake,
+    ProjectRules,
+    TriageRule,
+    apply_rules,
+    collapse_key,
+    collapse_step,
+    collapsed_rule_id,
+)
 from proactive_agent.triage import TriageDecision
 
 Outcome = Literal["wake", "record", "ignore", "undetermined"]
@@ -83,17 +91,43 @@ def recorded_verdict(d: TriageDecision) -> Verdict:
     )
 
 
+# 再生の中だけで持つ「ルールと key ごとの、最後の wake」。Triage の collapse の状態（Cosmos DB）は
+# 読まない。再生する側（base と候補）ごとに空から始め、時刻の順に進める
+WakeLog = dict[tuple[str, str], LastWake]
+
+
+def _rule_verdict(rule: TriageRule, event: GatewayEvent, wakes: WakeLog) -> Verdict:
+    """ルールが決める判断。collapse のあるルールは、wakes の中の直前の wake と比べてまとめる。"""
+    if rule.collapse is not None:
+        key = collapse_key(rule.collapse, event)
+        if key is not None:
+            slot = (rule.rule_id, key)
+            window = timedelta(minutes=rule.collapse.window_minutes)
+            step = collapse_step(wakes.get(slot), event.event_key, event.time, window)
+            if step == "collapse":
+                return Verdict(
+                    decision="record",
+                    by="rule",
+                    rule_id=collapsed_rule_id(rule.rule_id),
+                    urgency=rule.urgency,
+                )
+            if step == "claim":
+                wakes[slot] = LastWake(event.event_key, event.time)
+    return Verdict(decision=rule.action, by="rule", rule_id=rule.rule_id, urgency=rule.urgency)
+
+
 def verdict_under(
     event: GatewayEvent,
     recorded: TriageDecision,
     org: Sequence[TriageRule],
     rules: ProjectRules,
     now: datetime,
+    wakes: WakeLog,
 ) -> Verdict:
+    """wakes は、この再生の中で collapse が見る、最後の wake。決めたルールが wake なら更新する。"""
     hit = apply_rules(event, org, rules.rules, now)
     if hit is not None and hit.rule.action != "triage":
-        rule = hit.rule
-        return Verdict(decision=rule.action, by="rule", rule_id=rule.rule_id, urgency=rule.urgency)
+        return _rule_verdict(hit.rule, event, wakes)
     if recorded.decided_by == "model":
         return Verdict(
             decision=recorded.decision,
@@ -117,6 +151,10 @@ def replay(
     """project_id の判断ログのうち、since 以降のものを、base と候補で再生する。
 
     重複（decided_by が dedupe）は数えない。ほかのプロジェクトの判断が混ざっていても除く。
+    collapse のあるルールは、再生の中だけで、received_at の順に「最後の wake」を持って、本番の
+    Triage と同じ式でまとめる（候補に collapse を足すと、wake が record になる行として出る）。
+    since より前のイベントと、本文がなく再生できないイベントは、その状態に入らない。なので、
+    期間の最初の wake と、再生できないイベントの直後は、本番よりまとめが少なく見える。
     candidate.version は、候補のルールから決めた版でなければならない。
     """
     if candidate.version is None:
@@ -131,6 +169,8 @@ def replay(
         ),
         key=lambda d: (d.received_at, d.event_key),
     )
+    base_wakes: WakeLog = {}
+    candidate_wakes: WakeLog = {}
     changed: list[ShadowRow] = []
     replayed = unreplayable = model_to_rule = rule_to_model = 0
     for d in mine:
@@ -139,8 +179,8 @@ def replay(
             unreplayable += 1
             continue
         replayed += 1
-        before = verdict_under(event, d, org, base, now)
-        after = verdict_under(event, d, org, candidate, now)
+        before = verdict_under(event, d, org, base, now, base_wakes)
+        after = verdict_under(event, d, org, candidate, now, candidate_wakes)
         model_to_rule += before.by == "model" and after.by == "rule"
         rule_to_model += before.by == "rule" and after.by == "undetermined"
         if before.decision == after.decision:

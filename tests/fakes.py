@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,7 +13,7 @@ from proactive_agent.events import InboxEvent
 from proactive_agent.gateway import GatewayEvent
 from proactive_agent.github_target import GitHubScope
 from proactive_agent.registry import Config, load_config, load_project_rules_file
-from proactive_agent.rules import ProjectRules, rules_version
+from proactive_agent.rules import LastWake, ProjectRules, rules_version
 from proactive_agent.store import RunRecord
 from proactive_agent.timer_service import TimerService
 from proactive_agent.timers import Timer, TimerConflict, TimerKind
@@ -173,15 +173,57 @@ class FakeArchive:
         self.events.setdefault(event.event_key, event)
 
 
+class FakeCollapse:
+    """Cosmos DB の collapse の状態と同じく、なければ作る、etag が合うときだけ置き換える。
+
+    before_claim は、claim が etag を比べる直前に走る。別の Triage が先に書いた場面を作る。
+    """
+
+    def __init__(self) -> None:
+        self.docs: dict[tuple[str, str, str], LastWake] = {}
+        self._version = 0
+        self.before_claim: Callable[[], None] | None = None
+        self.claims = 0  # 書けた回数
+
+    def _stamp(self, wake: LastWake) -> LastWake:
+        self._version += 1
+        return replace(wake, etag=f'"{self._version}"')
+
+    def put(self, project_id: str, rule_id: str, key: str, wake: LastWake) -> None:
+        """別の Triage が書いたことにする。"""
+        self.docs[(project_id, rule_id, key)] = self._stamp(wake)
+
+    def get(self, project_id: str, rule_id: str, key: str) -> LastWake | None:
+        return self.docs.get((project_id, rule_id, key))
+
+    def claim(
+        self, project_id: str, rule_id: str, key: str, wake: LastWake, seen: LastWake | None
+    ) -> bool:
+        if self.before_claim is not None:
+            hook, self.before_claim = self.before_claim, None
+            hook()
+        slot = (project_id, rule_id, key)
+        stored = self.docs.get(slot)
+        if (stored is None) != (seen is None) or (stored and stored.etag != seen.etag):
+            return False
+        self.docs[slot] = self._stamp(wake)
+        self.claims += 1
+        return True
+
+
 class FakeDecisions:
     def __init__(self) -> None:
         self.docs: dict[str, TriageDecision] = {}
         self.fail_replace_once = False
+        self.fail_create_once = False
 
     def get(self, event_key: str, decision_id: str) -> TriageDecision | None:
         return self.docs.get(decision_id)
 
     def create(self, decision: TriageDecision) -> bool:
+        if self.fail_create_once:
+            self.fail_create_once = False
+            raise RuntimeError("create の前に落ちた")
         if decision.id in self.docs:
             return False
         self.docs[decision.id] = decision
@@ -265,12 +307,13 @@ class Harness:
     model: FakeModel
     rules: FakeProjectRules
     archive: FakeArchive
+    collapse: FakeCollapse
 
 
 def make_harness(model: FakeModel | None = None) -> Harness:
     decisions, pending, inbox = FakeDecisions(), FakePending(), FakeInbox()
     model = model or FakeModel()
-    rules, archive = FakeProjectRules(seed_rules()), FakeArchive()
+    rules, archive, collapse = FakeProjectRules(seed_rules()), FakeArchive(), FakeCollapse()
     deps = TriageDeps(
         config=real_config(),
         decisions=decisions,
@@ -280,9 +323,10 @@ def make_harness(model: FakeModel | None = None) -> Harness:
         charter=lambda tenant, project: f"charter of {tenant}/{project}",
         rules=rules,
         archive=archive,
+        collapse=collapse,
         clock=lambda: NOW,
     )
-    return Harness(deps, decisions, pending, inbox, model, rules, archive)
+    return Harness(deps, decisions, pending, inbox, model, rules, archive, collapse)
 
 
 def github_event(

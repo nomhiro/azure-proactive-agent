@@ -14,6 +14,10 @@ rules:
       - { path: workflow_run.head_branch, same_as: repository.default_branch }
   action: wake
   urgency: high
+  # 同じワークフローの失敗が10分以内に続いたら、あとのものは record にまとめる（12.3、20章 B2）
+  collapse:
+    key: [repository.full_name, workflow_run.workflow_id, workflow_run.head_branch]
+    window_minutes: 10
 
 - rule_id: issue-p0-labeled
   layer: project

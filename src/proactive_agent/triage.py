@@ -16,7 +16,7 @@ import hashlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
@@ -24,7 +24,18 @@ from pydantic import BaseModel, ConfigDict
 from proactive_agent.events import InboxEvent, Urgency
 from proactive_agent.gateway import GatewayEvent, summarize
 from proactive_agent.registry import Config
-from proactive_agent.rules import Assignment, ProjectRules, RuleHit, apply_rules, route
+from proactive_agent.rules import (
+    Assignment,
+    LastWake,
+    ProjectRules,
+    RuleHit,
+    TriageRule,
+    apply_rules,
+    collapse_key,
+    collapse_step,
+    collapsed_rule_id,
+    route,
+)
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +44,9 @@ NO_PROJECT = "(none)"
 # 最大の確率がこれに届かないモデルの判断は record にする（設計書 4.2）。調整は M6 の評価で行う。
 CONFIDENCE_THRESHOLD = 0.6
 CHARTER_EXCERPT_CHARS = 2000
+# まとめる状態の書き込みで、他の Triage と続けてぶつかったときの上限。超えたら例外にして、
+# メッセージの再配信に任せる（判断はまだ保存していないので、やり直せる）
+MAX_COLLAPSE_ATTEMPTS = 5
 
 
 class TriageDecision(BaseModel):
@@ -59,6 +73,8 @@ class TriageDecision(BaseModel):
     confidence: float | None = None
     urgency: Urgency = "normal"
     reason: str
+    # wake を record にまとめたとき、まとめ先（同じ key で起こしたイベント）の event_key（20章 B2）
+    collapsed_into: str | None = None
     status: Literal["decided", "delivered"]
     # events のメッセージの sequence number。同じメッセージの再配信と、窓の外で再び届いた
     # 同じイベントを見分けるのに使う（再配信は同じ番号、届き直したものは新しい番号）。
@@ -120,6 +136,18 @@ class PendingStore(Protocol):
         ...
 
 
+class CollapseStore(Protocol):
+    """「ある key で最後に wake と決めたイベント」。key は (project, rule, collapse_key)。"""
+
+    def get(self, project_id: str, rule_id: str, key: str) -> LastWake | None: ...
+
+    def claim(
+        self, project_id: str, rule_id: str, key: str, wake: LastWake, seen: LastWake | None
+    ) -> bool:
+        """読んだ状態（seen。なければ None）から wake に書き換える。他が先に書いていたら False。"""
+        ...
+
+
 class InboxSender(Protocol):
     def send(self, event: InboxEvent) -> None: ...
 
@@ -150,6 +178,7 @@ class TriageDeps:
     charter: CharterReader
     rules: ProjectRulesSource
     archive: EventArchiveWriter
+    collapse: CollapseStore
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
 
@@ -248,13 +277,61 @@ def _decide(
     assert project is not None
     hit = apply_rules(event, org.org, project.rules, now)
     if hit is not None and hit.rule.action != "triage":
-        return _by_rule(scope, hit)
+        return _by_rule(scope, hit, event, deps)
     return _by_model(scope, event, assignment, hit, deps)
 
 
-def _by_rule(scope: dict, hit: RuleHit) -> TriageDecision:
+def _collapsed_into(
+    rule: TriageRule, event: GatewayEvent, project_id: str, deps: TriageDeps
+) -> LastWake | None:
+    """wake のルールが collapse を持ち、窓の中に同じ key の wake があるとき、そのまとめ先。
+
+    まとめないときは None。このイベントが起こす側なら、必要に応じて「最後の wake」を書く。
+    書くのは判断を保存するより前なので、落ちたあとの再処理は、自分の印（event_key が同じ）を
+    見て同じ答え（起こす）になる。他の Triage が同じ key を同時に書こうとしたら、etag が合わず
+    負けた側が読み直して、まとめる側に回る。起こすのはちょうど1件になる。
+    """
+    if rule.collapse is None:
+        return None
+    key = collapse_key(rule.collapse, event)
+    if key is None:
+        log.warning("ルール %s の collapse の key を作れない。まとめずに起こす", rule.rule_id)
+        return None
+    window = timedelta(minutes=rule.collapse.window_minutes)
+    mine = LastWake(event.event_key, event.time)
+    for _ in range(MAX_COLLAPSE_ATTEMPTS):
+        last = deps.collapse.get(project_id, rule.rule_id, key)
+        step = collapse_step(last, event.event_key, event.time, window)
+        if step == "collapse":
+            return last
+        if step == "pass" or deps.collapse.claim(project_id, rule.rule_id, key, mine, last):
+            return None
+    raise RuntimeError(
+        f"ルール {rule.rule_id} の collapse の状態を {MAX_COLLAPSE_ATTEMPTS} 回続けて書けない"
+    )
+
+
+def _by_rule(scope: dict, hit: RuleHit, event: GatewayEvent, deps: TriageDeps) -> TriageDecision:
     rule = hit.rule
     assert rule.action != "triage"
+    anchor = _collapsed_into(rule, event, scope["project_id"], deps)
+    if anchor is not None:
+        assert rule.collapse is not None
+        seconds = abs((event.time - anchor.at).total_seconds())
+        return TriageDecision(
+            **scope,
+            decision="record",
+            decided_by="rule",
+            rule_id=collapsed_rule_id(rule.rule_id),
+            urgency=rule.urgency,
+            collapsed_into=anchor.event_key,
+            reason=(
+                f"ルール {rule.rule_id}（{rule.layer}）は wake と決めたが、同じ key の wake "
+                f"（event_key={anchor.event_key}）が {seconds:.0f} 秒の差であり、"
+                f"{rule.collapse.window_minutes} 分の窓の中なので、1件にまとめて record にした"
+            ),
+            status="decided",
+        )
     return TriageDecision(
         **scope,
         decision=rule.action,

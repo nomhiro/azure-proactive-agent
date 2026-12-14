@@ -181,6 +181,7 @@ def main() -> None:
             charter=charter,
             rules=rules,
             archive=containers.archive,
+            collapse=containers.collapse,
         )
         log_token_identity(credential, TOKEN_SCOPE)
         log.info(

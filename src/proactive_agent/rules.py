@@ -12,11 +12,11 @@ import hashlib
 import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from fnmatch import fnmatchcase
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from proactive_agent.events import Urgency
 from proactive_agent.gateway import GatewayEvent, github_repo, resolve_path
@@ -107,6 +107,17 @@ class RuleMatch(BaseModel):
     where: list[Condition] = []  # すべて満たすとき当たる
 
 
+class Collapse(BaseModel):
+    """同じ key の wake が窓の中で続いたら、あとのものを record にまとめる（12.3、20章 B2）。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    # payload のドット区切りのパス。すべてのパスの値の組が同じなら「同じもの」とみなす。
+    # run の ID のように再実行で変わらない値を選ぶ（変わる値を入れると、まとまらない）
+    key: list[str] = Field(min_length=1)
+    window_minutes: int = Field(gt=0, le=24 * 60)
+
+
 class TriageRule(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -117,6 +128,8 @@ class TriageRule(BaseModel):
     urgency: Urgency = "normal"
     # learned だけが持つ。期限を過ぎたら当たらない（棚卸しで延ばすかを決める。4.2）
     expires_at: datetime | None = None
+    # action が wake のルールだけが持てる。なければ、当たるたびに起こす
+    collapse: Collapse | None = None
 
     @model_validator(mode="after")
     def _expiry_only_for_learned(self) -> TriageRule:
@@ -126,6 +139,25 @@ class TriageRule(BaseModel):
         elif self.expires_at is not None:
             raise ValueError(f"{self.rule_id}: expires_at を持てるのは learned だけ")
         return self
+
+    @model_validator(mode="after")
+    def _collapse_only_for_wake(self) -> TriageRule:
+        if self.collapse is not None and self.action != "wake":
+            raise ValueError(f"{self.rule_id}: collapse を持てるのは action が wake のルールだけ")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_collapse(self, handler: Any) -> dict[str, Any]:
+        """collapse のないルールは、項目ごと書かない。
+
+        版のハッシュ（rules_version）と、Cosmos DB の文書が、collapse を足す前と同じ内容になる。
+        項目を null で書くと、すでに有効な版のハッシュが変わって、版の検査が通らなくなる。
+        collapse のないルールだけの版は、古いコードでも読める。
+        """
+        data = handler(self)
+        if data.get("collapse") is None:
+            data.pop("collapse", None)
+        return data
 
     def matches(self, event: GatewayEvent) -> bool:
         return fnmatchcase(event.type, self.match.type) and all(
@@ -181,6 +213,56 @@ def validate_project_rules(rules: Sequence[TriageRule], org: Sequence[TriageRule
 @dataclass(frozen=True)
 class RuleHit:
     rule: TriageRule
+
+
+@dataclass(frozen=True)
+class LastWake:
+    """ある key で最後に wake と決めたイベント。etag は保存先が付ける（書き戻しの条件）。"""
+
+    event_key: str
+    at: datetime
+    etag: str | None = None
+
+
+CollapseStep = Literal["collapse", "claim", "pass"]
+
+
+def collapsed_rule_id(rule_id: str) -> str:
+    """まとめられた判断の rule_id。判断ログと影の評価の表示で、まとめられたことが分かる。"""
+    return f"{rule_id}:collapsed"
+
+
+def collapse_key(collapse: Collapse, event: GatewayEvent) -> str | None:
+    """まとめる単位のハッシュ。パスのどれかが値を持たなければ None（まとめない）。"""
+    values = [
+        [v for v in resolve_path(event.data or {}, path) if v is not None] for path in collapse.key
+    ]
+    if not all(values):
+        return None
+    canonical = json.dumps({"paths": collapse.key, "values": values}, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()[:32]
+
+
+def collapse_step(
+    last: LastWake | None, event_key: str, at: datetime, window: timedelta
+) -> CollapseStep:
+    """wake と決めたイベントを、直前の wake に対してどうするか。Triage と影の評価が同じ式を通る。
+
+    collapse  直前の wake から窓の中（ちょうど窓の長さも含む）にある。record にまとめる
+    claim     起こす。このイベントを「最後の wake」として記録する
+    pass      起こす。記録は変えない。自分がすでに記録した（落ちたあとの再処理）か、
+              記録より古いイベントが窓の外で遅れて届いた（記録を過去に戻さない）
+
+    窓は最後の wake から数える。まとめられたイベントは窓を延ばさないので、失敗が続いても
+    窓の長さごとに1回は起こす。
+    """
+    if last is None:
+        return "claim"
+    if last.event_key == event_key:
+        return "pass"
+    if abs(at - last.at) <= window:
+        return "collapse"
+    return "claim" if at > last.at else "pass"
 
 
 def route(event: GatewayEvent, assignments: list[Assignment]) -> list[Assignment]:

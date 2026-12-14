@@ -5,7 +5,8 @@
 # 版（org_version）はこのファイルの org を正規化した内容のハッシュで、判断ログに残る。
 # プロジェクトのルール（project と learned の層）は M6 から Cosmos DB に版で置く。seed の元は demo/rules/。
 #
-# 12.3 の「同じワークフローの失敗が10分以内に続いたら1件にまとめる」は M2 に入れていない（10章の試作項目）。
+# 12.3 の「同じワークフローの失敗が10分以内に続いたら1件にまとめる」は、ルールの collapse として
+# プロジェクトのルールに書く（demo/rules/demo.yaml の ci-default-branch-failed。20章 B2）。
 org:
   - rule_id: org-dependabot-critical
     layer: org

@@ -183,6 +183,9 @@ def describe_match(rule: TriageRule) -> str:
         operators = c.model_dump(exclude={"path"}, exclude_none=True)
         ((op, value),) = operators.items()
         parts.append(f"{c.path} {op} {value}")
+    if rule.collapse is not None:
+        keys, minutes = "、".join(rule.collapse.key), rule.collapse.window_minutes
+        parts.append(f"まとめる（{keys} が同じ wake を {minutes} 分に1件）")
     return "、".join(parts)
 
 

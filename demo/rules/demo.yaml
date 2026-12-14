@@ -33,7 +33,9 @@ rules:
     action: ignore
     urgency: low
 
-  # main の CI の失敗。外の人が起こせるのは、マージされたあとの main だけ
+  # main の CI の失敗。外の人が起こせるのは、マージされたあとの main だけ。
+  # 同じワークフローの失敗が10分以内に続いたら、あとのものは record にまとめる（12.3、20章 B2）。
+  # key に run の ID は入れない（再実行は同じ run の ID で、別の配信になる）
   - rule_id: ci-default-branch-failed
     layer: project
     match:
@@ -43,6 +45,9 @@ rules:
         - { path: workflow_run.head_branch, same_as: repository.default_branch }
     action: wake
     urgency: high
+    collapse:
+      key: [repository.full_name, workflow_run.workflow_id, workflow_run.head_branch]
+      window_minutes: 10
 
   # P0 のラベルは、ラベルを付けた人が許可したログインのときだけ起こす（ラベルを付けるには triage 以上の権限が
   # 要る）。許可したログインは config/assignments.yaml の allowed_loginsと同じにする。
