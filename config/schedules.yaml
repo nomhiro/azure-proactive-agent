@@ -34,5 +34,8 @@ projects:
           Morning brief. Report the pending events below to the project as one short summary:
           what happened since the last brief, what needs a person's attention first, and
           anything that looks stuck. You may read GitHub with the github_* read tools to check
-          open pull requests waiting for review, the CI state of the main branch, and P0 issues
-          without an assignee. Do not repeat what is already in memory unless it changed.
+          pull requests merged since the last brief, open pull requests waiting for review longer
+          than the charter allows, the CI state of the main branch, open issues in a milestone
+          due within 3 days (they may miss it), and P0 issues without an assignee. When a review
+          is stuck, mention the requested reviewer as @login (only logins the charter allows).
+          Do not repeat what is already in memory unless it changed.

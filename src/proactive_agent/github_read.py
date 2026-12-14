@@ -66,6 +66,18 @@ def _names(items: list[dict[str, Any]] | None, key: str = "name") -> list[str]:
     return [str(i[key]) for i in items or [] if key in i]
 
 
+def _commit_author(c: dict[str, Any]) -> dict[str, Any]:
+    """コミットの作者。GitHub のアカウントにつながっていればログインだけ。
+
+    つながっていないときだけ、git の名前を author_name に入れる（ログインではないので、
+    メンションに使えないことを項目の名前で分ける）。
+    """
+    login = _login(c.get("author"))
+    if login:
+        return {"author": login}
+    return {"author": None, "author_name": (c["commit"].get("author") or {}).get("name")}
+
+
 def first_line(message: str | None, limit: int = TITLE_CHARS) -> str | None:
     return clip((message or "").splitlines()[0] if message else None, limit)
 
@@ -258,10 +270,12 @@ class GitHubReader:
         data = {
             **_run_summary(run),
             "triggering_actor": _login(run.get("triggering_actor")),
+            # head_commit の作者は名前とメールだけで、ログインがない。名前は GitHub の表示名で、
+            # メンションには使えない。作者のログインは github_get_commit で引く
+            "actor": _login(run.get("actor")),
             "head_commit": {
                 "sha": (head.get("id") or "")[:7],
                 "message": clip(head.get("message"), BODY_CHARS),
-                "author": (head.get("author") or {}).get("name"),
             },
             "pull_requests": [p.get("number") for p in run.get("pull_requests") or []],
             "last_success_head_sha": last_success[0]["head_sha"][:7] if last_success else None,
@@ -298,8 +312,7 @@ class GitHubReader:
             [
                 {
                     "sha": c["sha"][:7],
-                    "author": _login(c.get("author"))
-                    or (c["commit"].get("author") or {}).get("name"),
+                    **_commit_author(c),
                     "at": (c["commit"].get("author") or {}).get("date"),
                     "message": first_line(c["commit"].get("message")),
                 }
@@ -326,7 +339,7 @@ class GitHubReader:
         commit = c["commit"]
         data = {
             "sha": c["sha"][:7],
-            "author": _login(c.get("author")) or (commit.get("author") or {}).get("name"),
+            **_commit_author(c),
             "at": (commit.get("author") or {}).get("date"),
             "message": clip(commit.get("message"), BODY_CHARS),
             "files": files,

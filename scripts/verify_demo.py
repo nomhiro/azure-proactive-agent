@@ -99,6 +99,22 @@ def cmd_thread(containers: Containers, args: argparse.Namespace) -> None:
         print(f"    {m.text[:600]!r}")
 
 
+def cmd_recent(containers: Containers, args: argparse.Namespace) -> None:
+    """--project の、--since-minutes 以内に書き込みのあったスレッドと、その間のメッセージ。"""
+    project = args.project or PROJECT
+    start = since(args)
+    for t in containers.chat.recent_threads(project, 30):
+        if t.last_message_at < start:
+            break
+        say(f"thread[{project}/{t.key}] {t.title!r}")
+        for m in containers.chat.recent_messages(project, t.id, 50):
+            if m.created_at < start:
+                continue
+            card = " [承認カード]" if m.approval else ""
+            print(f"  {m.created_at:%H:%M:%S} {m.author.kind}{card}")
+            print(f"    {m.text[:1500]!r}")
+
+
 def send_inbox(sb: ServiceBusClient, event: InboxEvent) -> None:
     message = ServiceBusMessage(
         event.model_dump_json(exclude_none=True),
@@ -195,11 +211,13 @@ def cmd_logs(containers: Containers, args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "command", choices=["decisions", "runs", "waiting", "thread", "ask", "approve", "logs"]
+        "command",
+        choices=["decisions", "runs", "waiting", "thread", "recent", "ask", "approve", "logs"],
     )
     parser.add_argument("--since-minutes", type=int, default=60)
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--key", default="")
+    parser.add_argument("--project", default="", help="recent: プロジェクト（既定は demo）")
     parser.add_argument("--text", default="")
     parser.add_argument("--thread-key", default="")
     parser.add_argument("--suspension-id", default="")
@@ -226,6 +244,7 @@ def main() -> None:
                 "runs": cmd_runs,
                 "waiting": cmd_waiting,
                 "thread": cmd_thread,
+                "recent": cmd_recent,
                 "logs": cmd_logs,
             }[args.command](containers, args)
     finally:

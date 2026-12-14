@@ -202,7 +202,7 @@ def run_api(failed_jobs: int = 1, log: str = "") -> FakeApi:
                 "head_commit": {
                     "id": "deadbeef12345",
                     "message": "割引の計算を変える\n\n詳細",
-                    "author": {"name": "nomhiro"},
+                    "author": {"name": "Display Name", "email": "x@example.com"},
                 },
                 "pull_requests": [{"number": 9}],
             },
@@ -228,6 +228,9 @@ def test_a_failed_run_comes_with_the_failed_step_and_the_end_of_the_log_in_one_c
         "FAILED tests/test_pricing.py::test_total",
     ]
     assert data["head_commit"]["sha"] == "deadbee"
+    # 先頭のコミットの作者は表示名しかないので出さない。メンションに使えるのはログインだけ
+    assert data["actor"] == "nomhiro"
+    assert "Display Name" not in json.dumps(data, ensure_ascii=False)
     assert data["last_success_head_sha"] == "0123456"
     assert data["pull_requests"] == [9]
     assert next(j for j in data["jobs"] if j["name"] == "lint")["log_tail"] is None
@@ -277,9 +280,9 @@ def test_file_history_asks_github_for_the_path_and_names_the_authors():
     ]
     api = FakeApi({"/commits": found})
     data = parsed(GitHubReader(api).recent_commits(REPO, "main", "src/shop/pricing.py", "", 10))
-    assert [(c["author"], c["message"]) for c in data["data"]] == [
-        ("alice", "価格を直す"),
-        ("Bob", "x"),
+    assert [(c["author"], c.get("author_name"), c["message"]) for c in data["data"]] == [
+        ("alice", None, "価格を直す"),
+        (None, "Bob", "x"),
     ]
     assert api.calls[0][1] == {"per_page": 10, "sha": "main", "path": "src/shop/pricing.py"}
 
