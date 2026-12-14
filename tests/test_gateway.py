@@ -194,6 +194,25 @@ def test_summary_carries_title_labels_sender_and_a_bounded_body():
     assert summary.count("あ") == 1000
 
 
+def test_summary_of_a_comment_carries_the_comment_not_the_issue_it_is_on():
+    """コメントのイベントには Issue の本文も入る。要約の本文はコメントにする（設計書 20.32）。"""
+    payload = {
+        "action": "created",
+        "issue": {
+            "number": 22,
+            "title": "不具合",
+            "body": "明細が 3 件のとき、合計が 1 円ずれる。",
+        },
+        "comment": {"body": "この作業は CI の secrets の権限待ちで止まっています"},
+        "repository": {"full_name": "a/b"},
+        "sender": {"login": "me"},
+    }
+    result, _, _ = post(payload, event="issue_comment")
+    summary = summarize(result.event)
+    assert "body: この作業は CI の secrets の権限待ちで止まっています" in summary
+    assert "明細が 3 件" not in summary
+
+
 def test_summary_of_a_workflow_run_carries_the_run_id_for_the_read_tools():
     """実機（A2）で、要約に run の ID がなく、エージェントが ID を知らずに読み取りを失敗した。"""
     payload = {

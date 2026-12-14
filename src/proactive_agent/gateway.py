@@ -236,7 +236,11 @@ _SUMMARY_FIELDS = (
     ("first_patched", ("alert.security_vulnerability.first_patched_version.identifier",)),
     ("sender", ("sender.login",)),
 )
-_BODY_PATHS = ("issue.body", "pull_request.body", "comment.body", "review.body")
+# 本文は、イベントそのものの文を先に探す。コメントやレビューのイベントには、それが付いた
+# Issue や PR の本文も入っている。Issue を先に探すと、コメントに何が書かれたかが要約に
+# 入らない（M7 の単位 C で、「止まっています」というコメントを、Triage のモデルも
+# エージェントも見ずに判断していた。設計書 20.32）
+_BODY_PATHS = ("comment.body", "review.body", "issue.body", "pull_request.body")
 
 
 def _has_null_patched_version(data: Mapping[str, Any]) -> bool:
