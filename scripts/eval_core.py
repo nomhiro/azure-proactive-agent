@@ -1,4 +1,4 @@
-"""単位 C の評価の、外に触れない部分（設計書 20.22）。
+"""単位 C の評価の、外に触れない部分（設計書 20.26）。
 
 台本（demo/eval/script.yaml）、実行の記録の型、イベントを項目に結びつける照合、静止の判定、
 指標の計算、報告の書き出し。Azure にも GitHub にも触れない。実行は scripts/eval_run.py。
@@ -143,7 +143,7 @@ class ItemState(BaseModel):
 
     @property
     def woke(self) -> bool:
-        """項目のイベントのどれかが wake なら起こした（設計書 20.23 の定義）。"""
+        """項目のイベントのどれかが wake なら起こした（設計書 20.27 の定義）。"""
         return any(e.decision == "wake" for e in self.events)
 
     @property

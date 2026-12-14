@@ -1,4 +1,4 @@
-"""単位 C の評価を、本物のシステムに対して実行する（M7、設計書 20.22）。
+"""単位 C の評価を、本物のシステムに対して実行する（M7、設計書 20.26）。
 
 demo/eval/script.yaml の 26 項目を順に 1 件ずつ起こし、Triage の判断、起きた run、チャットへの投稿を
 記録して、適合率と再現率を出す。実行は連絡してよい時間（平日の日本時間 10〜18 時）に、利用者が行う。
@@ -507,7 +507,7 @@ def act_manifest_baseline(ctx: Ctx, s: core.ScriptItem, t0: datetime) -> Exec:
         ],
     )
     exe.timeout_min = GRAPH_TIMEOUT_MIN
-    exe.notes.append("依存グラフの更新の run は、manifest の変更で出ると仮定した（20.27 の未確認）")
+    exe.notes.append("依存グラフの更新の run は、manifest の変更で出ると仮定した（20.31 の未確認）")
     return exe
 
 
