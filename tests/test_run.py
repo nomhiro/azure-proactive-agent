@@ -13,6 +13,7 @@ from fakes import (
     real_policy,
 )
 from fakes_outbox import FakeChat
+from proactive_agent.events import InboxEvent
 from proactive_agent.run import InvalidBatch, RunLimitExceeded
 from proactive_agent.run import run_batch as run_batch_with
 from proactive_agent.turns import AgentResponseError, Final, NeedsTools, ToolCall
@@ -188,6 +189,8 @@ def test_prompt_has_the_current_time_and_no_pending_section_outside_a_brief():
     run_batch([make_event("e1")], InMemoryStore(), agent, timezone=ZoneInfo("Asia/Tokyo"))
     prompt = agent.inputs[0]
     assert "Current time: 2026-12-11T09:00:00Z (UTC), 2026-12-11T18:00:00+09:00" in prompt
+    # 曜日は書く。モデルに日付から数えさせると、平日の昼を「時間外」と読み違えた（設計書 20.32）
+    assert "the project's timezone), Friday." in prompt
     assert "pending events" not in prompt
 
 
@@ -299,3 +302,42 @@ def test_waiting_stops_when_the_run_budget_is_spent(waits, monkeypatch):
         run_batch([make_event("e1")], InMemoryStore(), agent)
 
     assert waits == [30.0]  # 2 度目の failed は、残りの 10 秒では待たずに諦める
+
+
+def member_request(thread_key: str = "ask-1") -> InboxEvent:
+    return InboxEvent(
+        event_id=f"m-{thread_key}",
+        tenant_id="contoso",
+        project_id="demo",
+        kind="member_message",
+        actor_id="oid-1",
+        source="chat",
+        received_at=NOW,
+        text="今週のリリースに入りそうな PR は？",
+        thread_key=thread_key,
+    )
+
+
+def test_a_member_request_answered_only_in_the_final_text_is_still_posted_to_its_thread():
+    """答えを post_message に渡さずに終わっても、依頼した人に届く（設計書 20.32）。"""
+    agent = ScriptedAgent([Final("候補は PR #35 です。", None)])
+    result = run_batch([member_request()], InMemoryStore(), agent)
+    assert [(p.thread_key, p.text) for p in result.posts] == [("ask-1", "候補は PR #35 です。")]
+
+
+def test_a_member_request_already_answered_in_its_thread_gets_no_second_post():
+    agent = ScriptedAgent(
+        [
+            tool_turn(("c1", "post_message", {"thread_key": "ask-1", "text": "候補は #35"})),
+            Final("投稿しました。", None),
+        ]
+    )
+    result = run_batch([member_request()], InMemoryStore(), agent)
+    assert [(p.thread_key, p.text) for p in result.posts] == [("ask-1", "候補は #35")]
+
+
+def test_the_final_text_of_a_run_woken_by_github_is_not_posted():
+    """GitHub の出来事で起きた run の最後の応答（知らせなかった理由など）は、誰も待っていない。"""
+    agent = ScriptedAgent([Final("P0 ではないので知らせませんでした。", None)])
+    result = run_batch([make_event("e1")], InMemoryStore(), agent)
+    assert result.posts == ()

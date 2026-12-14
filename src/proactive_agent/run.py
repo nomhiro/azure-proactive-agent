@@ -19,6 +19,7 @@ from proactive_agent.memory import Memory, MemoryScope, MemoryStore
 from proactive_agent.timer_service import TimerService
 from proactive_agent.tools import (
     MAX_GATED_PER_TURN,
+    MAX_POST_CHARS,
     TOOLS,
     Post,
     PostBuffer,
@@ -114,7 +115,8 @@ def build_prompt(
         f"Project {memory.scope.project_id} (tenant {memory.scope.tenant_id}) has "
         f"{len(events)} new event(s). Handle all of them in this single run.",
         f"Current time: {now.astimezone(UTC):%Y-%m-%dT%H:%M:%SZ} (UTC), "
-        f"{local.isoformat(timespec='seconds')} ({timezone}, the project's timezone).",
+        f"{local.isoformat(timespec='seconds')} ({timezone}, the project's timezone), "
+        f"{local:%A}.",
     ]
     for path in CONTEXT_FILES:
         sections.append(f"## {path}\n{memory.read(path) or '(not found)'}")
@@ -306,6 +308,27 @@ def _start(agent: AgentPort, prompt: str, run_id: str, events: int) -> AgentTurn
     return agent.respond(conversation_id, prompt)
 
 
+def _reply_where_unanswered(
+    events: Sequence[InboxEvent], posts: PostBuffer, text: str, run_id: str
+) -> None:
+    """メンバーの依頼のスレッドに投稿がないまま run が終わったら、最後の応答をそこに書く。
+
+    モデルが答えを post_message に渡さず、最後の応答にだけ書いて終わることがある（M7 の単位 C の
+    r2 の項目 25。設計書 20.32）。依頼した人には何も届かない。依頼への返事は、このエージェントの
+    普段の出力で承認が要らない（12.1）ので、届けるのを worker が保証する。GitHub の出来事で起きた
+    run の最後の応答（「知らせなかった」理由など）は、誰も待っていないので書かない。
+    """
+    answered = {p.thread_key for p in posts.posts}
+    body = text.strip()[:MAX_POST_CHARS]
+    for key in dict.fromkeys(
+        e.thread_key for e in events if e.kind == "member_message" and e.thread_key
+    ):
+        if key in answered or not body:
+            continue
+        log.warning("run %s: 依頼のスレッド %s に投稿がない。最後の応答を書く", run_id, key)
+        posts.add(key, body)
+
+
 def _stop_sessions(agent: AgentPort, sessions: set[str], run_id: str) -> None:
     # 止めないと、アイドル時間が過ぎるまで session の課金が続く（設計書 4.9）。
     for session_id in sessions:
@@ -365,6 +388,8 @@ def run_batch(
             "承認待ちで中断" if suspended else "完了",
             round_trips,
         )
+        if not suspended:
+            _reply_where_unanswered(unique, posts, text, run_id)
         return RunResult(
             run_id, text, round_trips, tuple(tool_names), tuple(posts.posts), suspended
         )
