@@ -2337,12 +2337,44 @@ collapse のないルールは、`model_dump` で項目ごと出さない。`nul
 - **有効にする順番。** `collapse` を持つ版は、古い Triage には読めない（`extra="forbid"`）。先に `triage` をデプロイしてから、版を置いて有効にする。手順は、案を作り（`propose-from-yaml`）、影の評価を流し（`shadow`）、有効にする（`activate`）。別の版がすでに有効なので、`seed` は使えない。運用コンソールはローカルで動かすので、このブランチのコードで起動する。
 - **`checkout-demo` は変えていない。** `demo/rules/checkout-demo.yaml` に collapse を足したが、Cosmos DB の有効な版は変えていない。同じ手順で有効にするまで、まとまらない。
 
+**本番で確かめたこと（2026-12-14、主担当）。** 上の順番どおり、`triage` をデプロイしてから、案 `prop-6f8eab278675`（版 `158f403a5a2c`）を作った。影の評価は、再生 109 件のうち 2 件が wake から `record`（`ci-default-branch-failed:collapsed`）に変わると出した。00:16:24 の再実行（00:15:38 の 10 分以内）と、A2 の 20:42:03（20:35:58 の 10 分以内）である。A2 の 20:46:46 は、最後の wake の 20:35:58 から 10 分を過ぎているので wake のまま。過去の配信の控えに `workflow_run.workflow_id` があることも、これで分かった。`--accept-quieting` で有効にし、Triage が読み直すのを待ってから、もう一度 main の CI を落とした（PR #11、run 49186304990）。00:38:33 の失敗は wake で、エージェントは 3 往復で診断を投稿した。60 秒後に再実行し、00:39:52 の失敗は `ci-default-branch-failed:collapsed` の `record` になり、run は起きず、2 通目の投稿もなかった。状態の文書は、このとき初めて作られた（`create_item` の経路）。窓の外での置き換え（`replace_item` と etag）と、2 つの Triage の競合は、本番ではまだ起きていない。`checkout-demo` の有効な版は変えていない。証拠は `m7-evidence/b2-collapse-*.txt`。
+
 ### 20.24 20.22 の出典
 
 | 確かめたこと | 出典 | 済 / 抜粋 |
 |---|---|---|
 | etag は項目を更新するたびに変わる。`if-match` が現在の etag と合わなければ HTTP 412 で拒否する。replace では `if-match` を明示する。同じ論理パーティションへの同時の更新は、1 つだけが勝つ | [Transactions and optimistic concurrency control](https://learn.microsoft.com/azure/cosmos-db/database-transactions-optimistic-concurrency) | 済（2026-12-14）。単一リージョン書き込みのアカウントでの保証。このアカウントは 1 リージョン（`enableAutomaticFailover: false`） |
 | create は `if-match` を無視する（条件つきの create はない） | [RequestOptions.IfMatchEtag](https://learn.microsoft.com/dotnet/api/microsoft.azure.cosmos.requestoptions.ifmatchetag) | 済。なので「なければ作る」は、同じ id の create の失敗に頼る。既存の store が同じ使い方で、本物で動いている |
+
+### 20.25 B2: 12.1 の場面を本物で動かした結果
+
+2026-12-14（月）の 00:00Z から 00:42Z（日本時間 9:00 から 9:42、charter の連絡してよい時間の中）に、`demo`（`nomhiro/proactive-agent-demo`）で、B1 の `scripts/demo_scenarios.py` を使って動かした。時刻は UTC。承認する人は、サインインしている開発者本人（`demo` のリーダー）。証拠は、実行した場所の `m7-evidence`（`b2-` から始まる名前）に保存した。このリポジトリには入れていない。モデルのデプロイの容量を 300 にしたあと（20.19）で、この間の worker のログに、送り直し（`_TurnRetry`）と abandon は 1 件もない。
+
+| 場面（12.1） | きっかけ | run（往復、時間） | 結果 |
+|---|---|---|---|
+| 朝の brief | 本物のタイマー（00:00Z） | `d5796f6fadd334d1`（5 回、00:00:46 から 00:01:50） | brief のスレッドに 1 件。担当者のいない P0 #6、レビューが止まった PR #4、main の CI が revert で戻ったこと。#6 の担当者の承認カード。**マイルストーン（v0.2、期限 12-15、open の #5）に触れず、止まったレビューのレビュアーをメンションしなかった。** `checkout-demo` の brief（00:01:30、模擬の担当）は「新しい未読イベントなし」 |
+| 担当者の承認（brief の #6） | カードの承認（00:13:53） | 再開 `5ae0f2e2b1bf7c5f`（1 回） | 受領証まで 54 秒。#6 の担当者は `nomhiro`。スレッドに完了の投稿 |
+| main の CI の失敗 | PR #7 のマージ（00:15:17）、CI の失敗（00:15:26） | `69eee2090cdacb3e`（2 回、23 秒） | 落ちたテスト、期待値と実際の値、原因の変更を投稿。**コミットの作者を GitHub の表示名で書き、メンションしなかった**（下の 1） |
+| 同じ失敗の再実行（10 分以内） | 再実行（00:16:24） | `36c77d26e5932ba7`（2 回） | ほぼ同じ診断の 2 通目。Triage でまとめることにした（20.22） |
+| 直したあとの CI の失敗 | PR #11 のマージ、CI の失敗（00:38:33）と 60 秒後の再実行（00:39:52） | `5a59fd0d920027dd`（3 回、35 秒） | 診断に PR #11、コミット、`@nomhiro`。表示名は出ない。再実行は `collapsed` の record で、run なし |
+| Dependabot の critical | PR #9 で `certifi==2026.9.1` を宣言（00:19:39）、本物の警告（00:20:51） | `e1b393c1ae3ac146`（2 回、22 秒） | 組織の必須ルールで wake。パッケージ、`requirements.txt`、CVE と GHSA、影響する範囲 `< 2026.10.18`、修正版 `2026.10.18`、`@nomhiro`。警告の要約の項目（20.14）を、本物の配信で確かめた |
+| P0 の Issue | Issue #10 を担当者なしで作成（00:22:41） | `c230613d2864cc32`（**7 回**、41 秒） | 2 件の wake（opened、labeled）が 1 つの run。内容と、詳しそうな人（最近 `src/shop/pricing.py` を変えた `@nomhiro`）を投稿し、担当者の承認カード。承認（00:23:58）から受領証まで 19 秒、#10 の担当者は `nomhiro`、スレッドに完了 |
+| メンバーの依頼「今週のリリースに入りそうな PR は？」 | チャット（00:19:54） | `ce5d9058cb3c6109`（3 回、32 秒） | open の PR #4 を挙げ、レビュー待ちで今週入るかは未確定と答えた。マイルストーン v0.2 には触れなかった |
+| メンバーの依頼「PR #4 の様子を明日も見ておいて」 | チャット（00:20:39） | `688eb3c8d831dd5e`（2 回、24 秒） | brief が作った follow-up（12-15 00:00Z、PR #4 の再確認を含む）を見つけ、重複させないと答えた |
+| レビューが止まっている | 朝の brief | 上の brief | PR #4 の停滞は挙げたが、レビュアーをメンションしなかった。レビュアーの付け替えは作っていない（20.13） |
+
+**見つけて直したこと。**
+
+1. **コミットの作者に GitHub の表示名が出た。** `github_get_workflow_run` が、先頭のコミットの作者を `head_commit.author.name` で返していた。webhook と REST のこの項目は、名前とメールだけでログインがない。エージェントはそれを作者として投稿した。表示名はメンションに使えず、出す理由もない。run の起動者のログイン（`actor`）を返し、コミットの作者はログインがあればログインだけ、ないときだけ `author_name` に分けた（`github_read.py` の `_commit_author`）。
+2. **brief がマイルストーンとメンションを出さない。** `config/schedules.yaml` の demo の brief の指示に、期限が 3 日以内のマイルストーンの open の Issue と、止まったレビューのレビュアーの `@ログイン` を足した。charter にもメンションの取り決め（CI の失敗は PR の作者、止まったレビューはレビュアー、表示名は使わない）を足し、`seed_memory.py --only` で charter だけを置き直した。charter を直したあとの Dependabot と CI の投稿は `@nomhiro` をメンションした。**brief の指示の変更は、12-15 00:00Z の brief で確かめる。**
+3. **同じ失敗の 2 通目。** 20.22。
+
+**確かめていないこと。**
+
+- **直した brief（マイルストーンとメンション）。** worker のデプロイ（00:27Z）のあと、brief はまだ動いていない。12-15 00:00Z に見る。
+- **往復の上限。** P0 #10 の run は 7 回（上限 8）。読み取りを 4 回（Issue、コミットの一覧 2 回、コミット 1 件）重ねた。上限に当たれば run は失敗して再配信される（20.13 と同じ扱い）。unit C の run で、上限に当たる頻度を数える。
+- **レビュアーの付け替え。** 作っていない（20.13）。
+- **`checkout-demo` の 10 分のまとめ。** 版を変えていない（20.23）。
 
 ## 参考
 
