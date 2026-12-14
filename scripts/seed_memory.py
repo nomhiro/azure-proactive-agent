@@ -3,8 +3,9 @@
 charter.md はエージェントが書けないファイルなので、プロジェクトのオーナーの作業として
 ここから直接置く。既にあるファイルは、--overwrite を付けない限り上書きしない。
 
---only で、置くファイルを名前で絞る（例: --only contoso/demo/charter.md）。--overwrite と一緒に使えば、
-エージェントが書いた index.md などを巻き込まずに、charter だけを置き直せる。
+--only で、置くファイルを名前で絞る（例: --only contoso/demo/charter.md）。
+--overwrite と一緒に使えば、エージェントが書いた index.md などを巻き込まずに、charter だけを
+置き直せる。
 
 使い方: uv run python scripts/seed_memory.py [--overwrite] [--only <name>]...
 """
