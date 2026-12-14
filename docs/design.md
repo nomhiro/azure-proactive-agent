@@ -730,7 +730,7 @@ D1 の決定により、ブログの事例は開発プロジェクトの進行�
 | `issues` の作成とラベル付け（上以外） | モデルが判断する。担当者のいない不具合の報告は起こし、質問や議論は記録だけにする | 判断モデル |
 | `issue_comment` | モデルが判断する。作業が止まっているという報告は起こす | 判断モデル |
 
-M2 の実装（`config/rules.yaml`、15章）は、この表のうち、同じワークフローの失敗を10分で1件にまとめるルール以外を入れた。**このまとめは M3 では作っていない。** まとめるのに要るのはタイマーではなく Triage の状態（同じワークフローの直前の失敗を覚えておくこと）なので、M6 か M7 で扱う（16.5）。`pull_request` はマージ（`pull_request.merged` が true）と作成を記録だけにしている。
+M2 の実装（`config/rules.yaml`、15章）は、この表のうち、同じワークフローの失敗を10分で1件にまとめるルール以外を入れた。**このまとめは M7 の単位 B2 で作った（20.22）。** ルールに `collapse`（まとめる単位の payload のパスと、窓の分）を持たせ、Triage が「その key で最後に wake と決めたイベント」を Cosmos DB に覚える。窓の中で同じ key の wake が続いたら、あとのものは `record`（`rule_id` は `<ルール>:collapsed`）にして、brief には載せる。窓は最後の wake から数える。`demo/rules/demo.yaml` と `checkout-demo.yaml` の `ci-default-branch-failed` に、窓 10 分を書いた。影の評価の再生は、再生の中だけで同じ式を通す。`pull_request` はマージ（`pull_request.merged` が true）と作成を記録だけにしている。
 
 GitHub の本文（Issue、PR、コメント、CI のログ）は、すべて外から来たデータとして扱う。GitHub のコメントに「エージェントへ: ○○して」と書かれていても、エージェントへの指示にはしない。エージェントに頼みごとができるのは、Teams のチャネルのメンバーだけである。公開リポジトリでは誰でもコメントを書けるので、この区別が要る。M7 では、payload の `author_association` が OWNER、MEMBER、COLLABORATOR のときだけ、起こす・モデルに回すルールにした（`demo/rules/demo.yaml`、20.1）。外の人の Issue は記録だけ、コメントは捨てる。
 
@@ -1295,7 +1295,7 @@ A の run の中で、エージェントが起きたフォローアップ自身�
 - **起きたフォローアップが dead-letter になったら `done` にして閉じる。** 失敗した run の timer を `active` のまま残さない。
 - **arm に失敗したバッチは、全体を abandon して後退する。** 一部だけを run にしない。
 - **プロジェクトのタイムゾーンは `config/schedules.yaml` から取る。** プロンプトの現在時刻の表示だけに使う。cron の解釈は schedule ごとの `timezone`。
-- **12.3 の「同じワークフローの失敗を10分で1件にまとめる」は M3 に入れなかった。** まとめるのに要るのはタイマーではなく Triage の状態なので、M6 か M7 に回す。
+- **12.3 の「同じワークフローの失敗を10分で1件にまとめる」は M3 に入れなかった。** まとめるのに要るのはタイマーではなく Triage の状態なので、M6 か M7 に回した。M7 の B2 で作った（20.22）。
 - **4.5 の「毎回の run の最初に保留イベントを読む」は、brief だけにした。** どの run が既読にするかを決める必要があるため。広げるのは後の課題。
 - **予約メッセージには TTL を設定しない。** TTL は送信時刻でなく enqueue 時刻（＝期限）から数えるので、遠い期限でも先に減らない。M3 は設定せず、キューの既定に任せる（16.7）。
 
@@ -1769,6 +1769,8 @@ M6 の単位 A では、ルールの更新の中身（版、影の評価、提�
 | active | `version`、`history`（`Activation` の並び。`kind` は seed、activate、rollback。`at`、`by`、`from_version`、`to_version`、`reason`、`proposal_id`）。置き換えは `_etag` と `If-Match` で行い、競合は `RuleConflict` |
 | proposal | `base_version`、`candidate_version`、`rules`（候補の全体）、`origin`（human、aggregation）、`evidence`、`shadow`（影の評価の結果）、`status`（draft、evaluated、activated） |
 
+**ルールの collapse（M7 の B2）。** `TriageRule` の任意の項目で、`action` が `wake` のルールだけが持つ。`key`（payload のパスの並び）と `window_minutes`。collapse のないルールは `model_dump` に項目を出さないので、M6 で作った版のハッシュは変わらない（20.22）。
+
 **判断ログ。** `TriageDecision` に `org_version`、`project_version`、`model_choice` を足した。`ruleset_version` は `"<org_version>+<project_version または ->"`（担当がなければ `-`）。`model_choice` はモデルが選んだ判断そのもので、しきい値に届かず `record` に倒した判断や、拒否と区別するために持つ。M6 より前の判断には、この3つがない。
 
 **イベントの控え。** `event_archive` は `event_key` で引き、`GatewayEvent` をそのまま持つ。担当のあるイベントだけを置く（担当なしで捨てるものは置かない）。TTL はコンテナーの既定の 7,776,000 秒（90 日）で、すでにあれば置かないので、再配信で期限は延びない。
@@ -2152,7 +2154,7 @@ Dependabot の警告の読み取りは作っていない（20.11）。
 | 場面 | 起こし方 | 確かめられること | 確かめられないこと |
 |---|---|---|---|
 | 朝の brief | `seed-brief`（B1 で実行済み、20.16）。月曜 00:00Z の予約が自動で動く | マージされた PR（#3）、レビュー待ち（#4）、main の CI の状態、期限が近いマイルストーン（v0.2、期限 12-15）と open の Issue（#5）、担当者のいない P0（#6）を、1 本の要約にするか | 「間に合いそうにない」の判断は、期限と open の Issue の数だけで、進み具合の指標はない。前日の動きは 1 つのマージ済み PR だけなので、「前の brief と重ならない」ことは見られない |
-| main の CI が落ちた | `ci-fail`。そのあと `ci-revert` | 失敗のイベントで wake、ログを読んで原因（`test_discount_rounds_down`、`apply_discount(999, 10)` が 899）と、落とした変更を挙げ、直前の PR の作者をメンションするか。連絡してよい時間の中で投稿するか（20.11 の最後の項目） | 作者は `nomhiro` だけなので、「複数人から作者を選ぶ」は見られない。**12.3 の「同じワークフローの失敗が 10 分以内に続いたら 1 件にまとめる」は、まだ決めていない。月曜の CI の実行（B2）で、失敗 1 回あたりの wake の件数を見てから決める。** A2 では、同じ run を再実行すると 2 回目の wake になった（20.10 の 11）ので、再実行は別の失敗として数える |
+| main の CI が落ちた | `ci-fail`。そのあと `ci-revert` | 失敗のイベントで wake、ログを読んで原因（`test_discount_rounds_down`、`apply_discount(999, 10)` が 899）と、落とした変更を挙げ、直前の PR の作者をメンションするか。連絡してよい時間の中で投稿するか（20.11 の最後の項目） | 作者は `nomhiro` だけなので、「複数人から作者を選ぶ」は見られない。**12.3 の「同じワークフローの失敗が 10 分以内に続いたら 1 件にまとめる」は、B2 の実測（再実行で 46 秒後に 2 回目の wake）を見て作った（20.22）。** A2 では、同じ run を再実行すると 2 回目の wake になった（20.10 の 11）。まとめるルールを有効にしたあとは、窓の中の再実行は `record` になる |
 | P0 の Issue に担当者がいない | `p0` | wake、Issue と履歴の読み取り、チャットへの報告、担当の案のカード。承認すると本物の担当者が付く（A2 で確かめた） | 「詳しそうなメンバー」は、メンバーが 1 人で、`nomhiro` しか挙がらない。担当者にできるのは `allowed_logins`（`nomhiro` だけ） |
 | レビューが止まっている | `seed-brief` が作った PR #4（作者は書き込み用 App のボット、レビュアーは `nomhiro`）。charter のしきい値は 30 分 | 朝の brief が、レビュー待ちが 30 分を超えた PR を挙げ、レビュアー（`nomhiro`）をメンションするか | **レビュアーの付け替えは確かめない。** 付け替えの書き込みのツールがなく（M5 で作ったのは担当者の設定とコメントだけ。12.4）、付け替える相手になるアカウントもない。この場面が見るのは「止まった PR を挙げて、レビュアーをチャットでメンションする」まで。ボットが作った PR のイベントは `ignore-bot-sender-type` で捨てられるので、brief は `github_list_pulls` で見つけるしかない |
 | 重大な脆弱性の警告 | `dependabot`（`certifi==2026.9.1`、GHSA-6q48-6c7w-9gw2 / CVE-2026-144304、critical、修正版は 2026.10.18） | 組織の必須ルール `org-dependabot-critical` で wake、影響する依存（パッケージ名、manifest、範囲）と修正版の有無を報告するか | 本物の警告が出なければ確かめられない。**出なかったときは、運用コンソールの雛形（12.6 の 1）で代える。** 代えたときは、ブログにも「本物の警告ではなく雛形」と書く。待つ時間は、PR のマージから 30 分とする（依存グラフの更新にかかる時間はドキュメントにない）。修正版がない場合の見せ方は、`python-jose==3.5.0`（GHSA-3qf3-8w2g-rqmx、critical、修正版なし）で別に起こせるが、B2 で 1 つ目が動いてからにする。組織のルールは action を問わない（`dependabot_alert.*`）ので、critical の警告の `dismissed`、`fixed`、`reopened` も wake になるはず（規則から読んだ。実測していない）。`--remove` のあとにも wake が来うる |
@@ -2184,7 +2186,7 @@ Dependabot の警告の読み取りは作っていない（20.11）。
 - **週末の run の `server_error`（20.16 の f）。** 調べて直した（20.19）。原因はモデルのデプロイの容量（10）で、2026-12-12 22:33Z に容量を 300 にした。
 - **月曜 00:00Z に `demo` で 2 つのイベントが同時に届くこと。** brief と P0 #6 の follow-up を、1 つの run にまとめて処理するか、別々か。見られない。
 - **brief が PR #4 を見つけるか。** PR #4 はボットが作ったので、イベントは pending にない。`github_list_pulls` を呼び、`github_get_pull` で依頼の時刻を見るかは、エージェント次第。月曜の結果で分かる。
-- **12.3 の「10 分以内に続いたら 1 件にまとめる」。** 未決（20.15）。
+- **12.3 の「10 分以内に続いたら 1 件にまとめる」。** B2 で作った（20.22）。有効にする手順と、確かめていないことは 20.23。
 
 ### 20.18 B1 の出典
 
@@ -2269,6 +2271,78 @@ Dependabot の警告の読み取りは作っていない（20.11）。
 | Responses のつなぎ方は `previous_response_id` か `conversation`。`previous_response_id` の鎖は、`agent_session_id` を付けないと新しい sandbox に着きうる | [Manage hosted agent sessions](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-sessions) | 済。実測では、鎖は `agent_session_id` なしでも同じ session に留まった |
 | hosted agent の session のログは `GET .../agents/{name}/sessions/{session_id}:logstream`（SSE）で読める | [Manage hosted agents（ログ）](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-agent#view-logs-and-monitor)、[Monitor hosted agent logs](https://learn.microsoft.com/azure/foundry/agents/how-to/monitor-hosted-agent-logs) | 済。実測で読めた |
 | conversation で進めた応答からの分岐が 400 になること、ホストが例外を `server_error` に伏せること、429 が stream の中に来ること | Learn に記述なし | 実測（試作のログ）。ホストのコードは `agent_framework_foundry_hosting` 1.0.0b261208 の `_PUBLIC_STREAM_FAILURE_MESSAGE` |
+
+### 20.22 B2: 同じワークフローの失敗をまとめる
+
+**測ったこと。** 2026-12-14、`demo`（`nomhiro/proactive-agent-demo`）で、main の CI を落としたあと、同じ run を再実行した。run 49183764437 の失敗の完了は 00:15:38 で、Triage がルール `ci-default-branch-failed` で wake と決め、エージェントがチャットのスレッドに診断を投稿した（00:16:03）。再実行（attempt 2）は 00:16:24 に失敗し、もう一度 wake になり、ほぼ同じ診断が 46 秒後（00:16:49）に同じスレッドに載った。証拠は、実行した場所の `m7-evidence/b2-ci-rerun-*.txt`。このリポジトリには入れていない。
+
+| wake | run | 時間 | 往復 | ツール |
+|---|---|---|---|---|
+| 1 回目（00:15:38 の失敗） | `69eee2090cdacb3e` | 00:15:40 から 00:16:03（23 秒） | 2 | `github_get_workflow_run`、`list_threads`、`post_message` |
+| 2 回目（00:16:24 の再実行） | `36c77d26e5932ba7` | 00:16:27 から 00:16:49（22 秒） | 2 | 同じ 3 つ |
+
+同じ原因の失敗に、run が 2 つ走り、投稿が 2 件になった。再実行は別の配信なので `event_key` も別になり（20.10 の 11）、Triage の重複の除去（同じ `event_key` を捨てる）には当たらない。run 1 回あたりのトークンは、この 2 件では測っていない。往復ごとに履歴を全部送り直すので、入力は往復の数の 2 乗で増える（20.19 の 2）。
+
+**決めたこと。まとめるのは Triage で、エージェントではない。** 2 件目にエージェントが「さっきと同じ」と気づく作りでも、run を起こす費用はもう払っている（往復 2 回、GitHub の読み取り、モデルの入力）。判断も、スレッドの中身とモデルの確率に依る。同じ入力でも確率は揺れる（`decisions_client.py` の先頭。0.83 と 0.74）。Triage のルールなら、費用を払う前に決まる。同じイベントと同じ状態からは同じ判断になり、テストと影の評価で確かめられる。まとめた失敗は捨てずに `record` にするので、`pending` に残り、朝の brief には載る。
+
+**ルールの形。** `TriageRule` に `collapse`（任意）を足した。`action` が `wake` のルールだけが持てる。
+
+```yaml
+- rule_id: ci-default-branch-failed
+  ...
+  action: wake
+  collapse:
+    key: [repository.full_name, workflow_run.workflow_id, workflow_run.head_branch]
+    window_minutes: 10
+```
+
+`key` は payload のパスで、値の組が同じなら「同じワークフロー」とみなす。run の ID は入れない。入れると、別の run の同じワークフローの失敗がまとまらない。パスのどれかが値を持たないときは、まとめずに起こす（まとめ損なうより、起こしすぎる側に倒す）。`rules.py` の `collapse_key`（key のハッシュ）と `collapse_step`（直前の wake に対する扱い）は純粋関数で、Triage と影の評価が同じものを通る。
+
+collapse のないルールは、`model_dump` で項目ごと出さない。`null` で出すと、すでに有効な版のハッシュ（19.2）が変わり、`RuleVersion` の検査が通らなくなる。テストで、collapse を足す前に作った版（`verify-m6`、`verify-m6-v2`）と org の版のハッシュを固定した。
+
+**判断の形。** まとめられた判断は、`decision=record`、`decided_by=rule`、`rule_id=<ルール>:collapsed`、`collapsed_into`（まとめ先の wake の `event_key`。`TriageDecision` に足した任意の項目）、理由に「何秒の差で、何分の窓の中なので、1 件にまとめた」。`decided_by` は増やさない（古い読み手が読めなくなる）。`pending` には、この理由つきで置く。
+
+**状態の置き場所。** 「ある key で最後に wake と決めたイベント」（`event_key` と時刻）だけを持つ。
+
+| 案 | 判断 |
+|---|---|
+| `decisions` への問い合わせ | 採らない。`/event_key` のパーティションをまたぐ問い合わせで、読んでから書くまでの間に別の Triage が同じ key の wake を足せる。それを防ぐ手段がなく、2 件とも起こしうる |
+| プロジェクトごとの 1 文書（key から最後の wake への対応表）、etag つき | 採らない。同じプロジェクトの無関係な key 同士の書き込みがぶつかる。key の数だけ文書が膨らみ、古い key を消す処理が要る |
+| **key ごとの 1 文書、etag つき（採った）** | 文書の id は (rule_id, key) のハッシュ。なければ作る、あれば読んだ etag が合うときだけ置き換える。ぶつかるのは同じ key の 2 件だけで、これが決めたい競合そのもの |
+
+置き場所は `rulesets`（`/project_id`）の `type=collapse` の文書にした（`collapse.py`）。新しいコンテナーを足すと `azd provision` が要るので避けた。Triage の Managed Identity はアカウントのスコープでデータの書き込みのロールを持つので、ロールは足していない。`rulestore.py` の問い合わせはすべて `type` で絞っているので、混ざって読まれない。代わりに、実行時の状態がルールの版と同じコンテナーに入る。文書の数はイベントの数でなく、別のワークフローの数で増えるので、消す仕組み（TTL）は置かない。気になるなら、TTL つきの専用のコンテナーへ移せる（`azd provision` が要る）。
+
+**流れ。** `_decide` は、wake と決めたルールに collapse があれば、判断を保存する前に次を行う。
+
+1. key を作る。作れなければ、まとめずに起こす。
+2. 状態を読んで、`collapse_step` で決める。直前の wake が自分（同じ `event_key`）なら、起こす（書かない）。窓の中（ちょうど窓の長さも含む）なら `record` にまとめる。窓の外なら起こし、状態を自分に書き換える。窓の外でも、状態より古いイベントが遅れて届いたときは、起こすが状態は書き換えない（過去に戻さない）。
+3. 書き換えが他の Triage とぶつかったら、読み直して 2 に戻る。5 回続けて負けたら例外にして、メッセージの再配信に任せる（判断はまだ保存していない）。
+
+窓は、最後の wake から数える。まとめられたイベントは窓を延ばさないので、失敗が続いても、窓の長さごとに 1 回は起こす。時刻は、判断した時刻（`clock`）でなく、イベントの `time`（Ingest が受け付けた時刻）で比べる。判断がイベントと状態だけで決まり、再配信の遅れに左右されない。
+
+**冪等性。** 判断は、判断ログに保存した時点で確定する（`triage.py` の先頭）。保存した判断があれば、状態は見ない。なので、再配信は、窓が過ぎたあとでも最初の判断をそのまま返す（テスト `test_a_redelivered_event_gets_the_decision_it_got_the_first_time`）。状態を書いたあと、判断を保存する前に落ちたときは、状態に自分の印（`event_key`）が残っている。再配信はそれを見て、同じ答え（起こす）になる。この印を見ずに窓だけで決めると、自分の印を「直前の wake」とみなして、自分をまとめてしまう（その key の wake が 1 件も出ない）。
+
+**受け入れた競合（1 つ）。** 状態を書いたあと、判断を保存する前に落ち、その `events` のメッセージが再配信されないまま dead-letter に入ると（`events` キューは `maxDeliveryCount` を指定しておらず、Service Bus の既定）、そのイベントは wake にならない。窓の中の後続のイベントは、起こさなかった wake にまとめられる。窓（10 分）のあいだ、その key の wake が出ない。dead-letter は見える場所に残り、まとめられたものは `record` として brief に載る。起こしすぎを避ける代わりに、まれに窓の分だけ起こし損ねる。claim の取り消しやリースは入れていない。リースの時間を決めると、その間に落ちたときの扱いが別の競合になる。
+
+次の 2 つは競合に見えるが、起こす件数は設計どおり。2 つの Triage が同じ key で同時に書こうとしたときは、etag で 1 つだけが勝ち、負けた側は読み直してまとめる側に回る。状態より古いイベントが窓の外で遅れて届いたときは、そのイベントの窓の中に wake がないので、起こす（その分、1 件多く起こす）。
+
+**影の評価（再生）の扱い。** 本番の状態（Cosmos DB）は読まない。再生の中だけで、base と候補のそれぞれが、空の状態から `received_at` の順に「最後の wake」を持ち、本番と同じ `collapse_step` でまとめる。候補に collapse を足すと、wake が `record`（`<ルール>:collapsed`）になる行が出る。緊急度が `high` の wake なら「要注意」になり、有効にするのに `--accept-quieting` が要る。限界は 2 つ。期間（`since`）より前のイベントと、本文がなく再生できないイベントは状態に入らないので、期間の最初の wake と、再生できないイベントの直後は、本番よりまとめが少なく見える。base と候補に同じ collapse があれば、差は出ない。
+
+**確かめたこと。** `pytest` 769 件（745 件から 24 件増えた）、ruff の check と format が通る。`tests/test_collapse.py` が見るのは、最初の失敗、窓の中、窓の外（窓は最後の wake から数える）、ちょうど窓の長さ、別のワークフロー、key を作れない場合、再配信（窓が過ぎたあとを含む）、別のメッセージとして届いた同じイベント、状態を書いたあとに落ちた再配信、空の状態と期限切れの状態での 2 つの Triage の競合、状態より古い遅れたイベント、書き込みが続けて負けたとき、再生（足したとき、同じとき、順番を入れ替えたとき、本文がないとき）、版のハッシュの固定、`CosmosCollapseStore` の etag の扱い。コードの一部を壊して（自分の印を見ない、`collapse` 項目を常に出す）、落ちることを確かめた。**Cosmos DB のコンテナーはテストの偽物で、本物の `create_item` と `replace_item`（etag）は動かしていない。**
+
+### 20.23 20.22 で確かめていないこと、有効にする手順
+
+- **本物の Cosmos DB での etag の競合。** `CosmosCollapseStore` は、`create_item` の `CosmosResourceExistsError` と、`replace_item`（`IfNotModified`）の `CosmosAccessConditionFailedError` を負けとして扱う。既存の store（`CosmosTimerStore`、`CosmosRuleStore`）と同じ使い方だが、この store 自体は実機で動かしていない。
+- **本物の webhook の `workflow_run.workflow_id`。** GitHub のドキュメントでは確かめていない。実際の配信（`github_app.py deliveries`）で、この項目があることを確かめる。なければ key を作れず、まとめずに起こす（警告のログ「collapse の key を作れない」）。console の `ci-failed` の雛形には `workflow_id` がないので、雛形を送ってもまとまらない。
+- **有効にする順番。** `collapse` を持つ版は、古い Triage には読めない（`extra="forbid"`）。先に `triage` をデプロイしてから、版を置いて有効にする。手順は、案を作り（`propose-from-yaml`）、影の評価を流し（`shadow`）、有効にする（`activate`）。別の版がすでに有効なので、`seed` は使えない。運用コンソールはローカルで動かすので、このブランチのコードで起動する。
+- **`checkout-demo` は変えていない。** `demo/rules/checkout-demo.yaml` に collapse を足したが、Cosmos DB の有効な版は変えていない。同じ手順で有効にするまで、まとまらない。
+
+### 20.24 20.22 の出典
+
+| 確かめたこと | 出典 | 済 / 抜粋 |
+|---|---|---|
+| etag は項目を更新するたびに変わる。`if-match` が現在の etag と合わなければ HTTP 412 で拒否する。replace では `if-match` を明示する。同じ論理パーティションへの同時の更新は、1 つだけが勝つ | [Transactions and optimistic concurrency control](https://learn.microsoft.com/azure/cosmos-db/database-transactions-optimistic-concurrency) | 済（2026-12-14）。単一リージョン書き込みのアカウントでの保証。このアカウントは 1 リージョン（`enableAutomaticFailover: false`） |
+| create は `if-match` を無視する（条件つきの create はない） | [RequestOptions.IfMatchEtag](https://learn.microsoft.com/dotnet/api/microsoft.azure.cosmos.requestoptions.ifmatchetag) | 済。なので「なければ作る」は、同じ id の create の失敗に頼る。既存の store が同じ使い方で、本物で動いている |
 
 ## 参考
 
