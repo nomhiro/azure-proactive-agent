@@ -22,6 +22,10 @@ log = logging.getLogger(__name__)
 
 RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
 MAX_ATTEMPTS = 3
+# ingest とチャットアプリは 0 台まで縮む。起き上がりは組み込みの認証まで含めて 30 秒を超えた
+# （2026-12-16 の 8:00、33 秒）。1 回の待ちはそれより長くし、切れたらやり直す。
+# どちらの入口も、同じ ID の再送で記録や書き込みが増えない。
+DEFAULT_TIMEOUT_SECONDS = 90.0
 
 
 class SimHttpError(Exception):
@@ -48,9 +52,16 @@ class _Bearer:
         url = f"{self._base}{path}"
         for attempt in range(1, MAX_ATTEMPTS + 1):
             token = self._credential.get_token(self._scope).token
-            response = self._http.request(
-                method, url, headers={"Authorization": f"Bearer {token}"}, **kwargs
-            )
+            try:
+                response = self._http.request(
+                    method, url, headers={"Authorization": f"Bearer {token}"}, **kwargs
+                )
+            except httpx.TransportError as error:
+                if attempt == MAX_ATTEMPTS:
+                    raise
+                log.warning("%s に届かなかった（%s）。やり直す", url, type(error).__name__)
+                time.sleep(2**attempt)
+                continue
             if response.status_code in RETRY_STATUS and attempt < MAX_ATTEMPTS:
                 log.warning("%s が HTTP %d を返した。やり直す", url, response.status_code)
                 time.sleep(2**attempt)
@@ -69,7 +80,7 @@ class HttpWorkplaceIngest:
         credential: TokenCredential,
         *,
         http: httpx.Client | None = None,
-        timeout_seconds: float = 30,
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     ) -> None:
         self._bearer = _Bearer(base_url, audience, credential, http, timeout_seconds)
 
@@ -85,7 +96,7 @@ class HttpSimChat:
         credential: TokenCredential,
         *,
         http: httpx.Client | None = None,
-        timeout_seconds: float = 30,
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     ) -> None:
         self._bearer = _Bearer(base_url, audience, credential, http, timeout_seconds)
 

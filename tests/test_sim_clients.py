@@ -121,6 +121,31 @@ def test_the_ingest_client_retries_server_errors_and_raises_on_a_refusal():
     assert caught.value.status == 403
 
 
+def test_a_timeout_while_the_entrance_wakes_up_is_retried_with_the_same_body():
+    bodies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        if len(bodies) < 3:
+            raise httpx.ReadTimeout("起き上がりの途中", request=request)
+        return httpx.Response(202, json={"status": "accepted"})
+
+    ingest = sim_http.HttpWorkplaceIngest(
+        "https://i.test", "api://i", FakeCredential(), http=client(handler)
+    )
+    ingest.send({"id": "x"})
+    assert bodies == [{"id": "x"}] * 3
+
+    def never(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("起きない", request=request)
+
+    stuck = sim_http.HttpWorkplaceIngest(
+        "https://i.test", "api://i", FakeCredential(), http=client(never)
+    )
+    with pytest.raises(httpx.ReadTimeout):
+        stuck.send({"id": "x"})
+
+
 # ---- モデルを呼ぶ実装 ----
 
 
