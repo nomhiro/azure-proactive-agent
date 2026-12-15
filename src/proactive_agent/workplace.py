@@ -72,6 +72,18 @@ class CosmosWorkplaceStore:
             return None, None
         return WorkplaceRecord.model_validate(item), item["_etag"]
 
+    def list_kind(self, workplace: str, kind: str, limit: int) -> list[WorkplaceRecord]:
+        """職場の、ある種類の記録を、写したイベントの新しい順に limit 件まで（読む道具が使う）。"""
+        items = self._container.query_items(
+            "SELECT * FROM c WHERE c.kind = @kind ORDER BY c.event_time DESC OFFSET 0 LIMIT @limit",
+            parameters=[
+                {"name": "@kind", "value": kind},
+                {"name": "@limit", "value": limit},
+            ],
+            partition_key=workplace,
+        )
+        return [WorkplaceRecord.model_validate(i) for i in items]
+
     def upsert(self, record: WorkplaceRecord) -> bool:
         """置き換えたら True。保存済みのほうが新しければ何もしない。
 

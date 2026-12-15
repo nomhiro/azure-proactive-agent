@@ -14,7 +14,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Literal
 
 from proactive_agent.chat import ChatReader, is_valid_thread_key
@@ -25,6 +25,14 @@ from proactive_agent.memory import Memory, MemoryAccessError, MemoryScope
 from proactive_agent.timer_service import TimerError, TimerService
 from proactive_agent.tool_schemas import TOOL_SCHEMAS
 from proactive_agent.turns import ToolCall
+from proactive_agent.workplace_read import (
+    DEFAULT_SEARCH,
+    DEFAULT_TROUBLES,
+    MAX_SEARCH,
+    MAX_TROUBLES,
+    RecordNotFound,
+    WorkplaceReader,
+)
 
 MAX_POSTS_PER_RUN = 10
 MAX_POST_CHARS = 4000
@@ -81,6 +89,9 @@ class ToolContext:
     github: GitHubScope = NO_GITHUB
     # GitHub を読むもの（live の設定があるときだけ）。使えるのは、github が live のプロジェクトだけ
     github_reader: GitHubReader | None = None
+    # 模擬の職場の記録を読むもの。担当に workplace があるプロジェクトだけにある（None は読めない）。
+    # 読める職場は、その担当の workplaces だけ
+    workplace: WorkplaceReader | None = None
 
     @property
     def scope(self) -> MemoryScope:
@@ -244,10 +255,10 @@ def _enum_arg(args: dict[str, Any], key: str, allowed: tuple[str, ...], default:
     return value
 
 
-def _limit_arg(args: dict[str, Any], default: int = 15) -> int:
+def _limit_arg(args: dict[str, Any], default: int = 15, maximum: int = MAX_LIST) -> int:
     limit = args.get("limit", default)
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LIST:
-        raise ToolArgumentError(f"limit は 1 から {MAX_LIST} の整数で指定する")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= maximum:
+        raise ToolArgumentError(f"limit は 1 から {maximum} の整数で指定する")
     return limit
 
 
@@ -345,6 +356,88 @@ def _github_get_commit(ctx: ToolContext, args: dict[str, Any]) -> str:
     return _github_read_call(lambda: reader.get_commit(repo, ref))
 
 
+def _workplace_reader(ctx: ToolContext, args: dict[str, Any]) -> tuple[str, WorkplaceReader]:
+    """職場の記録を読むツールが、読む前に必ず通る。職場の担当がないプロジェクトは断る。
+
+    職場は、このプロジェクトの担当にあるものだけ。1 つだけなら、書かなくてもそれになる。
+    """
+    reader = ctx.workplace
+    if reader is None:
+        raise ToolArgumentError(
+            "このプロジェクトは模擬の職場（workplace）の担当ではないので、職場の記録は読めない。"
+            "職場のツールを、このプロジェクトでは繰り返し呼ばない"
+        )
+    known = ", ".join(sorted(reader.workplaces)) or "（なし）"
+    workplace = _string_arg(args, "workplace", default="")
+    if not workplace and len(reader.workplaces) == 1:
+        workplace = next(iter(reader.workplaces))
+    if workplace not in reader.workplaces:
+        raise ToolArgumentError(
+            f"workplace {workplace!r} はこのプロジェクトの担当ではない。担当: {known}"
+        )
+    return workplace, reader
+
+
+_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_STATUS = re.compile(r"^[A-Za-z0-9_-]{1,30}$")
+_QUERY_CHARS = 200
+_KEY_CHARS = 100
+
+
+def _text_filter(args: dict[str, Any], key: str, limit: int) -> str:
+    value = _string_arg(args, key, default="").strip()
+    if len(value) > limit or "\n" in value:
+        raise ToolArgumentError(f"{key} は {limit} 文字までの 1 行で指定する")
+    return value
+
+
+def _date_arg(args: dict[str, Any], key: str) -> date | None:
+    value = _string_arg(args, key, default="")
+    if not value:
+        return None
+    try:
+        if _DATE.fullmatch(value):
+            return date.fromisoformat(value)
+    except ValueError:
+        pass
+    raise ToolArgumentError(f"{key} は YYYY-MM-DD の日付で指定する")
+
+
+def _workplace_search_past_cases(ctx: ToolContext, args: dict[str, Any]) -> str:
+    workplace, reader = _workplace_reader(ctx, args)
+    query = _text_filter(args, "query", _QUERY_CHARS)
+    part_no = _text_filter(args, "part_no", _KEY_CHARS)
+    tag = _text_filter(args, "tag", _KEY_CHARS)
+    if not (query or part_no or tag):
+        raise ToolArgumentError("query、part_no、tag のどれかを指定する")
+    limit = _limit_arg(args, DEFAULT_SEARCH, MAX_SEARCH)
+    return reader.search_past_cases(workplace, query, part_no, tag, limit)
+
+
+def _workplace_get_document(ctx: ToolContext, args: dict[str, Any]) -> str:
+    workplace, reader = _workplace_reader(ctx, args)
+    doc_id = _text_filter(args, "id", _KEY_CHARS)
+    if not doc_id:
+        raise ToolArgumentError("id を指定する")
+    try:
+        return reader.get_document(workplace, doc_id)
+    except RecordNotFound as e:
+        raise ToolArgumentError(str(e)) from None
+
+
+def _workplace_list_troubles(ctx: ToolContext, args: dict[str, Any]) -> str:
+    workplace, reader = _workplace_reader(ctx, args)
+    status = _string_arg(args, "status", default="")
+    if status and not _STATUS.fullmatch(status):
+        raise ToolArgumentError("status は英数字と _ - の 1 から 30 文字で指定する（open など）")
+    since = _date_arg(args, "since")
+    until = _date_arg(args, "until")
+    if since and until and since > until:
+        raise ToolArgumentError("since は until より前の日付にする")
+    limit = _limit_arg(args, DEFAULT_TROUBLES, MAX_TROUBLES)
+    return reader.list_troubles(workplace, status, since, until, limit)
+
+
 def _check_logins(ctx: ToolContext, logins: list[str]) -> None:
     """本物の人に通知が届く前に、許可していないログインを止める（カードを作らない）。"""
     problem = ctx.github.login_problem(logins)
@@ -395,6 +488,9 @@ _HANDLERS: dict[str, Handler] = {
     "github_get_workflow_run": _github_get_workflow_run,
     "github_recent_commits": _github_recent_commits,
     "github_get_commit": _github_get_commit,
+    "workplace_search_past_cases": _workplace_search_past_cases,
+    "workplace_get_document": _workplace_get_document,
+    "workplace_list_troubles": _workplace_list_troubles,
 }
 
 _VALIDATORS: dict[str, Validator] = {

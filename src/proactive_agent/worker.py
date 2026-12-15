@@ -25,7 +25,7 @@ import signal
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol
@@ -92,6 +92,7 @@ from proactive_agent.timer_service import Admitted, TimerService
 from proactive_agent.timers import Discard
 from proactive_agent.tools import GATED_TOOLS
 from proactive_agent.triage import PendingEvent
+from proactive_agent.workplace_read import WorkplaceReader, workplace_readers_by_project
 
 log = logging.getLogger(__name__)
 
@@ -156,6 +157,8 @@ class WorkerDeps:
     github_scopes: Mapping[str, GitHubScope]
     # live の GitHub を読むもの。設定がないときは None（live の担当は、読み取りのツールを断る）
     github_reader: GitHubReader | None = None
+    # project_id -> 模擬の職場の記録の読み手。担当に workplace があるプロジェクトだけにある
+    workplace_readers: Mapping[str, WorkplaceReader] = field(default_factory=dict)
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
 
@@ -303,6 +306,7 @@ def _handle(
             policy=deps.policy,
             github=deps.github_scopes.get(session_id, NO_GITHUB),
             github_reader=deps.github_reader,
+            workplace=deps.workplace_readers.get(session_id),
             clock=deps.clock,
         )
         # 記録はどれも冪等。ここで落ちたら abandon して、同じ束でやり直す。
@@ -465,6 +469,7 @@ def _process_approval(
             policy=deps.policy,
             github=deps.github_scopes.get(session_id, NO_GITHUB),
             github_reader=deps.github_reader,
+            workplace=deps.workplace_readers.get(session_id),
         )
 
     now = deps.clock()
@@ -643,7 +648,8 @@ def main() -> None:
     schedules = load_schedules(config_dir)
     policy = load_approvals(config_dir, GATED_TOOLS)
     live = build_live_github(config_dir, credential)
-    scopes = scopes_by_project(load_config(config_dir).assignments, live_ready=live is not None)
+    assignments = load_config(config_dir).assignments
+    scopes = scopes_by_project(assignments, live_ready=live is not None)
     run_max_seconds = float(os.environ.get("WORKER_RUN_MAX_SECONDS", "900"))
     log.info("worker 開始 namespace=%s queue=%s", settings.servicebus_fqdn, INBOX_QUEUE)
     with ServiceBusClient(settings.servicebus_fqdn, credential) as client:
@@ -663,6 +669,7 @@ def main() -> None:
             github=RoutingGitHubWriter(scopes, containers.github, live.writer if live else None),
             github_scopes=scopes,
             github_reader=live.reader if live else None,
+            workplace_readers=workplace_readers_by_project(assignments, containers.workplace),
         )
         serve_forever(client, deps, run_max_seconds=run_max_seconds)
 
