@@ -10,32 +10,12 @@ projects:
   verify-m5:
     tenant_id: contoso
     timezone: UTC
+  # checkout-demo（M3 から M7）と demo（M7、nomhiro/proactive-agent-demo）の朝の brief は、M8 の単位 1 を
+  # 始めるときに止めた（2026-12-15、設計書 21.14）。定義は git の履歴にある。プロジェクトはチャットアプリの
+  # 一覧に出すために残す。
   checkout-demo:
     tenant_id: contoso
     timezone: Asia/Tokyo
-    schedules:
-      - schedule_id: morning-brief
-        cron: "0 9 * * 1-5" # 平日の朝9時
-        include_pending: true
-        note: >-
-          Morning brief. Report the pending events below to the project as one short summary:
-          what happened since the last brief, what needs a person's attention first, and
-          anything that looks stuck. Do not repeat what is already in memory unless it changed.
-  # 本物の公開リポジトリ nomhiro/proactive-agent-demo を担当する demo（M7）。朝の brief は checkout-demo と同じ形で、
-  # GitHub を読むツール（PR、Issue、CI）が使える。
   demo:
     tenant_id: contoso
     timezone: Asia/Tokyo
-    schedules:
-      - schedule_id: morning-brief
-        cron: "0 9 * * 1-5" # 平日の朝9時
-        include_pending: true
-        note: >-
-          Morning brief. Report the pending events below to the project as one short summary:
-          what happened since the last brief, what needs a person's attention first, and
-          anything that looks stuck. You may read GitHub with the github_* read tools to check
-          pull requests merged since the last brief, open pull requests waiting for review longer
-          than the charter allows, the CI state of the main branch, open issues in a milestone
-          due within 3 days (they may miss it), and P0 issues without an assignee. When a review
-          is stuck, mention the requested reviewer as @login (only logins the charter allows).
-          Do not repeat what is already in memory unless it changed.

@@ -35,7 +35,7 @@ from proactive_agent.github_target import (
 from proactive_agent.memory import Memory, MemoryScope
 from proactive_agent.registry import load_config
 from proactive_agent.rules import Assignment
-from proactive_agent.schedules import load_schedules
+from proactive_agent.schedules import Schedules, ScheduleSpec
 from proactive_agent.tools import PostBuffer, ToolContext, prepare_gated
 from proactive_agent.turns import NeedsTools, ToolCall
 from test_worker import make_deps
@@ -243,18 +243,21 @@ def test_read_entry_refuses_sim_and_unconfigured_live_and_allows_ready_live():
     assert replace(live, live_ready=True).refusal_for_read() is None
 
 
-# ---- checkout-demo の朝の brief（2026-12-14 00:00Z に動く経路。以前と同じに動く） ----
+# ---- sim の担当（checkout-demo）の朝の brief。config から外した（2026-12-15）ので、ここで置く ----
 
 
 def test_checkout_demo_brief_runs_tools_with_the_repo_config_and_never_reaches_live():
     config = load_config(CONFIG)
-    schedules = load_schedules(CONFIG)
     scopes = scopes_by_project(config.assignments)
-    (spec,) = [
-        s
-        for s in schedules.specs
-        if (s.project_id, s.schedule_id) == ("checkout-demo", "morning-brief")
-    ]
+    spec = ScheduleSpec(
+        tenant_id="contoso",
+        project_id="checkout-demo",
+        schedule_id="morning-brief",
+        cron="0 9 * * 1-5",
+        timezone="Asia/Tokyo",
+        include_pending=True,
+        note="Morning brief.",
+    )
     assert scopes["checkout-demo"].target == "sim"
 
     harness = make_timer_harness()
@@ -290,7 +293,7 @@ def test_checkout_demo_brief_runs_tools_with_the_repo_config_and_never_reaches_l
     deps = replace(
         base,
         store=store,
-        schedules=schedules,
+        schedules=Schedules([spec], {"checkout-demo": "Asia/Tokyo"}),
         github=RoutingGitHubWriter(scopes, sim, live),
         github_scopes=scopes,
         github_reader=GitHubReader(read_api),
