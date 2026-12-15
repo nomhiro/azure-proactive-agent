@@ -170,15 +170,27 @@ def test_a_reply_in_a_thread_the_agent_started_wakes_the_agent(world: SimWorld):
     assert world.events.sent == []
 
 
-def test_a_reply_in_a_thread_a_person_started_is_a_chat_event_even_if_the_agent_joined(
+def test_a_reply_right_after_the_agent_in_a_thread_a_person_started_wakes_the_agent(
     world: SimWorld,
 ):
     first = world.human_post(SIM, "@agent 見て").json()
-    world.chat.add_message(
-        SIM, "ignored", message_id="x", author=AGENT_AUTHOR, text="見ます", at=NOW
-    )
+    key = world.chat.get_thread(SIM, first["thread_id"]).key
+    world.chat.add_message(SIM, key, message_id="x", author=AGENT_AUTHOR, text="見ます", at=NOW)
     world.inbox.sent.clear()
     assert world.human_post(SIM, "ありがとう", first["thread_id"]).status_code == 200
+    (event,) = world.inbox.sent
+    assert event.kind == "member_message" and world.events.sent == []
+
+
+def test_people_talking_after_the_agent_in_a_thread_a_person_started_are_chat_events(
+    world: SimWorld,
+):
+    first = world.human_post(SIM, "@agent 見て").json()
+    key = world.chat.get_thread(SIM, first["thread_id"]).key
+    world.chat.add_message(SIM, key, message_id="x", author=AGENT_AUTHOR, text="見ます", at=NOW)
+    world.human_post(SIM, "ありがとう", first["thread_id"])
+    world.inbox.sent.clear()
+    assert world.human_post(SIM, "ところで明日の DR は", first["thread_id"]).status_code == 200
     assert world.inbox.sent == [] and len(world.events.sent) == 1
 
 
