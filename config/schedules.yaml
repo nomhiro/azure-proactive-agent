@@ -19,3 +19,10 @@ projects:
   demo:
     tenant_id: contoso
     timezone: Asia/Tokyo
+  # M8 の模擬の職場（設計書 21章）。周期の仕事はない。エージェントあての書き込みだけがエージェントを起こし
+  # （chat_wake: mention）、模擬の job がペルソナとして /sim から書ける（sim: true）。
+  k2-door:
+    tenant_id: contoso
+    timezone: Asia/Tokyo
+    chat_wake: mention
+    sim: true

@@ -201,11 +201,11 @@ def test_the_default_wake_is_all_and_behaves_as_before(world: SimWorld):
     assert world.events.sent == []
 
 
-def test_the_real_config_keeps_every_existing_project_on_all_and_has_no_sim_project():
+def test_the_real_config_keeps_every_existing_project_on_all_and_only_k2_door_is_sim():
     schedules = load_schedules(REPO_ROOT / "config")
     assert {"demo", "checkout-demo", "verify-m4", "verify-m5"} <= set(schedules.tenants)
-    assert set(schedules.chat_wake.values()) == {"all"}
-    assert schedules.sim_projects == frozenset()
+    assert {p for p, wake in schedules.chat_wake.items() if wake != "all"} == {"k2-door"}
+    assert schedules.sim_projects == frozenset({"k2-door"})
 
 
 def test_a_failed_events_send_is_503_and_a_retry_sends_the_stored_message(world: SimWorld):
@@ -272,7 +272,10 @@ def test_a_chat_event_for_a_project_without_a_chat_assignment_is_ignored_by_tria
     world = SimWorld(events=ServiceBusEventSender(queue))
     world.sim_post(SIM, NEWCOMER, "x")
     h = make_harness()
-    handle_message(FakeReceiver(), queue.messages[0], h.deps)
+    # 本物の config の k2-door には chat の担当があるので、ここでは外す
+    without_chat = [a for a in h.deps.config.assignments if a.source != "chat"]
+    deps = replace(h.deps, config=replace(h.deps.config, assignments=without_chat))
+    handle_message(FakeReceiver(), queue.messages[0], deps)
     (decision,) = h.decisions.docs.values()
     assert decision.rule_id == "routing:no-assignment" and h.inbox.sent == []
 

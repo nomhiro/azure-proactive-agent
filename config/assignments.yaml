@@ -40,3 +40,15 @@ assignments:
     # demo/rules/demo.yaml の issue-p0-labeled の sender.login と、charter のメンバーと同じにする
     allowed_logins:
       - nomhiro
+  # M8 の模擬の職場（設計書 21.16、21.17）。業務システムの記録は職場の ID で、人どうしの書き込みは
+  # プロジェクトで、k2-door に届く。
+  - assignment_id: a-k2-door-workplace
+    tenant_id: contoso
+    project_id: k2-door
+    source: workplace
+    workplaces:
+      - k2-door
+  - assignment_id: a-k2-door-chat
+    tenant_id: contoso
+    project_id: k2-door
+    source: chat

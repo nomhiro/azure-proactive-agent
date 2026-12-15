@@ -296,7 +296,9 @@ def test_an_assignment_must_carry_the_key_of_its_source(fields):
 
 def test_the_real_config_still_loads_and_every_assignment_source_is_registered(tmp_path):
     config = real_config()
-    assert {a.source for a in config.assignments} == {"github"}
+    assert {a.source for a in config.assignments} == {"github", "workplace", "chat"}
+    # 模擬の職場（k2-door）だけが workplace と chat の担当を持つ
+    assert {a.project_id for a in config.assignments if a.source != "github"} == {"k2-door"}
     (tmp_path / "assignments.yaml").write_text(
         "assignments:\n  - {assignment_id: a, tenant_id: contoso, project_id: p, "
         "source: workplace, workplaces: [k2-door]}\n",
@@ -385,7 +387,7 @@ def triage_harness(*assignments: Assignment):
 
 
 def test_a_workplace_event_writes_its_record_copy_before_any_decision():
-    h, deps = triage_harness(assignment("workplace", "k2-door", workplaces=["k2-door"]))
+    h, deps = triage_harness()  # 本物の config の k2-door の担当に届く
     event = workplace_event()
 
     class OrderProbe(FakeWorkplace):
@@ -402,9 +404,9 @@ def test_a_workplace_event_writes_its_record_copy_before_any_decision():
 
 def test_the_copy_is_written_even_when_no_project_is_assigned():
     h = make_harness()
-    (decision,) = triage_one(workplace_event(), 1, h.deps)
+    (decision,) = triage_one(workplace_event(workplace="w-unassigned"), 1, h.deps)
     assert decision.rule_id == "routing:no-assignment" and decision.decision == "ignore"
-    assert ("k2-door", "TR-0001") in h.workplace.docs
+    assert ("w-unassigned", "TR-0001") in h.workplace.docs
 
 
 def test_the_same_record_is_one_document_whatever_the_delivery_count():
