@@ -2845,18 +2845,23 @@ CLAUDE.md の取り決めでは、デプロイの前に利用者の確認が要�
 **足すインフラ（確認が要る）。** 模擬のアカウント（Cosmos DB、serverless）と、模擬の job の ID だけへのデータのロール。Service Bus のキュー `sim` と、job の ID へのキューのスコープの送受信のロール。Container Apps のイベント駆動の job と、そのユーザー割り当ての Managed Identity。ingest の組み込みの認証（Entra）と、そのアプリの登録（チャットの登録を使い回せるかは、作るときに確かめる）。チャットアプリが events キューに送るロール。主の Cosmos DB のコンテナー `workplace`。ペルソナと判定用のモデルのデプロイ（Japan East で使えるものを Learn で確かめる）。
 
 
-### 21.17 単位 1 の「作る順」1 で決めたこと（21.16 が決めていなかったところ）
+### 21.17 単位 1 の「作る順」1 と 2 で決めたこと（21.16 が決めていなかったところ）
 
 手元で作って、テストで確かめた。Azure には何も足していない。
 
-**入口の検査（`sim_auth.py`）。** 設定は環境変数 `SIM_WRITER_PRINCIPAL_ID`（模擬の job のオブジェクト ID、UUID）。未設定、または UUID の形でないときは、`/workplace` のどの要求も 403 で断る。`X-MS-CLIENT-PRINCIPAL-ID` がなければ 401、別の ID なら 403。本文は主体の確認のあとで読む。
+**入口の検査（`sim_auth.py`）。** 設定は環境変数 `SIM_WRITER_PRINCIPAL_ID`（模擬の job のオブジェクト ID、UUID）。未設定、または UUID の形でないときは、`/workplace` と `/sim/...` のどの要求も 403 で断る。`X-MS-CLIENT-PRINCIPAL-ID` がなければ、`/workplace` は 401、`/sim/...` は 403（21.16 の「それ以外は 403」）。別の ID はどちらも 403。本文は主体の確認のあとで読む。
+模擬の job のトークンは、チャットアプリの人の画面と API にも届きうる。そこでチャットアプリは、模擬の job の ID を持つ要求を `/sim` 以外では 403 にする（21.16 の「入れる所は 2 つだけ」を、アプリの側でも守る）。
 
 **`/workplace` の本文。** `{specversion, source: "workplace", id, type, time, data: {workplace, record}}`。`type` は `com.contoso.workplace.<種類>.<動作>`（登録簿の `com.contoso.workplace.*` に合うもの）。`time` は時刻帯つきで、送り側の時刻がそのままイベントの時刻になる。`data.record.id` が要り、職場の中で一意にする。`subject` は ingest が `<workplace>/<record.id>` で決め、本文に書くと 400。`data` に `workplace` と `record` のほかの項目を書くと 400（隠しラベルを誤って載せないため）。
 写しのコンテナー `workplace` は `/workplace` で分け、文書の id は記録の id。`kind` は `type` の `<種類>`。保存済みより古いイベントの再配信は、新しい写しを戻さない。
 
-**担当割り当て。** `source` は `github` か `workplace`。`github` は `repos`、`workplace` は `workplaces` が要り、ほかの送り元には書けない。`SourceDef` の `auth` は `github-hmac-sha256`（`secret_name` が要る）か `easy-auth-principal`（workplace）。
+**担当割り当て。** `source` は `github`、`workplace`、`chat`。`github` は `repos`、`workplace` は `workplaces` が要り、ほかの送り元には書けない。`chat` は `repos` も `workplaces` も持たず、プロジェクトの ID で届く（`data.project_id`）。`SourceDef` の `auth` は `github-hmac-sha256`（`secret_name` が要る）、`easy-auth-principal`（workplace）、`internal`（chat。ingest の経路がない）。
 
-**足すインフラ（21.16 の一覧への追加）。** ingest に環境変数 `SIM_WRITER_PRINCIPAL_ID`。主の Cosmos DB に、パーティションキー `/workplace` のコンテナー `workplace`。
+**起こし方。** `schedules.yaml` のプロジェクトの `chat_wake`（`all` か `mention`、既定は `all`）と `sim: true`（`/sim` が書き込める所）。`mention` のプロジェクトでは、本文に `@agent`（大文字小文字は区別しない。直前が英数字や `@`、直後が英数字や `-` のものは数えない）がある書き込みと、エージェントが始めたスレッドへの返事だけが `member_message` になる。エージェントが返事をしただけの、人が始めたスレッドは含めない（21.16 の言葉どおり）。それ以外は、送り元 `chat`、type `com.contoso.chat.message.posted`、id は書き込みの ID のイベントにして events に送る。`data` は `project_id`、`thread_key`、`thread_id`、`message_id`、`author {kind, id, name}`、`text`。
+
+**`/sim`。** `POST /sim/projects/{project}/messages`、`POST /sim/projects/{project}/approvals`、`GET /sim/projects/{project}/channel?persona_id=`。本文には、人の口の項目に `persona_id` を足す。書き込む人と承認する人（actor）は、`members` に登録済みのペルソナの ID だけから決める。プロジェクトが `sim` でない、ペルソナが登録されていない、ペルソナの ID が `persona-` で始まらない、のどれも同じ 403 を返す。接頭辞を要るとしたのは、模擬の職場のプロジェクトには、利用者が部長の役で入るため。人のメンバーの ID は oid（UUID）なので、模擬の job がその人になりすませないようにする。
+
+**足すインフラ（21.16 の一覧への追加）。** チャットアプリに、`members` を読む Cosmos DB のロールと、events キューへの送信のロール、環境変数 `SIM_WRITER_PRINCIPAL_ID`。ingest にも同じ環境変数。主の Cosmos DB に、パーティションキー `/workplace` のコンテナー `workplace`。
 
 ## 参考
 

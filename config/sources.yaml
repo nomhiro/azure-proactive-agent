@@ -25,3 +25,11 @@ sources:
     trust: internal
     types:
       - com.contoso.workplace.*
+  # チャットの人どうしの書き込み（M8、21.7 と 21.16）。チャットアプリが、エージェントあてでない書き込みを
+  # events キューに直接送る（chat_wake: mention のプロジェクトだけ）。ingest の経路はない。
+  chat:
+    owner: 開発基盤チーム
+    auth: internal
+    trust: internal
+    types:
+      - com.contoso.chat.message.posted

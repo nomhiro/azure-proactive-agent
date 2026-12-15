@@ -27,6 +27,8 @@ from pydantic import (
 
 GITHUB_SOURCE = "github"
 WORKPLACE_SOURCE = "workplace"
+CHAT_SOURCE = "chat"
+CHAT_MESSAGE_TYPE = "com.contoso.chat.message.posted"
 SIGNATURE_HEADER = "x-hub-signature-256"
 EVENT_HEADER = "x-github-event"
 DELIVERY_HEADER = "x-github-delivery"
@@ -89,7 +91,13 @@ class PrincipalSource(_SourceBase):
     auth: Literal["easy-auth-principal"]
 
 
-SourceDef = Annotated[HmacSource | PrincipalSource, Field(discriminator="auth")]
+class InternalSource(_SourceBase):
+    """チャットアプリ。ingest を通らず、アプリが events キューに直接送る。"""
+
+    auth: Literal["internal"]
+
+
+SourceDef = Annotated[HmacSource | PrincipalSource | InternalSource, Field(discriminator="auth")]
 
 
 class SourceRegistry(BaseModel):
@@ -336,9 +344,11 @@ _SUMMARY_FIELDS = (
     ("vulnerable_range", ("alert.security_vulnerability.vulnerable_version_range",)),
     ("first_patched", ("alert.security_vulnerability.first_patched_version.identifier",)),
     ("sender", ("sender.login",)),
-    # 模擬の職場（workplace）の記録
+    # 模擬の職場（workplace）の記録と、チャット（chat）の書き込み
     ("workplace", ("workplace",)),
     ("record_id", ("record.id",)),
+    ("project", ("project_id",)),
+    ("author", ("author.name",)),
 )
 # 本文は、イベントそのものの文を先に探す。コメントやレビューのイベントには、それが付いた
 # Issue や PR の本文も入っている。Issue を先に探すと、コメントに何が書かれたかが要約に
@@ -350,6 +360,7 @@ _BODY_PATHS = (
     "issue.body",
     "pull_request.body",
     "record.body",
+    "text",
 )
 
 

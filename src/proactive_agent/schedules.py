@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -18,6 +19,9 @@ from proactive_agent.memory import MemoryScope
 from proactive_agent.timers import validate_cron
 
 SCHEDULES_FILE = "schedules.yaml"
+# チャットの書き込みでエージェントを起こす範囲（設計書 21.16 の 3）。all は全部（M4 からの動き）、
+# mention はエージェントあて（@agent、またはエージェントが始めたスレッドへの返事）だけ。
+ChatWake = Literal["all", "mention"]
 _SCHEDULE_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 
 
@@ -42,6 +46,9 @@ class ProjectSchedules(BaseModel):
 
     tenant_id: str
     timezone: str
+    chat_wake: ChatWake = "all"
+    # 模擬の職場のプロジェクト。模擬の job の ID が /sim/... で書き込める所はここだけ（21.16 の 2）
+    sim: bool = False
     schedules: list[ScheduleConfig] = []
 
 
@@ -75,6 +82,8 @@ class Schedules:
     tenants: dict[str, str] = field(
         default_factory=dict
     )  # project_id -> tenant_id（周期のないものも）
+    chat_wake: dict[str, ChatWake] = field(default_factory=dict)  # 書いていないものは all
+    sim_projects: frozenset[str] = frozenset()
 
     def timezone_of(self, project_id: str) -> ZoneInfo:
         """プロジェクトのタイムゾーン。登録がなければ UTC。"""
@@ -112,4 +121,6 @@ def load_schedules(directory: Path) -> Schedules:
         specs,
         {pid: p.timezone for pid, p in body.projects.items()},
         {pid: p.tenant_id for pid, p in body.projects.items()},
+        {pid: p.chat_wake for pid, p in body.projects.items()},
+        frozenset(pid for pid, p in body.projects.items() if p.sim),
     )

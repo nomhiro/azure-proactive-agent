@@ -219,9 +219,11 @@ def test_a_queue_failure_is_503_and_a_retry_with_the_same_id_is_the_same_event()
 # ---- 登録簿と担当割り当て ----
 
 
-def test_the_registry_accepts_workplace_types_only():
+def test_the_registry_accepts_workplace_and_chat_types_only():
     assert REGISTRY.accepts("workplace", "com.contoso.workplace.past_case.created")
     assert not REGISTRY.accepts("workplace", "com.contoso.chat.message.posted")
+    assert REGISTRY.accepts("chat", "com.contoso.chat.message.posted")
+    assert not REGISTRY.accepts("chat", "com.contoso.chat.message.edited")
 
 
 def test_only_the_hmac_source_has_a_secret():
@@ -282,6 +284,8 @@ def assignment(source: str, project: str = "k2-door", **extra) -> Assignment:
             "github": "live",
             "allowed_logins": ["x"],
         },
+        {"source": "chat", "repos": ["a/b"]},
+        {"source": "chat", "workplaces": ["k2-door"]},
         {"source": "mail", "repos": ["a/b"]},
     ],
 )
@@ -329,6 +333,16 @@ def workplace_event(
     return result.event
 
 
+def chat_event(project_id: str) -> GatewayEvent:
+    return GatewayEvent(
+        source="chat",
+        id="cm-1",
+        type="com.contoso.chat.message.posted",
+        time=NOW,
+        data={"project_id": project_id, "text": "おはよう"},
+    )
+
+
 def test_workplace_events_go_by_the_workplace_id_to_workplace_assignments_only():
     k2 = assignment("workplace", "k2-door", workplaces=["k2-door"])
     other = assignment("workplace", "other", workplaces=["other-line"])
@@ -336,6 +350,17 @@ def test_workplace_events_go_by_the_workplace_id_to_workplace_assignments_only()
     routed = route(workplace_event(), [k2, other, github_same_project])
     assert [a.assignment_id for a in routed] == [k2.assignment_id]
     assert route(workplace_event("unknown"), [k2, other]) == []
+
+
+def test_chat_events_reach_only_the_project_with_a_chat_assignment():
+    chat = assignment("chat", "k2-door")
+    workplace_only = assignment("workplace", "plain", workplaces=["k2-door"])
+    github_only = assignment("github", "gh", repos=["a/b"])
+    assignments = [chat, workplace_only, github_only]
+    assert route(chat_event("k2-door"), assignments) == [chat]
+    assert route(chat_event("plain"), assignments) == []
+    assert route(chat_event("gh"), assignments) == []
+    assert route(chat_event("nobody"), assignments) == []
 
 
 def test_github_routing_is_unchanged_by_the_new_keys():
@@ -423,16 +448,24 @@ def test_a_failed_write_aborts_the_message_so_that_it_is_redelivered():
     assert h.decisions.docs == {}
 
 
-def test_github_events_never_touch_the_workplace_copy():
-    h = make_harness()
-    triage_one(github_event("ci-failed"), 1, h.deps)
+def test_github_and_chat_events_never_touch_the_workplace_copy():
+    h, deps = triage_harness(assignment("chat", "k2-door"))
+    triage_one(github_event("ci-failed"), 1, deps)
+    triage_one(chat_event("k2-door"), 2, deps)
     assert h.workplace.docs == {} and h.workplace.writes == 0
 
 
-def test_the_event_summary_carries_the_record():
+def test_the_event_summary_carries_the_record_and_the_chat_message():
     summary = summarize(workplace_event())
     assert "workplace: k2-door" in summary and "record_id: TR-0001" in summary
     assert "title: 成形品の割れ" in summary and "body: 週明けの成形品に割れが出た" in summary
+    chat = chat_event("k2-door").model_copy(
+        update={"data": {"project_id": "k2-door", "text": "ここ見て", "author": {"name": "新人"}}}
+    )
+    summary = summarize(chat)
+    assert (
+        "project: k2-door" in summary and "author: 新人" in summary and "body: ここ見て" in summary
+    )
 
 
 def test_record_from_event_refuses_other_sources():

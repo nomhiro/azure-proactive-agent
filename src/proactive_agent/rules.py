@@ -27,13 +27,14 @@ RuleAction = Literal["wake", "record", "ignore", "triage"]  # triage = モデル
 GitHubTarget = Literal["sim", "live"]
 
 
-AssignmentSource = Literal["github", "workplace"]
+AssignmentSource = Literal["github", "workplace", "chat"]
 
 
 class Assignment(BaseModel):
     """どのイベントをどのプロジェクトが担当するか。M2 は管理者が登録した有効なものだけ（D10）。
 
-    振り分けの鍵は送り元で決まる。github は repo、workplace は職場の ID（`data.workplace`）。
+    振り分けの鍵は送り元で決まる。github は repo、workplace は職場の ID（`data.workplace`）、
+    chat はプロジェクト（`data.project_id`。担当があるプロジェクトにだけ届く）。
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -286,7 +287,7 @@ def collapse_step(
 def route(event: GatewayEvent, assignments: list[Assignment]) -> list[Assignment]:
     """イベントを担当するプロジェクト。担当がなければ空。1件が複数に届くこともある。
 
-    鍵は送り元で決まる（Assignment）。github は repo、workplace は職場の ID。
+    鍵は送り元で決まる（Assignment）。github は repo、workplace は職場の ID、chat はプロジェクト。
     """
     active = [a for a in assignments if a.status == "active" and a.source == event.source]
     data = event.data or {}
@@ -299,6 +300,9 @@ def route(event: GatewayEvent, assignments: list[Assignment]) -> list[Assignment
         case "workplace":
             workplace = data.get("workplace")
             return [a for a in active if workplace in a.workplaces]
+        case "chat":
+            project_id = data.get("project_id")
+            return [a for a in active if a.project_id == project_id]
     return []
 
 

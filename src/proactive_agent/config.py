@@ -97,11 +97,16 @@ class ChatSettings:
     servicebus_fqdn: str
     cosmos: CosmosSettings
     port: int
+    # 模擬の job のオブジェクト ID。なければ /sim/... はどの要求も受けない（sim_auth.py）
+    sim_writer_id: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> ChatSettings:
         return cls(
-            _servicebus_fqdn(env), CosmosSettings.from_env(env), int(env.get("PORT", "8080"))
+            _servicebus_fqdn(env),
+            CosmosSettings.from_env(env),
+            int(env.get("PORT", "8080")),
+            sim_writer_principal_id(env),
         )
 
 

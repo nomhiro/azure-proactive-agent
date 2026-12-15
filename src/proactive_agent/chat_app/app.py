@@ -11,6 +11,15 @@
 - 承認カードの承認と却下は、inbox に `approval_result` を送るだけにする（M5 の単位 B）。
   `actor_id` はこの見出しの `oid` だけから決める。ロールはここでは見ない（確かめるのは worker）。
   イベント ID は呼び出し側が決める（`ap-<uuid>`）ので、同じクリックの再送は同じ ID で届く。
+- 起こし方はプロジェクトごと（schedules.yaml の `chat_wake`、M8）。既定の all は上のとおり、
+  メンバーの書き込みをすべて `member_message` にする。mention は、エージェントあて
+  （本文に `@agent`、またはエージェントが始めたスレッドへの返事）だけを `member_message` にし、
+  それ以外は送り元 chat の CloudEvent にして events キューに送る（Triage が wake、record、
+  ignore を決める）。
+- `/sim/...` は模擬の職場の job だけの入口（設計書 21.16）。サインインした人ではなく、組み込みの
+  認証が付ける `X-MS-CLIENT-PRINCIPAL-ID` が設定した job の ID と一致するときだけ受ける。
+  書き込みと承認は、模擬の職場のプロジェクト（`sim`）の、登録済みのペルソナ（members）として行う。
+  承認の検査は人と同じ（worker が actor_id のロールを見る）。
 """
 
 from __future__ import annotations
@@ -21,20 +30,26 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, Form, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field, ValidationError
 
-from proactive_agent.approvals import Decision, Suspension, SuspensionReader, mask_actor
+from proactive_agent.approvals import (
+    Decision,
+    MemberReader,
+    Suspension,
+    SuspensionReader,
+    mask_actor,
+)
 from proactive_agent.chat import (
     Author,
     ChatMessage,
@@ -43,6 +58,9 @@ from proactive_agent.chat import (
 )
 from proactive_agent.chat_app.cards import ApprovalView, approval_view
 from proactive_agent.events import InboxEvent
+from proactive_agent.gateway import CHAT_MESSAGE_TYPE, CHAT_SOURCE, GatewayEvent
+from proactive_agent.schedules import ChatWake
+from proactive_agent.sim_auth import check_sim_writer
 
 log = logging.getLogger(__name__)
 HERE = Path(__file__).parent
@@ -54,6 +72,10 @@ TEXT_MAX_CHARS = 4000
 THREADS_SHOWN = 15
 MESSAGES_SHOWN = 30
 SOURCE = "chat"
+# 本文の @agent。直前が英数字や @（メールアドレス）、直後が英数字や - （@agent-x）のときは数えない
+AGENT_MENTION = re.compile(r"(?<![A-Za-z0-9_@])@agent(?![A-Za-z0-9_-])", re.IGNORECASE)
+# 模擬のペルソナの ID。人のメンバーの ID は Entra の oid（UUID）なので、接頭辞で分ける
+PERSONA_ID_PATTERN = re.compile(r"^persona-[a-z0-9][a-z0-9-]{0,56}$")
 
 # Easy Auth は Entra のクレームを既定の対応づけで別名にすることがある（Learn: 同じページ）。
 OID_CLAIMS = ("http://schemas.microsoft.com/identity/claims/objectidentifier", "oid")
@@ -84,6 +106,12 @@ class ChatStore(Protocol):
 
 class InboxSender(Protocol):
     def send(self, event: InboxEvent) -> None: ...
+
+
+class EventSender(Protocol):
+    """events キューへの送信（ingest と同じ ServiceBusEventSender）。"""
+
+    def send(self, event: GatewayEvent) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -131,6 +159,14 @@ class DecideApproval(BaseModel):
     decision: Decision
 
 
+class SimPostMessage(PostMessage):
+    persona_id: str = Field(max_length=64)  # 書くペルソナ。プロジェクトのメンバーに登録済みのもの
+
+
+class SimDecideApproval(DecideApproval):
+    persona_id: str = Field(max_length=64)  # 承認か却下を押すペルソナ
+
+
 @dataclass(frozen=True)
 class Posted:
     project_id: str
@@ -140,7 +176,7 @@ class Posted:
 
 
 class ChatService:
-    """メンバーの書き込み。chat に書き、inbox に送る。HTTP を知らない。"""
+    """メンバーの書き込み。chat に書き、inbox か events に送る。HTTP を知らない。"""
 
     def __init__(
         self,
@@ -149,12 +185,28 @@ class ChatService:
         inbox: InboxSender,
         projects: Mapping[str, str],
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        *,
+        events: EventSender | None = None,
+        chat_wake: Mapping[str, ChatWake] | None = None,
+        members: MemberReader | None = None,
+        sim_projects: Collection[str] = (),
     ) -> None:
         self.chat = chat
         self._suspensions = suspensions
         self._inbox = inbox
         self.projects = dict(projects)  # project_id -> tenant_id
         self._clock = clock
+        self._events = events
+        self._chat_wake = dict(chat_wake or {})  # 書いていないプロジェクトは all
+        self._members = members
+        self.sim_projects = frozenset(sim_projects)
+        # 設定の誤りは、起動で落とす（書き込みの途中で気づかない）
+        if "mention" in self._chat_wake.values() and events is None:
+            raise ValueError("chat_wake: mention のプロジェクトには、events への送信が要る")
+        if self.sim_projects and members is None:
+            raise ValueError("sim のプロジェクトには、members の読み出しが要る")
+        if self.sim_projects - self.projects.keys():
+            raise ValueError("sim のプロジェクトがプロジェクトの一覧にない")
 
     def post(
         self, member: Member, project_id: str, message_id: str, text: str, thread_id: str | None
@@ -192,13 +244,45 @@ class ChatService:
         ):
             raise HTTPException(409, "その message_id は別の書き込みですでに使われている")
         try:
-            self._send_to_inbox(member, project_id, key, stored)
+            self._deliver(member, project_id, key, stored)
         except Exception:
-            log.exception("inbox に送れなかった project=%s message=%s", project_id, message_id)
+            log.exception("送れなかった project=%s message=%s", project_id, message_id)
             raise HTTPException(
-                503, "inbox に送れなかった。同じ message_id でもう一度送れる"
+                503, "inbox か events に送れなかった。同じ message_id でもう一度送れる"
             ) from None
         return Posted(project_id, stored.thread_id, message_id, created)
+
+    def _deliver(self, member: Member, project_id: str, key: str, stored: ChatMessage) -> None:
+        """起こす書き込みは inbox へ。そうでないものは chat のイベントとして events へ。"""
+        if self._wakes_agent(project_id, stored):
+            self._send_to_inbox(member, project_id, key, stored)
+            return
+        assert self._events is not None  # mention のプロジェクトは、起動で events を要求している
+        self._events.send(
+            GatewayEvent(
+                source=CHAT_SOURCE,
+                id=stored.id,
+                type=CHAT_MESSAGE_TYPE,
+                subject=f"{project_id}/{key}",
+                time=stored.created_at,
+                data={
+                    "project_id": project_id,
+                    "thread_key": key,
+                    "thread_id": stored.thread_id,
+                    "message_id": stored.id,
+                    "author": {"kind": "member", "id": member.id, "name": member.name},
+                    "text": stored.text,
+                },
+            )
+        )
+
+    def _wakes_agent(self, project_id: str, stored: ChatMessage) -> bool:
+        if self._chat_wake.get(project_id, "all") == "all":
+            return True
+        if AGENT_MENTION.search(stored.text):
+            return True
+        thread = self.chat.get_thread(project_id, stored.thread_id)
+        return thread is not None and thread.created_by.kind == "agent"
 
     def _send_to_inbox(
         self, member: Member, project_id: str, key: str, stored: ChatMessage
@@ -267,6 +351,22 @@ class ChatService:
         )
         return event
 
+    def sim_persona(self, project_id: str, persona_id: str) -> Member:
+        """模擬の job が名乗るペルソナ。模擬の職場のプロジェクトの、登録済みのメンバーだけ。
+
+        どれに当たらなくても同じ 403 にする（プロジェクトやペルソナの有無を教えない）。
+        """
+        registered = (
+            self._members.get(project_id, persona_id)
+            if self._members is not None
+            and project_id in self.sim_projects
+            and PERSONA_ID_PATTERN.fullmatch(persona_id)
+            else None
+        )
+        if registered is None:
+            raise HTTPException(403, "この要求は受け付けない")
+        return Member(registered.id, " ".join(registered.name.split())[:60] or persona_id)
+
     def _suspension(self, project_id: str, suspension_id: str) -> Suspension | None:
         try:
             return self._suspensions.get_suspension(project_id, suspension_id)
@@ -319,7 +419,7 @@ def _message_json(
     }
 
 
-def create_app(service: ChatService) -> FastAPI:
+def create_app(service: ChatService, sim_writer_id: str | None = None) -> FastAPI:
     app = FastAPI(title="proactive-agent chat", docs_url=None, redoc_url=None, openapi_url=None)
     templates = Jinja2Templates(directory=str(HERE / "templates"))
     app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
@@ -334,11 +434,18 @@ def create_app(service: ChatService) -> FastAPI:
             and urlparse(origin).netloc != request.headers.get("host")
         ):
             return JSONResponse({"error": "別のオリジンからの POST は受けない"}, status_code=403)
-        member = member_from_headers(request.headers)
-        if member is None:
-            # 認証はプラットフォームが先に済ませる。ここに来るのは設定の誤りか、認証を通らない経路。
-            return JSONResponse({"error": "サインインした人の情報がない"}, status_code=401)
-        request.state.member = member
+        if request.url.path == "/sim" or request.url.path.startswith("/sim/"):
+            # 模擬の job の入口。人のサインインは見ない。主体の検査は sim_router の依存が必ず行う
+            request.state.member = None
+        else:
+            if check_sim_writer(request.headers, sim_writer_id) == "ok":
+                # 模擬の job の ID は、人の画面と API には入れない（入れるのは /sim/... だけ）
+                return JSONResponse({"error": "この主体は人の画面を使えない"}, status_code=403)
+            member = member_from_headers(request.headers)
+            if member is None:
+                # 認証はプラットフォームが先に済ませる。ここに来るのは設定の誤りか、通らない経路。
+                return JSONResponse({"error": "サインインした人の情報がない"}, status_code=401)
+            request.state.member = member
         response = await call_next(request)
         response.headers["Content-Security-Policy"] = (
             "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
@@ -406,9 +513,7 @@ def create_app(service: ChatService) -> FastAPI:
     def api_projects():
         return sorted(service.projects)
 
-    @app.get("/api/projects/{project_id}/channel")
-    def api_channel(request: Request, project_id: str):
-        member = member_of(request)
+    def channel_json(member: Member, project_id: str) -> list[dict[str, object]]:
         threads = service.channel(project_id)
         approvals = service.approval_views(member, project_id, threads)
         return [
@@ -421,6 +526,10 @@ def create_app(service: ChatService) -> FastAPI:
             }
             for thread, messages in threads
         ]
+
+    @app.get("/api/projects/{project_id}/channel")
+    def api_channel(request: Request, project_id: str):
+        return channel_json(member_of(request), project_id)
 
     @app.post("/api/projects/{project_id}/messages")
     def api_post(request: Request, project_id: str, body: PostMessage):
@@ -449,5 +558,43 @@ def create_app(service: ChatService) -> FastAPI:
             "call_id": event.call_id,
             "decision": event.decision,
         }
+
+    # ---- 模擬の職場の job（設計書 21.16）。人の入口とは別の認証で、プロジェクトとペルソナを絞る
+
+    def require_sim_writer(request: Request) -> None:
+        # 見出しがない要求も 403（21.16 の 2。「それ以外は 403」）。401 は人の入口だけが返す
+        if check_sim_writer(request.headers, sim_writer_id) != "ok":
+            raise HTTPException(403, "この主体は受け付けない")
+
+    sim_router = APIRouter(prefix="/sim", dependencies=[Depends(require_sim_writer)])
+
+    @sim_router.post("/projects/{project_id}/messages")
+    def sim_post(project_id: str, body: SimPostMessage):
+        persona = service.sim_persona(project_id, body.persona_id)
+        posted = service.post(persona, project_id, body.message_id, body.text, body.thread_id)
+        return {
+            "thread_id": posted.thread_id,
+            "message_id": posted.message_id,
+            "created": posted.created,
+        }
+
+    @sim_router.post("/projects/{project_id}/approvals")
+    def sim_decide(project_id: str, body: SimDecideApproval):
+        persona = service.sim_persona(project_id, body.persona_id)
+        event = service.decide(
+            persona, project_id, body.event_id, body.suspension_id, body.call_id, body.decision
+        )
+        return {
+            "event_id": event.event_id,
+            "suspension_id": event.suspension_id,
+            "call_id": event.call_id,
+            "decision": event.decision,
+        }
+
+    @sim_router.get("/projects/{project_id}/channel")
+    def sim_channel(project_id: str, persona_id: str):
+        return channel_json(service.sim_persona(project_id, persona_id), project_id)
+
+    app.include_router(sim_router)
 
     return app
