@@ -22,7 +22,7 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, ConfigDict
 
 from proactive_agent.events import InboxEvent, Urgency
-from proactive_agent.gateway import GatewayEvent, summarize
+from proactive_agent.gateway import WORKPLACE_SOURCE, GatewayEvent, summarize
 from proactive_agent.registry import Config
 from proactive_agent.rules import (
     Assignment,
@@ -36,6 +36,7 @@ from proactive_agent.rules import (
     collapsed_rule_id,
     route,
 )
+from proactive_agent.workplace import WorkplaceRecord, record_from_event
 
 log = logging.getLogger(__name__)
 
@@ -168,6 +169,12 @@ class EventArchiveWriter(Protocol):
         ...
 
 
+class WorkplaceWriter(Protocol):
+    def upsert(self, record: WorkplaceRecord) -> bool:
+        """記録の写しを書く（記録の id がキー）。保存済みのほうが新しければ書かず False。"""
+        ...
+
+
 @dataclass(frozen=True)
 class TriageDeps:
     config: Config
@@ -179,6 +186,7 @@ class TriageDeps:
     rules: ProjectRulesSource
     archive: EventArchiveWriter
     collapse: CollapseStore
+    workplace: WorkplaceWriter
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
 
@@ -198,6 +206,10 @@ def triage_one(event: GatewayEvent, sequence_number: int, deps: TriageDeps) -> l
     同じメッセージの再配信は、保存した判断をそのまま使い、何も足さない。別のメッセージとして
     届いた同じイベント（窓の外の重複）は、dedupe の判断を別の id で足して、配信しない。
     """
+    if event.source == WORKPLACE_SOURCE:
+        # 業務システムの写しは、担当や判断に関わらず、判断より前に書く（記録の id がキーで冪等）。
+        # 書けなければここで落ちて、再配信でやり直す
+        deps.workplace.upsert(record_from_event(event))
     targets = route(event, deps.config.assignments)
     if targets:
         # 担当のあるイベントだけを残す。判断より前に書くので、判断のあるイベントには必ず本文がある。

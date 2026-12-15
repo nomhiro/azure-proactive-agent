@@ -182,6 +182,7 @@ def main() -> None:
             rules=rules,
             archive=containers.archive,
             collapse=containers.collapse,
+            workplace=containers.workplace,
         )
         log_token_identity(credential, TOKEN_SCOPE)
         log.info(

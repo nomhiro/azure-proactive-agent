@@ -27,7 +27,7 @@ def main() -> None:
     args = parser.parse_args()
 
     load_azd_env()
-    name = load_config(config_dir_from_env()).sources.sources[GITHUB_SOURCE].secret_name
+    name = load_config(config_dir_from_env()).sources.hmac_secret_name(GITHUB_SOURCE)
     client = SecretClient(os.environ["AZURE_KEY_VAULT_ENDPOINT"], DefaultAzureCredential())
     try:
         current = client.get_secret(name)

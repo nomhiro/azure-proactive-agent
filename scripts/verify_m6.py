@@ -79,7 +79,7 @@ class Env:
         self.group = os.environ["AZURE_RESOURCE_GROUP"]
 
     def console(self) -> Console:
-        secret_name = load_config(config_dir_from_env()).sources.sources[GITHUB_SOURCE].secret_name
+        secret_name = load_config(config_dir_from_env()).sources.hmac_secret_name(GITHUB_SOURCE)
         return Console(
             os.environ["AZURE_INGEST_URL"],
             KeyVaultSecret(

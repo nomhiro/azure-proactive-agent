@@ -26,6 +26,7 @@ from proactive_agent.triage import (
     TriageDeps,
 )
 from proactive_agent.turns import AgentTurn
+from proactive_agent.workplace import WorkplaceRecord
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 NOW = datetime(2026, 12, 11, 9, 0, tzinfo=UTC)
@@ -173,6 +174,22 @@ class FakeArchive:
         self.events.setdefault(event.event_key, event)
 
 
+class FakeWorkplace:
+    """Cosmos DB の workplace と同じく、記録の id がキー。古いイベントで新しい写しを戻さない。"""
+
+    def __init__(self) -> None:
+        self.docs: dict[tuple[str, str], WorkplaceRecord] = {}
+        self.writes = 0  # 書けた回数
+
+    def upsert(self, record: WorkplaceRecord) -> bool:
+        key = (record.workplace, record.id)
+        if not record.supersedes(self.docs.get(key)):
+            return False
+        self.docs[key] = record
+        self.writes += 1
+        return True
+
+
 class FakeCollapse:
     """Cosmos DB の collapse の状態と同じく、なければ作る、etag が合うときだけ置き換える。
 
@@ -308,12 +325,14 @@ class Harness:
     rules: FakeProjectRules
     archive: FakeArchive
     collapse: FakeCollapse
+    workplace: FakeWorkplace
 
 
 def make_harness(model: FakeModel | None = None) -> Harness:
     decisions, pending, inbox = FakeDecisions(), FakePending(), FakeInbox()
     model = model or FakeModel()
     rules, archive, collapse = FakeProjectRules(seed_rules()), FakeArchive(), FakeCollapse()
+    workplace = FakeWorkplace()
     deps = TriageDeps(
         config=real_config(),
         decisions=decisions,
@@ -324,9 +343,10 @@ def make_harness(model: FakeModel | None = None) -> Harness:
         rules=rules,
         archive=archive,
         collapse=collapse,
+        workplace=workplace,
         clock=lambda: NOW,
     )
-    return Harness(deps, decisions, pending, inbox, model, rules, archive, collapse)
+    return Harness(deps, decisions, pending, inbox, model, rules, archive, collapse, workplace)
 
 
 def github_event(

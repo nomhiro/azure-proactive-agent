@@ -40,7 +40,7 @@ def vaults() -> tuple[SecretClient, SecretClient]:
 
 def convert(app: ga.AppKind, code: str) -> None:
     config_dir = config_dir_from_env()
-    secret_name = load_config(config_dir).sources.sources[GITHUB_SOURCE].secret_name
+    secret_name = load_config(config_dir).sources.hmac_secret_name(GITHUB_SOURCE)
     apps_vault, webhook_vault = vaults()
     with httpx.Client(timeout=30) as client:
         conversion = ga.convert_manifest(client, code)

@@ -14,11 +14,19 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from fnmatch import fnmatchcase
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+)
 
 GITHUB_SOURCE = "github"
+WORKPLACE_SOURCE = "workplace"
 SIGNATURE_HEADER = "x-hub-signature-256"
 EVENT_HEADER = "x-github-event"
 DELIVERY_HEADER = "x-github-delivery"
@@ -32,6 +40,8 @@ MAX_MESSAGE_BYTES = 250_000
 
 _NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _DELIVERY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_WORKPLACE_TYPE_PATTERN = re.compile(r"^com\.contoso\.workplace\.[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$")
+_WORKPLACE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
 
 
 class GatewayEvent(BaseModel):
@@ -58,14 +68,28 @@ def event_key_for(source: str, event_id: str) -> str:
     return hashlib.sha256(f"{source}\n{event_id}".encode()).hexdigest()[:32]
 
 
-class SourceDef(BaseModel):
+class _SourceBase(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     owner: str  # 担当部署
-    auth: Literal["github-hmac-sha256"]
     trust: Literal["internal", "external"]
     types: list[str]  # 受け付ける type（fnmatch のパターン）
+
+
+class HmacSource(_SourceBase):
+    """GitHub。本文の署名（HMAC-SHA256）で送り元を確かめる。鍵は Key Vault の secret。"""
+
+    auth: Literal["github-hmac-sha256"]
     secret_name: str  # 署名の鍵を持つ Key Vault の secret 名
+
+
+class PrincipalSource(_SourceBase):
+    """模擬の職場。組み込みの認証が付ける `X-MS-CLIENT-PRINCIPAL-ID` を、設定の ID と比べる。"""
+
+    auth: Literal["easy-auth-principal"]
+
+
+SourceDef = Annotated[HmacSource | PrincipalSource, Field(discriminator="auth")]
 
 
 class SourceRegistry(BaseModel):
@@ -80,6 +104,13 @@ class SourceRegistry(BaseModel):
         return definition is not None and any(
             fnmatchcase(event_type, pattern) for pattern in definition.types
         )
+
+    def hmac_secret_name(self, source: str) -> str:
+        """署名の鍵を持つ Key Vault の secret 名。署名で確かめる送り元だけが持つ。"""
+        definition = self.sources[source]
+        if not isinstance(definition, HmacSource):
+            raise ValueError(f"{source} は署名（HMAC）で確かめる送り元ではない")
+        return definition.secret_name
 
 
 @dataclass(frozen=True)
@@ -169,6 +200,75 @@ def ingest_github(
     return Accepted(event)
 
 
+class WorkplaceData(BaseModel):
+    """業務システムの変化の中身。記録の全文を持つ。隠しラベルなど、ほかの項目は受けない（21.16）。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    workplace: str  # 職場の ID。振り分けの鍵（例 k2-door）
+    record: dict[str, Any]  # 記録の全文。id は職場の中で一意
+
+    @field_validator("workplace")
+    @classmethod
+    def _workplace_is_simple(cls, value: str) -> str:
+        if not _WORKPLACE_ID_PATTERN.fullmatch(value):
+            raise ValueError("workplace は小文字の英数字とハイフン")
+        return value
+
+    @field_validator("record")
+    @classmethod
+    def _record_has_an_id(cls, value: dict[str, Any]) -> dict[str, Any]:
+        record_id = value.get("id")
+        if not (isinstance(record_id, str) and _DELIVERY_PATTERN.fullmatch(record_id)):
+            raise ValueError("record.id は英数字と . _ - の文字列")
+        return value
+
+
+class WorkplaceEnvelope(BaseModel):
+    """`POST /workplace` の本文。CloudEvents 1.0 に近い形で、subject は ingest が決める。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    specversion: Literal["1.0"] = "1.0"
+    source: Literal["workplace"] = "workplace"
+    id: str
+    type: str  # com.contoso.workplace.<種類>.<動作>
+    time: AwareDatetime
+    data: WorkplaceData
+
+    @field_validator("id")
+    @classmethod
+    def _id_is_simple(cls, value: str) -> str:
+        if not _DELIVERY_PATTERN.fullmatch(value):
+            raise ValueError("id は英数字と . _ - の文字列")
+        return value
+
+
+def ingest_workplace(raw_body: bytes, registry: SourceRegistry) -> Accepted | Rejected:
+    """模擬の職場の記録の変化を CloudEvent にする。呼び出した主体の確認は呼び出し側が先に行う。"""
+    if len(raw_body) > MAX_BODY_BYTES:
+        return Rejected(413, f"本文が {MAX_BODY_BYTES} バイトを超えている")
+    try:
+        envelope = WorkplaceEnvelope.model_validate_json(raw_body)
+    except ValidationError as e:
+        return Rejected(400, f"CloudEvent として読めない（{e.error_count()} 件の誤り）")
+    if not _WORKPLACE_TYPE_PATTERN.fullmatch(envelope.type):
+        return Rejected(400, "type は com.contoso.workplace.<種類>.<動作> の形にする")
+    if not registry.accepts(WORKPLACE_SOURCE, envelope.type):
+        return Rejected(422, f"{envelope.type} は登録簿にない")
+    event = GatewayEvent(
+        source=WORKPLACE_SOURCE,
+        id=envelope.id,
+        type=envelope.type,
+        subject=f"{envelope.data.workplace}/{envelope.data.record['id']}",
+        time=envelope.time,
+        data=envelope.data.model_dump(mode="json"),
+    )
+    if len(event.model_dump_json(exclude_none=True).encode()) > MAX_MESSAGE_BYTES:
+        return Rejected(413, f"CloudEvent が {MAX_MESSAGE_BYTES} バイトを超える")
+    return Accepted(event)
+
+
 def github_repo(payload: Mapping[str, Any]) -> str | None:
     repository = payload.get("repository")
     name = repository.get("full_name") if isinstance(repository, dict) else None
@@ -215,6 +315,7 @@ _SUMMARY_FIELDS = (
             "pull_request.title",
             "workflow_run.name",
             "alert.security_advisory.summary",
+            "record.title",
         ),
     ),
     ("action", ("action",)),
@@ -235,12 +336,21 @@ _SUMMARY_FIELDS = (
     ("vulnerable_range", ("alert.security_vulnerability.vulnerable_version_range",)),
     ("first_patched", ("alert.security_vulnerability.first_patched_version.identifier",)),
     ("sender", ("sender.login",)),
+    # 模擬の職場（workplace）の記録
+    ("workplace", ("workplace",)),
+    ("record_id", ("record.id",)),
 )
 # 本文は、イベントそのものの文を先に探す。コメントやレビューのイベントには、それが付いた
 # Issue や PR の本文も入っている。Issue を先に探すと、コメントに何が書かれたかが要約に
 # 入らない（M7 の単位 C で、「止まっています」というコメントを、Triage のモデルも
 # エージェントも見ずに判断していた。設計書 20.32）
-_BODY_PATHS = ("comment.body", "review.body", "issue.body", "pull_request.body")
+_BODY_PATHS = (
+    "comment.body",
+    "review.body",
+    "issue.body",
+    "pull_request.body",
+    "record.body",
+)
 
 
 def _has_null_patched_version(data: Mapping[str, Any]) -> bool:

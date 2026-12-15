@@ -16,3 +16,12 @@ sources:
       - com.github.workflow_run.*
       - com.github.dependabot_alert.*
       - com.github.push
+  # 模擬の職場（M8、設計書 21.6 と 21.16）。業務システムの変化を、模擬の job が POST /workplace に送る。
+  # 署名ではなく、組み込みの認証（Entra）が付ける X-MS-CLIENT-PRINCIPAL-ID を、設定した job の ID
+  # （環境変数 SIM_WRITER_PRINCIPAL_ID）と比べる。未設定ならどの要求も受けない。
+  workplace:
+    owner: 開発基盤チーム
+    auth: easy-auth-principal
+    trust: internal
+    types:
+      - com.contoso.workplace.*

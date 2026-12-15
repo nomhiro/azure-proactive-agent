@@ -55,6 +55,8 @@ def load_config(directory: Path) -> Config:
     ]
     for a in assignments:
         MemoryScope(a.tenant_id, a.project_id)  # memory の名前に使える ID かを、読み込みで確かめる
+        if a.source not in sources.sources:
+            raise ValueError(f"{a.assignment_id}: 送り元 {a.source} がソース登録簿にない")
     scopes_by_project(
         assignments
     )  # github の実行先の食い違いと、repo の二重の担当を、読み込みで確かめる

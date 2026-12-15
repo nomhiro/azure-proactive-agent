@@ -27,22 +27,40 @@ RuleAction = Literal["wake", "record", "ignore", "triage"]  # triage = モデル
 GitHubTarget = Literal["sim", "live"]
 
 
+AssignmentSource = Literal["github", "workplace"]
+
+
 class Assignment(BaseModel):
-    """どのイベントをどのプロジェクトが担当するか。M2 は管理者が登録した有効なものだけ（D10）。"""
+    """どのイベントをどのプロジェクトが担当するか。M2 は管理者が登録した有効なものだけ（D10）。
+
+    振り分けの鍵は送り元で決まる。github は repo、workplace は職場の ID（`data.workplace`）。
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     assignment_id: str
     tenant_id: str
     project_id: str
-    source: str
-    repos: list[str]  # GitHub の担当は repo 単位（12.2）。"contoso/checkout-api"
+    source: AssignmentSource
+    repos: list[str] = []  # github の担当は repo 単位（12.2）。"contoso/checkout-api"
+    workplaces: list[str] = []  # workplace の担当は職場の ID 単位（21.16 の 5）。"k2-door"
     # GitHub への呼び出しの実行先（書き込みも読み取りも）。既定は sim で、本物を呼ばない
     github: GitHubTarget = "sim"
     # 担当者にできる、本文で @メンションしてよい GitHub のログイン。live では必須
     allowed_logins: list[str] = []
     created_by: Literal["admin"] = "admin"
     status: Literal["active"] = "active"
+
+    @model_validator(mode="after")
+    def _keys_match_source(self) -> Assignment:
+        name = self.assignment_id
+        if bool(self.repos) != (self.source == "github"):
+            raise ValueError(f"{name}: repos は source: github のときだけ、必ず書く")
+        if bool(self.workplaces) != (self.source == "workplace"):
+            raise ValueError(f"{name}: workplaces は source: workplace のときだけ、必ず書く")
+        if self.source != "github" and (self.github != "sim" or self.allowed_logins):
+            raise ValueError(f"{name}: github と allowed_logins を書けるのは source: github だけ")
+        return self
 
     @model_validator(mode="after")
     def _live_needs_allowed_logins(self) -> Assignment:
@@ -266,17 +284,22 @@ def collapse_step(
 
 
 def route(event: GatewayEvent, assignments: list[Assignment]) -> list[Assignment]:
-    """イベントを担当するプロジェクト。担当がなければ空。1件が複数に届くこともある。"""
-    repo = github_repo(event.data or {})
-    if repo is None:
-        return []
-    return [
-        a
-        for a in assignments
-        if a.status == "active"
-        and a.source == event.source
-        and repo.casefold() in {r.casefold() for r in a.repos}
-    ]
+    """イベントを担当するプロジェクト。担当がなければ空。1件が複数に届くこともある。
+
+    鍵は送り元で決まる（Assignment）。github は repo、workplace は職場の ID。
+    """
+    active = [a for a in assignments if a.status == "active" and a.source == event.source]
+    data = event.data or {}
+    match event.source:
+        case "github":
+            repo = github_repo(data)
+            if repo is None:
+                return []
+            return [a for a in active if repo.casefold() in {r.casefold() for r in a.repos}]
+        case "workplace":
+            workplace = data.get("workplace")
+            return [a for a in active if workplace in a.workplaces]
+    return []
 
 
 def apply_rules(

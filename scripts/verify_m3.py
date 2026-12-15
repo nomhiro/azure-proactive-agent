@@ -177,7 +177,7 @@ class Env:
         config = load_config(config_dir_from_env())
         secret = KeyVaultSecret(
             SecretClient(os.environ["AZURE_KEY_VAULT_ENDPOINT"], self.credential),
-            config.sources.sources[GITHUB_SOURCE].secret_name,
+            config.sources.hmac_secret_name(GITHUB_SOURCE),
         )
         sent = []
         with httpx.Client(timeout=120) as http:

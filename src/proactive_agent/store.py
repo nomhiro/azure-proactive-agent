@@ -12,6 +12,7 @@
 | github_sim | /repo | worker（承認した GitHub への書き込みの模擬。M5）。github_sim.py |
 | rulesets | /project_id | scripts/rules.py（M6）。Triage が読み、collapse.py も書く |
 | event_archive | /event_key | Triage（担当のあるイベントの本文。M6、TTL 90 日）。影の評価が読む |
+| workplace | /workplace | Triage（模擬の職場の記録の写し。M8、21.16）。workplace.py |
 
 認証は Entra ID のみ（ローカル認証は無効）。
 """
@@ -43,6 +44,7 @@ from proactive_agent.outbox import OUTBOX, CosmosOutboxStore
 from proactive_agent.rulestore import RULESETS, CosmosRuleStore
 from proactive_agent.timers import Timer, TimerConflict, TimerKind
 from proactive_agent.triage import PendingEvent, TriageDecision
+from proactive_agent.workplace import WORKPLACE, CosmosWorkplaceStore
 
 DECISIONS = "decisions"
 PENDING = "pending"
@@ -314,3 +316,4 @@ class Containers:
         # 同じコンテナー（rulesets）に type=collapse の文書として置く。増設はしない
         self.collapse = CosmosCollapseStore(database.get_container_client(RULESETS))
         self.archive = CosmosEventArchive(database.get_container_client(EVENT_ARCHIVE))
+        self.workplace = CosmosWorkplaceStore(database.get_container_client(WORKPLACE))

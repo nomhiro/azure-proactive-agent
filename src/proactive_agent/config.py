@@ -9,6 +9,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
+from proactive_agent.sim_auth import sim_writer_principal_id
+
 DEFAULT_AGENT_NAME = "proactive-agent"
 INBOX_QUEUE = "inbox"
 EVENTS_QUEUE = "events"
@@ -67,6 +69,8 @@ class IngestSettings:
     servicebus_fqdn: str
     key_vault_endpoint: str
     port: int
+    # 模擬の job のオブジェクト ID。なければ /workplace はどの要求も受けない（sim_auth.py）
+    sim_writer_id: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> IngestSettings:
@@ -74,6 +78,7 @@ class IngestSettings:
             _servicebus_fqdn(env),
             _require(env, "AZURE_KEY_VAULT_ENDPOINT"),
             int(env.get("PORT", "8080")),
+            sim_writer_principal_id(env),
         )
 
 

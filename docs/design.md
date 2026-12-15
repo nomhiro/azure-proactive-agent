@@ -2844,6 +2844,20 @@ CLAUDE.md の取り決めでは、デプロイの前に利用者の確認が要�
 
 **足すインフラ（確認が要る）。** 模擬のアカウント（Cosmos DB、serverless）と、模擬の job の ID だけへのデータのロール。Service Bus のキュー `sim` と、job の ID へのキューのスコープの送受信のロール。Container Apps のイベント駆動の job と、そのユーザー割り当ての Managed Identity。ingest の組み込みの認証（Entra）と、そのアプリの登録（チャットの登録を使い回せるかは、作るときに確かめる）。チャットアプリが events キューに送るロール。主の Cosmos DB のコンテナー `workplace`。ペルソナと判定用のモデルのデプロイ（Japan East で使えるものを Learn で確かめる）。
 
+
+### 21.17 単位 1 の「作る順」1 で決めたこと（21.16 が決めていなかったところ）
+
+手元で作って、テストで確かめた。Azure には何も足していない。
+
+**入口の検査（`sim_auth.py`）。** 設定は環境変数 `SIM_WRITER_PRINCIPAL_ID`（模擬の job のオブジェクト ID、UUID）。未設定、または UUID の形でないときは、`/workplace` のどの要求も 403 で断る。`X-MS-CLIENT-PRINCIPAL-ID` がなければ 401、別の ID なら 403。本文は主体の確認のあとで読む。
+
+**`/workplace` の本文。** `{specversion, source: "workplace", id, type, time, data: {workplace, record}}`。`type` は `com.contoso.workplace.<種類>.<動作>`（登録簿の `com.contoso.workplace.*` に合うもの）。`time` は時刻帯つきで、送り側の時刻がそのままイベントの時刻になる。`data.record.id` が要り、職場の中で一意にする。`subject` は ingest が `<workplace>/<record.id>` で決め、本文に書くと 400。`data` に `workplace` と `record` のほかの項目を書くと 400（隠しラベルを誤って載せないため）。
+写しのコンテナー `workplace` は `/workplace` で分け、文書の id は記録の id。`kind` は `type` の `<種類>`。保存済みより古いイベントの再配信は、新しい写しを戻さない。
+
+**担当割り当て。** `source` は `github` か `workplace`。`github` は `repos`、`workplace` は `workplaces` が要り、ほかの送り元には書けない。`SourceDef` の `auth` は `github-hmac-sha256`（`secret_name` が要る）か `easy-auth-principal`（workplace）。
+
+**足すインフラ（21.16 の一覧への追加）。** ingest に環境変数 `SIM_WRITER_PRINCIPAL_ID`。主の Cosmos DB に、パーティションキー `/workplace` のコンテナー `workplace`。
+
 ## 参考
 
 - [Building always-on agents（Anthropic）](https://claude.com/resources/articles/building-always-on-agents)

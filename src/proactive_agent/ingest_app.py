@@ -1,4 +1,7 @@
-"""Ingest。GitHub の webhook を受け、署名を検証して CloudEvent にし、events キューに入れる。
+"""Ingest。GitHub の webhook と模擬の職場の記録の変化を、CloudEvent にして events キューに入れる。
+
+GitHub（`POST /github`）は署名を検証する。模擬の職場（`POST /workplace`）は、組み込みの認証が付ける
+呼び出した主体の ID を、設定した模擬の job の ID と比べる（sim_auth.py、設計書 21.16）。
 
 検証してキューに入れたら 202 を返す。重い処理はしない（設計書 4.1）。GitHub は 10 秒以内の 2xx を
 求める（M2 の 15.7）。Cosmos DB には書かない。同じイベントが2回届いても Ingest では捨てない。
@@ -32,8 +35,10 @@ from proactive_agent.gateway import (
     Ignored,
     SourceRegistry,
     ingest_github,
+    ingest_workplace,
 )
 from proactive_agent.registry import config_dir_from_env, load_config
+from proactive_agent.sim_auth import DENIAL_STATUS, check_sim_writer
 
 log = logging.getLogger(__name__)
 
@@ -104,6 +109,7 @@ def create_app(
     secret: Callable[[], bytes],
     sender: EventSender,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    sim_writer_id: str | None = None,
 ) -> FastAPI:
     app = FastAPI(title="proactive-agent ingest", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -125,7 +131,9 @@ def create_app(
             )
             return JSONResponse({"error": result.reason}, status_code=result.status)
 
-        event = result.event
+        return enqueue(result.event, delivery)
+
+    def enqueue(event: GatewayEvent, delivery: str) -> JSONResponse:
         try:
             sender.send(event)
         except Exception:
@@ -135,6 +143,13 @@ def create_app(
             return JSONResponse({"error": "キューに入れられない"}, status_code=503)
         log.info("受付 delivery=%s event_key=%s type=%s", delivery, event.event_key, event.type)
         return JSONResponse({"status": "accepted", "event_key": event.event_key}, status_code=202)
+
+    def process_workplace(raw_body: bytes) -> JSONResponse:
+        result = ingest_workplace(raw_body, registry)
+        if not isinstance(result, Accepted):
+            log.warning("拒否 workplace status=%d reason=%s", result.status, result.reason)
+            return JSONResponse({"error": result.reason}, status_code=result.status)
+        return enqueue(result.event, result.event.id)
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
@@ -148,6 +163,19 @@ def create_app(
         raw_body = await request.body()
         return await run_in_threadpool(process, dict(request.headers), raw_body)
 
+    @app.post("/workplace")
+    async def workplace(request: Request) -> JSONResponse:
+        # 呼び出した主体が模擬の job か。本文を読む前に確かめる。設定がなければ全部断る
+        verdict = check_sim_writer(request.headers, sim_writer_id)
+        if verdict != "ok":
+            log.warning("workplace を断った: %s", verdict)
+            return JSONResponse({"error": "この主体は受け付けない"}, DENIAL_STATUS[verdict])
+        declared = request.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+            return JSONResponse({"error": "本文が大きすぎる"}, status_code=413)
+        raw_body = await request.body()
+        return await run_in_threadpool(process_workplace, raw_body)
+
     return app
 
 
@@ -158,10 +186,15 @@ def main() -> None:
     credential = DefaultAzureCredential()  # Container Apps では AZURE_CLIENT_ID の Managed Identity
     secret = KeyVaultSecret(
         SecretClient(settings.key_vault_endpoint, credential),
-        config.sources.sources[GITHUB_SOURCE].secret_name,
+        config.sources.hmac_secret_name(GITHUB_SOURCE),
     )
     client = ServiceBusClient(settings.servicebus_fqdn, credential)
-    app = create_app(config.sources, secret, ServiceBusEventSender(client))
+    app = create_app(
+        config.sources,
+        secret,
+        ServiceBusEventSender(client),
+        sim_writer_id=settings.sim_writer_id,
+    )
     log.info("ingest 開始 port=%d queue=%s", settings.port, EVENTS_QUEUE)
     uvicorn.run(app, host="0.0.0.0", port=settings.port, log_config=None)
 

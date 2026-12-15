@@ -75,7 +75,7 @@ def build_console(credential: TokenCredential, servicebus: ServiceBusClient) -> 
     """本物のコンソール。環境変数（azd の出力）を読んでいる前提。確認の script も、これで組む。"""
     containers = Containers(CosmosSettings.from_env(), credential)
     config = load_config(config_dir_from_env())
-    secret_name = config.sources.sources[GITHUB_SOURCE].secret_name
+    secret_name = config.sources.hmac_secret_name(GITHUB_SOURCE)
     rules = RuleDesk(
         containers.rules,
         containers.members,
