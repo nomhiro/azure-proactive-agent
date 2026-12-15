@@ -39,10 +39,26 @@ param dispatcherImage string = 'mcr.microsoft.com/azuredocs/containerapps-hellow
 @description('chat のイメージ。worker と同じ扱い（SERVICE_CHAT_IMAGE_NAME）。')
 param chatImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
 
+@description('sim（模擬の職場の job）のイメージ。worker と同じ扱い（SERVICE_SIM_IMAGE_NAME）。同じ Dockerfile のイメージで、job の定義が起動コマンドを上書きする。')
+param simImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+
 @minLength(36)
 @maxLength(36)
 @description('チャットアプリのサインインに使うアプリ登録の client ID。scripts/setup_chat_auth.py が作って azd env（AZURE_CHAT_CLIENT_ID）に入れる。空では通らない（認証なしで公開しないため）。')
 param chatClientId string
+
+@maxLength(36)
+@description('ingest の /workplace を Easy Auth（Entra、認証なしも通す）で守るアプリ登録の client ID。空なら ingest に Easy Auth も SIM_WRITER_PRINCIPAL_ID も付けない（/workplace はどの要求も 403）。チャットの登録の使い回しを勧める（AZURE_CHAT_CLIENT_ID と同じ値）。設計書 21.16 の 1 と 21.17。')
+param ingestAuthClientId string = ''
+
+@description('ペルソナ用モデル（模擬の job が文面と判定に使う。エージェントの gpt-6-luna とは別のデプロイ）の名前。デプロイ名も同じ名前にする。Japan East の Global Standard にあることを Learn で確かめた（2026-12-15）。')
+param simPersonaModelName string = 'gpt-6.2-sol'
+
+@description('ペルソナ用モデルのバージョン。')
+param simPersonaModelVersion string = '2026-11-17'
+
+@description('ペルソナ用モデルのデプロイの容量（1 が毎分 1,000 トークン）。種類は modelSkuName と同じ。21.12 の見積もりは 1 日 100 万トークン強で、バーストで 429 にならない余裕だけ取る。')
+param simPersonaModelCapacity int = 50
 
 // 同じサブスクリプションで別のテンプレートが同じ環境名を使っても衝突しないよう、
 // リソースグループ名とトークンにこのリポジトリの名前を入れる。
@@ -83,6 +99,11 @@ module resources 'resources.bicep' = {
     dispatcherImage: dispatcherImage
     chatImage: chatImage
     chatClientId: chatClientId
+    simImage: simImage
+    ingestAuthClientId: ingestAuthClientId
+    simPersonaModelName: simPersonaModelName
+    simPersonaModelVersion: simPersonaModelVersion
+    simPersonaModelCapacity: simPersonaModelCapacity
   }
 }
 
@@ -127,3 +148,18 @@ output AZURE_FOUNDRY_ENDPOINT string = resources.outputs.foundryEndpoint
 output AZURE_FOUNDRY_PROJECT_NAME string = resources.outputs.foundryProjectName
 output AZURE_FOUNDRY_PROJECT_ENDPOINT string = resources.outputs.foundryProjectEndpoint
 output AZURE_FOUNDRY_MODEL_DEPLOYMENT_NAME string = resources.outputs.foundryModelDeploymentName
+
+// 模擬の職場（M8 単位 1。設計書 21.16 から 21.18）。SIM_ で始まる名前は sim/settings.py が読む名前で、
+// azd env に入るので、手元の `python -m proactive_agent.sim seed` が load_azd_env でそのまま動く。
+output AZURE_SIM_IDENTITY_NAME string = resources.outputs.simIdentityName
+output AZURE_SIM_IDENTITY_CLIENT_ID string = resources.outputs.simIdentityClientId
+output AZURE_SIM_IDENTITY_PRINCIPAL_ID string = resources.outputs.simIdentityPrincipalId
+output AZURE_SIM_JOB_NAME string = resources.outputs.simJobName
+output AZURE_SIM_COSMOS_ACCOUNT_NAME string = resources.outputs.simCosmosAccountName
+output SIM_COSMOS_ENDPOINT string = resources.outputs.simCosmosEndpoint
+output SIM_COSMOS_DATABASE string = resources.outputs.simCosmosDatabaseName
+output SIM_INGEST_URL string = resources.outputs.simIngestUrl
+output SIM_INGEST_AUDIENCE string = resources.outputs.simIngestAudience
+output SIM_CHAT_URL string = resources.outputs.simChatUrl
+output SIM_CHAT_AUDIENCE string = resources.outputs.simChatAudience
+output SIM_PERSONA_DEPLOYMENT string = resources.outputs.simPersonaDeploymentName

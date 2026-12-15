@@ -6,6 +6,8 @@ name: azure-proactive-agent
 # hosted agent（agent/）は azd の services には入れず、scripts/deploy_agent.py で Foundry にデプロイする。
 # worker、ingest、triage、dispatcher、chat は同じ Dockerfile（PROACTIVE_ROLE で動かすものを選ぶ）。azd は1つの service を
 # 1つの Container App に結びつけるので、service を5つ書く。イメージはそれぞれ別にビルドされる。
+# sim（M8 の模擬の職場）も同じ Dockerfile。結びつく先は Container App ではなく Container Apps の job
+# （Microsoft.App/jobs。azd-service-name のタグで見つける。host は同じ containerapp）。job の定義が起動コマンドを上書きする。
 services:
   worker:
     project: .
@@ -37,6 +39,13 @@ services:
       path: ./Dockerfile
       remoteBuild: true
   chat:
+    project: .
+    language: python
+    host: containerapp
+    docker:
+      path: ./Dockerfile
+      remoteBuild: true
+  sim:
     project: .
     language: python
     host: containerapp

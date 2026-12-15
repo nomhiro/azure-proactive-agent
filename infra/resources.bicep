@@ -24,6 +24,12 @@ param chatImage string
 @maxLength(36)
 @description('チャットアプリのサインインに使う Entra のアプリ登録の client ID（scripts/setup_chat_auth.py が作り、azd env の AZURE_CHAT_CLIENT_ID に入れる）。空だと認証なしで公開してしまうので、空のままではデプロイを通さない。')
 param chatClientId string
+param simImage string
+@description('ingest の /workplace の Easy Auth に使うアプリ登録の client ID。空なら Easy Auth も SIM_WRITER_PRINCIPAL_ID も付けない。')
+param ingestAuthClientId string = ''
+param simPersonaModelName string
+param simPersonaModelVersion string
+param simPersonaModelCapacity int
 
 // 命名: 略称 + リソーストークン。
 var abbrs = {
@@ -42,6 +48,8 @@ var abbrs = {
   triageApp: 'ca-triage-'
   dispatcherApp: 'ca-dispatcher-'
   chatApp: 'ca-chat-'
+  simJob: 'caj-sim-'
+  cosmosSimAccount: 'cosmos-sim-'
   foundryAccount: 'aif-'
   foundryProject: 'proj-'
 }
@@ -51,10 +59,12 @@ var ingestIdentityName = '${abbrs.managedIdentity}ingest-${resourceToken}'
 var triageIdentityName = '${abbrs.managedIdentity}triage-${resourceToken}'
 var dispatcherIdentityName = '${abbrs.managedIdentity}dispatcher-${resourceToken}'
 var chatIdentityName = '${abbrs.managedIdentity}chat-${resourceToken}'
+var simIdentityName = '${abbrs.managedIdentity}sim-${resourceToken}'
 var keyVaultName = '${abbrs.keyVault}${resourceToken}'
 var appsKeyVaultName = '${abbrs.keyVaultApps}${resourceToken}'
 var storageAccountName = '${abbrs.storageAccount}${resourceToken}'
 var cosmosAccountName = '${abbrs.cosmosAccount}${resourceToken}'
+var simCosmosAccountName = '${abbrs.cosmosSimAccount}${resourceToken}'
 var serviceBusNamespaceName = '${abbrs.serviceBus}${resourceToken}'
 var containerRegistryName = '${abbrs.containerRegistry}${resourceToken}'
 var foundryAccountName = '${abbrs.foundryAccount}${resourceToken}'
@@ -64,6 +74,7 @@ var ingestAppName = '${abbrs.ingestApp}${resourceToken}'
 var triageAppName = '${abbrs.triageApp}${resourceToken}'
 var dispatcherAppName = '${abbrs.dispatcherApp}${resourceToken}'
 var chatAppName = '${abbrs.chatApp}${resourceToken}'
+var simJobName = '${abbrs.simJob}${resourceToken}'
 
 // 固定の名前。後のマイルストーンのコードがこの名前を前提にする。
 var memoryContainerName = 'memory'
@@ -71,6 +82,17 @@ var cosmosDatabaseName = 'agent'
 var modelName = 'gpt-6-luna'
 // gpt-6-luna の Global Standard、Japan East の提供バージョン（docs/design.md 13章）。
 var modelVersion = '2026-09-22'
+
+// M8 の模擬の職場（設計書 21.11、21.16、21.18）。
+// 模擬のアカウントのデータベースとコンテナー。パーティションキーは /run_id（sim/cosmos.py の WORLD、HIDDEN、LOG）。
+var simCosmosDatabaseName = 'sim'
+// ペルソナ用のデプロイ名はモデル名と同じにする（エージェントの modelName と同じ流儀）。
+var simPersonaDeploymentName = simPersonaModelName
+var simQueueName = 'sim'
+// job が /workplace と /sim を呼ぶときのトークンの宛先。ingest はチャットの登録を使い回す想定（ingestAuthClientId が空なら
+// ingest は /workplace を受けないので、宛先はチャットのものにしておく。job は 403 で止まる）。
+var simChatAudience = 'api://${chatClientId}'
+var simIngestAudience = empty(ingestAuthClientId) ? simChatAudience : 'api://${ingestAuthClientId}'
 
 // ロールの割り当て先。worker の Managed Identity と、azd を実行した人（ローカル開発用）。
 var workerPrincipal = {
@@ -105,6 +127,12 @@ var developerPrincipals = empty(principalId)
         principalType: principalType
       }
     ]
+// M8（単位 1）。模擬の職場の job の ID。模擬のアカウントを読み書きできるのは、この ID と開発者だけ（21.11）。
+// worker、Triage、Dispatcher、チャット、ingest、hosted agent の ID には、模擬のアカウントのロールを与えない。
+var simPrincipal = {
+  principalId: simIdentity.outputs.principalId
+  principalType: 'ServicePrincipal'
+}
 var dataPlanePrincipals = concat([workerPrincipal], developerPrincipals)
 
 // AVM の roleAssignments は roleDefinitionIdOrName に名前か GUID を取る。
@@ -120,6 +148,9 @@ func assignRole(principals array, role string) array =>
 var foundryUserRoleId = '53ca6127-db72-4b80-b1b0-d745d6d5456d'
 // Foundry Agent Consumer。エージェントのエンドポイントを呼ぶだけの利用者に付ける（worker 用）。
 var foundryAgentConsumerRoleId = 'eed3b665-ab3a-47b6-8f48-c9382fb1dad6'
+// Cognitive Services OpenAI User。推論の呼び出し（chat/completions）だけを許す。Foundry User だとエージェント側の
+// 操作まで含むので、模擬の job には付けない。az role definition list --name で確かめた GUID。
+var cognitiveServicesOpenAiUserRoleId = '5e0bd9bd-7b93-4f28-af87-19fc36ad61bd'
 
 // 監視
 module logAnalytics 'br/public:avm/res/operational-insights/workspace:0.16.2' = {
@@ -191,6 +222,16 @@ module chatIdentity 'br/public:avm/res/managed-identity/user-assigned-identity:0
   name: 'chat-identity'
   params: {
     name: chatIdentityName
+    location: location
+    tags: tags
+  }
+}
+
+// 模擬の職場の job の ID（M8）。
+module simIdentity 'br/public:avm/res/managed-identity/user-assigned-identity:0.6.0' = {
+  name: 'sim-identity'
+  params: {
+    name: simIdentityName
     location: location
     tags: tags
   }
@@ -369,6 +410,13 @@ module cosmos 'br/public:avm/res/document-db/database-account:0.21.2' = {
             paths: ['/event_key']
             defaultTtl: 7776000
           }
+          {
+            // 模擬の職場の業務システムの記録の写し（M8、21.16 の 4）。Triage が、送り元 workplace のイベントを
+            // 判断の前に upsert する。worker の読む道具が読む。読み書きはアカウントのスコープのロール（下）で足りる。
+            // /workplace は職場の ID（例 k2-door）。workplace.py の WORKPLACE がコンテナー名。
+            name: 'workplace'
+            paths: ['/workplace']
+          }
         ]
       }
     ]
@@ -377,6 +425,56 @@ module cosmos 'br/public:avm/res/document-db/database-account:0.21.2' = {
     // チャットアプリには chat の読み書きが要る。コンテナーのスコープに狭めると SDK の
     // メタデータの読み出しが通らないおそれがあるので、アカウントのスコープにした（15章）。
     sqlRoleAssignments: map(concat(dataPlanePrincipals, [triagePrincipal, dispatcherPrincipal, chatPrincipal]), p => {
+      roleDefinitionId: 'Cosmos DB Built-in Data Contributor'
+      principalId: p.principalId
+    })
+  }
+}
+
+// 模擬のアカウント（M8、21.11）。隠しラベル、ペルソナの隠れた知識、エンジンのログを置く。
+// 主のアカウントとは別にして、エージェント側の ID（worker、Triage、Dispatcher、チャット、hosted agent）には
+// データのロールを与えない。そうすれば、エージェント側の ID から読むと 403 になる（21.13 の (6)）。
+// 主のアカウントと同じ作り（serverless、キー認証なし）。ロールはアカウントのスコープ（主のアカウントと同じ理由）。
+module cosmosSim 'br/public:avm/res/document-db/database-account:0.21.2' = {
+  name: 'cosmos-sim'
+  params: {
+    name: simCosmosAccountName
+    location: location
+    tags: tags
+    capacityMode: 'Serverless'
+    zoneRedundant: false
+    enableAutomaticFailover: false
+    backupPolicyType: 'Periodic'
+    disableLocalAuthentication: true
+    networkRestrictions: {
+      publicNetworkAccess: 'Enabled'
+      ipRules: []
+      virtualNetworkRules: []
+    }
+    sqlDatabases: [
+      {
+        name: simCosmosDatabaseName
+        containers: [
+          {
+            // 出来事の予定（WorldEvent）とペルソナの状態
+            name: 'world'
+            paths: ['/run_id']
+          }
+          {
+            // 隠しラベルと、ペルソナの隠れた知識
+            name: 'hidden'
+            paths: ['/run_id']
+          }
+          {
+            // エンジンのログ（何をいつ出し、ペルソナが何を返したか。「済んだ」の印も兼ねる）
+            name: 'log'
+            paths: ['/run_id']
+          }
+        ]
+      }
+    ]
+    // 模擬の job の ID と、開発者（azd を実行した人。手元の seed と確認用）だけ。
+    sqlRoleAssignments: map(concat([simPrincipal], developerPrincipals), p => {
       roleDefinitionId: 'Cosmos DB Built-in Data Contributor'
       principalId: p.principalId
     })
@@ -437,9 +535,36 @@ module serviceBus 'br/public:avm/res/service-bus/namespace:0.17.2' = {
         requiresDuplicateDetection: true
         duplicateDetectionHistoryTimeWindow: 'PT10M'
         // Ingest が送り、Triage が受ける。キューのスコープに絞る。
+        // チャットアプリも送る（M8。chat_wake: mention のプロジェクトで、エージェントあてでない書き込みを、
+        // 送り元 chat のイベントにして Triage に通す。21.16 の 3）。
         roleAssignments: concat(
           assignRole([ingestPrincipal], 'Azure Service Bus Data Sender'),
+          assignRole([chatPrincipal], 'Azure Service Bus Data Sender'),
           assignRole([triagePrincipal], 'Azure Service Bus Data Receiver')
+        )
+      }
+      {
+        // 模擬の job を起こす予約（M8、21.5、21.18）。本文は run id だけで、隠れた内容は入らない。
+        // job が scheduled message で次の時刻を予約し、起きたら受け取って、終わってから完了にする。
+        // 重複検出（21.18）。MessageId は run id と時刻から決まる（sim/wakes.py）ので、同じ予約の繰り返し
+        // （再配信、初めのデータの入れ直し）は 1 件になる。予約済みのメッセージも重複検出の対象
+        // （https://learn.microsoft.com/azure/service-bus-messaging/duplicate-detection#how-it-works）。
+        // 窓は 1 日（最大 7 日）。入れ直しが数時間あとでも、起こす鎖が 2 本にならない。
+        // 注意: 同じ窓の中で、同じ時刻の予約を意図して出し直しても落ちる。配信失敗で dead-letter に入った予約を
+        // 戻すときは、MessageId を変えるか、窓が過ぎるのを待つ。
+        // 重複検出は作成時にしか有効にできない（inbox と同じ）。セッションは使わない（同時に 1 つだけ動かす。job の側で保証）。
+        name: simQueueName
+        requiresDuplicateDetection: true
+        duplicateDetectionHistoryTimeWindow: 'P1D'
+        // job は長く動く（モデルを何度も呼ぶ）。ロックは自動で延ばす（sim/wakes.py）が、落ちたときの再配信は 5 分後（最大）。
+        lockDuration: 'PT5M'
+        maxDeliveryCount: 10
+        // job の ID だけ。送信（次の予約）と受信（起こされて 1 件受け取る）を、キューのスコープで付ける。
+        // KEDA も同じ ID でキューの長さを読む。inbox と events には付けない。
+        // worker は namespace の Data Owner を持つので、このキューも読み書きできる（本文は run id だけで、害はない）。
+        roleAssignments: concat(
+          assignRole([simPrincipal], 'Azure Service Bus Data Sender'),
+          assignRole([simPrincipal], 'Azure Service Bus Data Receiver')
         )
       }
     ]
@@ -461,7 +586,7 @@ module containerRegistry 'br/public:avm/res/container-registry/registry:0.13.3' 
     networkRuleSetDefaultAction: 'Allow'
     // イメージを引くのは worker の ID だけ。
     roleAssignments: assignRole(
-      [workerPrincipal, ingestPrincipal, triagePrincipal, dispatcherPrincipal, chatPrincipal],
+      [workerPrincipal, ingestPrincipal, triagePrincipal, dispatcherPrincipal, chatPrincipal, simPrincipal],
       'AcrPull'
     )
   }
@@ -528,13 +653,30 @@ module foundry 'br/public:avm/res/cognitive-services/account:0.19.3' = {
           capacity: modelCapacity
         }
       }
+      {
+        // 模擬の job のペルソナの文面と判定（M8、21.9）。エージェントのデプロイとは別にして、
+        // 模擬の呼び出しがエージェントの容量（modelCapacity）を食わないようにする。
+        name: simPersonaDeploymentName
+        model: {
+          format: 'OpenAI'
+          name: simPersonaModelName
+          version: simPersonaModelVersion
+        }
+        sku: {
+          name: modelSkuName
+          capacity: simPersonaModelCapacity
+        }
+      }
     ]
     // Foundry User は開発者（azd を実行した人）だけ。worker は呼ぶだけなので、
     // プロジェクトのスコープの Foundry Agent Consumer を付ける（下の workerAgentConsumer）。
     // Triage は Decisions API を呼ぶので、Foundry User をアカウントのスコープで付ける（15章）。
+    // 模擬の job（sim/llm.py）は <アカウント>.openai.azure.com の /openai/v1/chat/completions を呼ぶだけなので、
+    // Cognitive Services OpenAI User にする。アカウントのスコープなので gpt-6-luna も呼べる（デプロイ単位には絞れない）。
     roleAssignments: concat(
       assignRole(developerPrincipals, foundryUserRoleId),
-      assignRole([triagePrincipal], foundryUserRoleId)
+      assignRole([triagePrincipal], foundryUserRoleId),
+      assignRole([simPrincipal], cognitiveServicesOpenAiUserRoleId)
     )
   }
 }
@@ -654,6 +796,7 @@ module workerApp 'br/public:avm/res/app/container-app:0.23.1' = {
 // 初回の provision は仮のイメージ（80 番で待ち受ける）を載せるので、そのときだけ targetPort を 80 にする。
 // そうしないと、仮のイメージが 8080 に応答せず、リビジョンが起動できずに provision が失敗する。
 var ingestOnPlaceholderImage = !contains(ingestImage, '.azurecr.io')
+var ingestSimAuthEnabled = !empty(ingestAuthClientId)
 
 module ingestApp 'br/public:avm/res/app/container-app:0.23.1' = {
   name: 'ingest-app'
@@ -665,6 +808,7 @@ module ingestApp 'br/public:avm/res/app/container-app:0.23.1' = {
     workloadProfileName: 'Consumption'
     activeRevisionsMode: 'Single'
     // GitHub が直接呼ぶので外部に公開する。守りは HMAC の署名（API Management は M2 では使わない。D8）。
+    // /workplace（M8）は、ingestAuthClientId があるときだけ、Easy Auth の裏で模擬の job の ID と比べて受ける（ingestAuth）。
     ingressExternal: true
     ingressTargetPort: ingestOnPlaceholderImage ? 80 : 8080
     ingressTransport: 'http'
@@ -686,13 +830,21 @@ module ingestApp 'br/public:avm/res/app/container-app:0.23.1' = {
           cpu: json('0.25')
           memory: '0.5Gi'
         }
-        env: [
-          { name: 'PROACTIVE_ROLE', value: 'ingest' }
-          { name: 'PORT', value: '8080' }
-          { name: 'AZURE_CLIENT_ID', value: ingestIdentity.outputs.clientId }
-          { name: 'AZURE_SERVICEBUS_ENDPOINT', value: serviceBus.outputs.serviceBusEndpoint }
-          { name: 'AZURE_KEY_VAULT_ENDPOINT', value: keyVault.outputs.uri }
-        ]
+        env: concat(
+          [
+            { name: 'PROACTIVE_ROLE', value: 'ingest' }
+            { name: 'PORT', value: '8080' }
+            { name: 'AZURE_CLIENT_ID', value: ingestIdentity.outputs.clientId }
+            { name: 'AZURE_SERVICEBUS_ENDPOINT', value: serviceBus.outputs.serviceBusEndpoint }
+            { name: 'AZURE_KEY_VAULT_ENDPOINT', value: keyVault.outputs.uri }
+          ],
+          // 模擬の job の ID（設計書 21.16 の 1、21.17）。X-MS-CLIENT-PRINCIPAL-ID は Easy Auth の裏でしか信用できない
+          // ので、Easy Auth を付ける（ingestAuthClientId が非空。下の ingestAuth）ときだけ渡す。
+          // 空なら、ingest は /workplace をどの要求も 403 で断る（sim_auth.py）。
+          ingestSimAuthEnabled
+            ? [{ name: 'SIM_WRITER_PRINCIPAL_ID', value: simIdentity.outputs.principalId }]
+            : []
+        )
       }
     ]
     scaleSettings: {
@@ -885,6 +1037,9 @@ module chatApp 'br/public:avm/res/app/container-app:0.23.1' = {
           { name: 'AZURE_SERVICEBUS_ENDPOINT', value: serviceBus.outputs.serviceBusEndpoint }
           { name: 'AZURE_COSMOS_ENDPOINT', value: cosmos.outputs.endpoint }
           { name: 'AZURE_COSMOS_DATABASE_NAME', value: cosmosDatabaseName }
+          // 模擬の job の ID（21.16 の 1、21.17）。/sim/... は、Easy Auth（下の chatAuth）が付ける主体の ID が
+          // これと一致する要求だけ受ける。chat の Easy Auth は常に有効なので、無条件に渡す。
+          { name: 'SIM_WRITER_PRINCIPAL_ID', value: simIdentity.outputs.principalId }
         ]
       }
     ]
@@ -948,6 +1103,149 @@ resource chatAuth 'Microsoft.App/containerApps/authConfigs@2025-01-01' = {
   }
 }
 
+resource ingestAppResource 'Microsoft.App/containerApps@2025-01-01' existing = {
+  name: ingestAppName
+  dependsOn: [ingestApp]
+}
+
+// ingest の Easy Auth（M8、21.16 の 1）。ingestAuthClientId が非空のときだけ作る。
+// 「認証なしでも通す」（AllowAnonymous）にする。GitHub の webhook（/github）はトークンを持たず、今の HMAC の署名で
+// 守るので、サインインへ転送してはいけない。bearer トークンが付いた要求は Easy Auth が検証し、通った要求にだけ
+// X-MS-CLIENT-PRINCIPAL-ID を付ける。外からの要求はこの見出しを付けられない（Learn: Access user claims）。
+// テナントのどのクライアントでもトークンは取れる（Learn: Daemon client application）ので、
+// どの主体かの比較は、アプリが SIM_WRITER_PRINCIPAL_ID（模擬の job の ID）とする（sim_auth.py）。
+// 登録は chat と同じものを使い回せる（requestedAccessTokenVersion = 2 で、発行者は v2.0。api://<client ID> の
+// 識別子 URI がある。リダイレクトはサインインへ転送しないので使わない）。クライアントシークレットは持たない。
+resource ingestAuth 'Microsoft.App/containerApps/authConfigs@2025-01-01' = if (ingestSimAuthEnabled) {
+  parent: ingestAppResource
+  name: 'current'
+  properties: {
+    platform: {
+      enabled: true
+    }
+    globalValidation: {
+      unauthenticatedClientAction: 'AllowAnonymous'
+    }
+    identityProviders: {
+      azureActiveDirectory: {
+        enabled: true
+        registration: {
+          clientId: ingestAuthClientId
+          openIdIssuer: '${environment().authentication.loginEndpoint}${tenant().tenantId}/v2.0'
+        }
+        validation: {
+          allowedAudiences: ['api://${ingestAuthClientId}']
+        }
+      }
+    }
+    login: {
+      preserveUrlFragmentsForLogins: false
+    }
+    httpSettings: {
+      requireHttps: true
+    }
+  }
+}
+
+// 模擬の職場の job（M8、21.16 から 21.18）。sim キューの予約で 1 つずつ起き、`python -m proactive_agent.sim run-due` を
+// 1 回実行して終わる。イメージは azd deploy が入れ替える（azure.yaml の services.sim。azd-service-name のタグで対応づける。
+// Container Apps の job も同じ host: containerapp で、azd が Microsoft.App/jobs の API でイメージを更新する）。
+//
+// イベント駆動の job と、managed identity で認証する KEDA の azure-servicebus scaler の書き方（2026-12-15 に Learn で確かめた）。
+//   - job（triggerType: Event、eventTriggerConfig の parallelism、replicaCompletionCount、scale）:
+//     https://learn.microsoft.com/azure/container-apps/jobs#event-driven-jobs
+//     https://learn.microsoft.com/azure/templates/microsoft.app/jobs?pivots=deployment-language-bicep
+//   - scale rule の identity（ユーザー割り当ての Managed Identity のリソース ID。auth の代わりに使う）:
+//     https://learn.microsoft.com/azure/container-apps/managed-identity#use-managed-identity-for-scale-rules
+//   - KEDA の azure-servicebus の metadata（queueName、namespace、messageCount）:
+//     https://learn.microsoft.com/azure/container-apps/scale-app#custom
+//   - azd での job のデプロイ: https://learn.microsoft.com/azure/developer/azure-developer-cli/container-apps-workflows#deploy-container-app-jobs
+//
+// 同時に 1 つだけ動かす（21.18。同じ書き込みを 2 回判定しないように）。parallelism、replicaCompletionCount、
+// maxExecutions を 1 にする。起動中のメッセージはロックされてキューの長さに入らないので、次の実行は
+// 今の実行が終わってから起きる。
+//
+// 起動コマンドを上書きする。Dockerfile の CMD は `python -m proactive_agent`（PROACTIVE_ROLE で選ぶ）で、sim の役はない。
+// アプリは仮のイメージ（provision 直後）でも定義が壊れないよう command を上書きしないが、job は予約が来るまで
+// 起動しないので、上書きしても provision は壊れない。仮のイメージのままで予約が来ると実行は失敗する（azd deploy の前に seed しない）。
+// replicaRetryLimit は 0。失敗した実行の再試行は、メッセージの再配信（ロックの期限切れ、最大 10 回）に任せる。
+// replicaTimeout 1800 秒は、sim/wakes.py のロックの延長（600 秒）より長い。
+module simJob 'br/public:avm/res/app/job:0.7.2' = {
+  name: 'sim-job'
+  params: {
+    name: simJobName
+    location: location
+    tags: union(tags, { 'azd-service-name': 'sim' })
+    environmentResourceId: containerAppsEnvironment.outputs.resourceId
+    workloadProfileName: 'Consumption'
+    triggerType: 'Event'
+    replicaTimeout: 1800
+    replicaRetryLimit: 0
+    eventTriggerConfig: {
+      parallelism: 1
+      replicaCompletionCount: 1
+      scale: {
+        minExecutions: 0
+        maxExecutions: 1
+        pollingInterval: 30
+        rules: [
+          {
+            name: 'sim-wake'
+            type: 'azure-servicebus'
+            metadata: {
+              queueName: simQueueName
+              namespace: serviceBusNamespaceName
+              messageCount: '1'
+            }
+            // KEDA が job の Managed Identity で sim の長さを読む（Data Receiver をキューのスコープで付けてある）。
+            identity: simIdentity.outputs.resourceId
+          }
+        ]
+      }
+    }
+    managedIdentities: {
+      userAssignedResourceIds: [simIdentity.outputs.resourceId]
+    }
+    // ACR からのイメージの取得は job の Managed Identity（AcrPull）。
+    registries: [
+      {
+        server: containerRegistry.outputs.loginServer
+        identity: simIdentity.outputs.resourceId
+      }
+    ]
+    containers: [
+      {
+        name: 'sim'
+        image: simImage
+        command: ['/app/.venv/bin/python']
+        args: ['-m', 'proactive_agent.sim', 'run-due']
+        resources: {
+          cpu: '0.5'
+          memory: '1Gi'
+        }
+        // sim/settings.py が読む環境変数。キーや接続文字列は渡さない。
+        env: [
+          // DefaultAzureCredential が job のユーザー割り当ての Managed Identity を選ぶのに使う。
+          { name: 'AZURE_CLIENT_ID', value: simIdentity.outputs.clientId }
+          { name: 'AZURE_SERVICEBUS_ENDPOINT', value: serviceBus.outputs.serviceBusEndpoint }
+          { name: 'SIM_COSMOS_ENDPOINT', value: cosmosSim.outputs.endpoint }
+          { name: 'SIM_COSMOS_DATABASE', value: simCosmosDatabaseName }
+          { name: 'SIM_WAKE_QUEUE', value: simQueueName }
+          { name: 'SIM_INGEST_URL', value: 'https://${ingestApp.outputs.fqdn}' }
+          { name: 'SIM_INGEST_AUDIENCE', value: simIngestAudience }
+          { name: 'SIM_CHAT_URL', value: 'https://${chatApp.outputs.fqdn}' }
+          { name: 'SIM_CHAT_AUDIENCE', value: simChatAudience }
+          { name: 'SIM_PERSONA_DEPLOYMENT', value: simPersonaDeploymentName }
+          // ペルソナ用のデプロイのあるアカウント。エージェントと同じ Foundry のアカウント。
+          { name: 'SIM_OPENAI_ENDPOINT', value: 'https://${foundryAccountName}.openai.azure.com' }
+        ]
+      }
+    ]
+  }
+  // モデルのデプロイとロール（アカウントのモジュール）を待つ。名前でしか参照していないので明示する。
+  dependsOn: [foundry]
+}
+
 // 出力。エンドポイント、名前、Managed Identity の clientId だけ。
 output workerIdentityName string = workerIdentity.outputs.name
 output workerIdentityClientId string = workerIdentity.outputs.clientId
@@ -985,3 +1283,15 @@ output foundryEndpoint string = foundry.outputs.endpoint
 output foundryProjectName string = foundryProject.name
 output foundryProjectEndpoint string = 'https://${foundryAccountName}.services.ai.azure.com/api/projects/${foundryProjectName}'
 output foundryModelDeploymentName string = modelName
+output simIdentityName string = simIdentity.outputs.name
+output simIdentityClientId string = simIdentity.outputs.clientId
+output simIdentityPrincipalId string = simIdentity.outputs.principalId
+output simJobName string = simJob.outputs.name
+output simCosmosAccountName string = cosmosSim.outputs.name
+output simCosmosEndpoint string = cosmosSim.outputs.endpoint
+output simCosmosDatabaseName string = simCosmosDatabaseName
+output simIngestUrl string = 'https://${ingestApp.outputs.fqdn}'
+output simIngestAudience string = simIngestAudience
+output simChatUrl string = 'https://${chatApp.outputs.fqdn}'
+output simChatAudience string = simChatAudience
+output simPersonaDeploymentName string = simPersonaDeploymentName

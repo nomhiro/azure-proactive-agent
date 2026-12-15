@@ -29,8 +29,14 @@
     "chatImage": {
       "value": "${SERVICE_CHAT_IMAGE_NAME=mcr.microsoft.com/azuredocs/containerapps-helloworld:latest}"
     },
+    "simImage": {
+      "value": "${SERVICE_SIM_IMAGE_NAME=mcr.microsoft.com/azuredocs/containerapps-helloworld:latest}"
+    },
     "chatClientId": {
       "value": "${AZURE_CHAT_CLIENT_ID}"
+    },
+    "ingestAuthClientId": {
+      "value": "${AZURE_INGEST_AUTH_CLIENT_ID}"
     }
   }
 }
