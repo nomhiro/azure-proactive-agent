@@ -136,6 +136,8 @@ def build_prompt(
 def _thread_section(thread_key: str, messages: Sequence[ChatMessage]) -> str:
     rows = [
         {
+            # 書き込みの ID。勘所メモなどの「出どころ」に書けるように渡す（設計書 21.8）
+            "id": m.id,
             "author": m.author.name,
             "author_kind": m.author.kind,
             "at": m.created_at.astimezone(UTC).isoformat(timespec="seconds"),

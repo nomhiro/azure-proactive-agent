@@ -286,6 +286,8 @@ def test_member_message_prompt_carries_the_thread_history_and_the_reply_uses_its
     prompt = agent.inputs[0]
     assert "thread_key=m-1" in prompt and "CI が落ちた" in prompt and "Hana" in prompt
     assert "別の話題" not in prompt
+    # 書き込みの ID も渡す（勘所メモの出どころに書けるように）
+    assert '"id": "a1"' in prompt and '"id": "m1"' in prompt
     assert [(p.thread_key, p.text) for p in result.posts] == [("m-1", "テストが落ちています")]
 
 
