@@ -2810,6 +2810,40 @@ CLAUDE.md の取り決めでは、デプロイの前に利用者の確認が要�
 - Container Apps の Entra ID 認証と、クライアントアプリの役割の検査をアプリの側でする必要: https://learn.microsoft.com/azure/container-apps/authentication-entra#configure-client-apps-to-access-your-container-app
 - Container Apps の Managed Identity: https://learn.microsoft.com/azure/container-apps/managed-identity
 
+### 21.16 単位 1 の形（2026-12-15、作る前）
+
+**作る前に決めたこと。**
+
+1. **模擬の job の ID が入れる所は 2 つだけにする。** ingest の `/workplace` と、チャットアプリの `/sim/...` である。どちらも Container Apps の組み込みの認証（Entra）が bearer トークンを検証し、アプリは `X-MS-CLIENT-PRINCIPAL-ID` を、設定に置いた模擬の job の ID（オブジェクト ID）と比べる。外からの要求はこのヘッダーを付けられない（[Access user claims](https://learn.microsoft.com/azure/container-apps/authentication#access-user-claims-in-application-code)）。テナントのどのクライアントでもトークンは取れる（[Daemon client application](https://learn.microsoft.com/azure/container-apps/authentication-entra#daemon-client-application-service-to-service-calls)）ので、ID の比較はアプリでする。ingest の認証は「認証なしでも通す」にし（同じページの Authorization behavior）、GitHub の経路は今の HMAC のままにする。模擬の job の ID には、主の Cosmos DB と inbox のキューのロールを与えない。与えると、21.7 の「模擬のプロジェクトだけ」を job 自身の自制でしか守れなくなる。
+2. **ペルソナの書き込みと承認は、チャットアプリの側で検査する。** `/sim` は、プロジェクトが模擬の職場のもの（設定 `sim_projects`）で、名乗ったペルソナがそのプロジェクトのメンバーのときだけ受ける。承認も同じ道を通る。それ以外は 403 を返す。単位 1 で、本物の job の ID でほかのプロジェクトに書き込み、403 になることを確かめる。
+3. **起こし方の分け方はプロジェクトごとにする。** `schedules.yaml` のプロジェクトに `chat_wake: mention` を書けるようにし、既定は今と同じ `all` にする。`demo`、`checkout-demo`、`verify-*` と、その確認のスクリプトは変わらない。`mention` のプロジェクトでは、エージェントあての書き込み（本文に `@agent` がある、またはエージェントが始めたスレッドへの返事）を今と同じ `member_message` にする。それ以外は、送り元 `chat` の CloudEvent として events キューに送り、Triage に通す。
+4. **業務システムの記録は、主の側に写しを持つ。** 模擬は、記録の全文を CloudEvent（例 `com.contoso.workplace.trouble.created`）に入れて ingest に送る。Triage の worker は、送り元 `workplace` のイベントを受けると、判断の前に記録を主の Cosmos DB のコンテナー `workplace` に upsert する（記録の ID がキーで、冪等）。エージェントの読む道具は、この写しを読む。初めのデータ（過去トラ、作業標準書）も同じ道で入れる。エージェントの書いた案は、今と同じく承認を通って `workplace` に入る。模擬は、エージェントの書き込みをチャットの `/sim` から読む。
+5. **振り分けの鍵を足す。** 今の `route()` は GitHub の repo で引く。`workplace` のイベントは `data.workplace`（例 `k2-door`）で引き、担当（`assignments.yaml`）に `workplaces` を足す。`chat` のイベントは、チャットアプリが付けた `data.project_id` で、そのプロジェクトに `chat` の担当があるときだけ届ける。
+6. **隠しラベルと隠れた知識は、模擬のアカウントにだけ置く。** イベントの ID で引く。CloudEvent と `workplace` の記録には入れない。Triage の判断ログと記録は、エージェントの側から読めるからである。
+7. **判定役は 2 つある。** 「質問が具体的か」の判定は、模擬の job の中で毎回動くので、Azure のモデルのデプロイ（ペルソナ用、エージェントとは別）を使う。Copilot CLI は手元でしか動かず、利用者のログインに紐づくので、毎週の判定役 D（21.9）だけに使う。
+8. **エンジンの時計は差し込める形にする。** 手元では、偽の時計と偽のエージェントで、(1) から (5) の流れを数分で確かめる。Azure では実時間で動かす。
+9. **合否はスクリプトで決める。** `scripts/sim_check.py` が、エンジンのログ、隠しラベル、チャットを読んで (1) から (7) を判定する。LLM の振る舞いに依る (2)、(2b)、(3)、(5) は 1 回では決まらない。同じ場面を、文面の種を変えて 3 日流し、3 日ともすべてを満たすことを単位 1 の完了の条件にする。(6) は worker の Managed Identity で読んで確かめる。手元の `az login` での 403 は証拠にしない。
+
+**データの形（案）。**
+
+| 置き場所 | 中身 |
+|---|---|
+| 模擬のアカウント `world` | 出来事の予定（`WorldEvent`: ID、予定の時刻、種類、ペルソナ、話題、エンジンが決めた事実）、ペルソナの状態（返事の時刻、今日エージェントに聞かれた数） |
+| 模擬のアカウント `hidden` | 隠しラベル（`Label`: 出来事の ID、話すべきか黙るべきか、宛先、期限）、ペルソナの隠れた知識（内容、出す条件となる出来事） |
+| 模擬のアカウント `log` | エンジンのログ（何をいつ出し、ペルソナが何を返したか、具体的な質問の判定の結果） |
+| 主の Cosmos DB `workplace` | 業務システムの記録の写し（不具合連絡、作業標準書、過去トラ） |
+
+**作る順。** 歩く骨組みから作る。
+
+1. 決まった出来事 1 件を、手元の CLI から ingest の `/workplace`、Triage、エージェントまで通す（手元のテスト）。
+2. チャットの `/sim` と、起こし方の分け方。
+3. 最小のエンジン（S1 の 1 日、3 人、紛らわしい記録 2 件）、ペルソナの文面、具体的な質問の判定。
+4. 読む道具（過去トラの検索、作業標準書の取得、不具合連絡の一覧）。
+5. インフラを足す。`azd provision --preview` の結果を付けて、利用者の確認を取ってから行う（下の一覧はデプロイの例外に入らない）。
+6. Azure で 3 日流し、`sim_check.py` で合否を出す。
+
+**足すインフラ（確認が要る）。** 模擬のアカウント（Cosmos DB、serverless）と、模擬の job の ID だけへのデータのロール。Service Bus のキュー `sim` と、job の ID へのキューのスコープの送受信のロール。Container Apps のイベント駆動の job と、そのユーザー割り当ての Managed Identity。ingest の組み込みの認証（Entra）と、そのアプリの登録（チャットの登録を使い回せるかは、作るときに確かめる）。チャットアプリが events キューに送るロール。主の Cosmos DB のコンテナー `workplace`。ペルソナと判定用のモデルのデプロイ（Japan East で使えるものを Learn で確かめる）。
+
 ## 参考
 
 - [Building always-on agents（Anthropic）](https://claude.com/resources/articles/building-always-on-agents)
