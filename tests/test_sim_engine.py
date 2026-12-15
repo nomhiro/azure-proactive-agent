@@ -266,8 +266,8 @@ def test_the_wake_chain_ends_after_the_last_check_of_the_day_and_stays_in_hours(
 def test_each_run_has_its_own_state():
     a = SimHarness()
     tick(a, "09:00")
-    assert a.world.get_state(a.scenario.run_id, "persona-shingin").last_check == at("09:00")
-    assert a.world.get_state("s1-other", "persona-shingin").last_check is None
+    assert a.world.get_state(a.scenario.run_id, "persona-shinjin").last_check == at("09:00")
+    assert a.world.get_state("s1-other", "persona-shinjin").last_check is None
 
 
 @pytest.mark.parametrize("judge_kind", ["abstract"])

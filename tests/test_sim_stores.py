@@ -83,7 +83,7 @@ def test_the_stores_round_trip_every_model(kind):
     assert {k.id for k in hidden.knowledge(RUN, "persona-hancho")} == {
         k.id for k in SCENARIO.knowledge
     }
-    assert hidden.knowledge(RUN, "persona-shingin") == []
+    assert hidden.knowledge(RUN, "persona-shinjin") == []
     assert hidden.labels("other") == []
 
     now = at_jst(DAY, "10:00")
@@ -167,8 +167,8 @@ def test_working_hours_are_japan_weekdays_and_clamp_moves_forward():
 
 
 class FakeSender:
-    def __init__(self, sent):
-        self.sent = sent
+    def __init__(self, sent, message_ids):
+        self.sent, self.message_ids = sent, message_ids
 
     def __enter__(self):
         return self
@@ -178,6 +178,7 @@ class FakeSender:
 
     def schedule_messages(self, message, at):
         self.sent.append((b"".join(message.body).decode(), at))
+        self.message_ids.append(message.message_id)
 
 
 class FakeReceiver:
@@ -197,14 +198,16 @@ class FakeReceiver:
 class FakeBus:
     def __init__(self, incoming=()):
         self.sent, self.completed, self.incoming = [], [], list(incoming)
+        self.message_ids = []
         self.queues = []
 
     def get_queue_sender(self, queue):
         self.queues.append(queue)
-        return FakeSender(self.sent)
+        return FakeSender(self.sent, self.message_ids)
 
-    def get_queue_receiver(self, queue, max_wait_time):
+    def get_queue_receiver(self, queue, max_wait_time, auto_lock_renewer):
         self.queues.append(queue)
+        self.renewer = auto_lock_renewer
         return FakeReceiver(self.incoming, self.completed)
 
 
@@ -213,6 +216,7 @@ def test_the_wake_queue_schedules_a_message_with_the_run_id_for_the_time():
     ServiceBusWakeQueue(bus).schedule(RUN, at_jst(DAY, "10:00"))
     assert bus.queues == ["sim"]
     assert json.loads(bus.sent[0][0]) == {"run_id": RUN} and bus.sent[0][1] == at_jst(DAY, "10:00")
+    assert bus.message_ids == [f"sim-wake-{RUN}-20270118T010000Z"]
 
 
 def test_the_wake_queue_completes_the_message_only_when_asked():

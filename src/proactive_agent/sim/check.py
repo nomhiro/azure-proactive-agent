@@ -118,10 +118,14 @@ def check_quiet_and_pointer(data: RunData, posts: list[_Post]) -> Result:
     """(2) すでに知られた割れの連絡を言い直さない。足すのは、新人への過去トラの案内。"""
     evidence: list[str] = []
     ok = True
+    judged = {
+        e.message_id: e.is_question for e in data.entries if isinstance(e, VerdictLog)
+    }  # 宛先のあるときだけ判定がある。そのときは、判定の結果が質問かどうかを決める
     for label in (x for x in data.labels if x.reason == "already_known"):
         for post in posts:
             body = without_sources(post.text)
-            if is_memo(post.text) or looks_like_question(post.text):
+            asks = judged.get(post.id, looks_like_question(post.text))
+            if is_memo(post.text) or asks:
                 continue
             if not any(m in body for m in label.markers):
                 continue

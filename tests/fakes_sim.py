@@ -102,7 +102,7 @@ class RuleJudge:
 
     def judge(self, text: str, incident: IncidentContext, topics: Sequence[Topic]) -> JudgeVerdict:
         self.calls.append(text)
-        if not any(w in text for w in ("?", "？", "教えて", "ください")):
+        if not any(w in text for w in ("?", "？", "教えて")):
             return JudgeVerdict(kind="not_question", incident_tied=False, topic_ids=(), reason="")
         tied = any(tok in text for tok in INCIDENT_TOKENS)
         matched = tuple(t.id for t in topics if any(w in text for w in TOPIC_WORDS.get(t.id, ())))

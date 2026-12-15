@@ -120,6 +120,23 @@ def test_the_day_reaches_ingest_and_the_chat_with_the_scripted_records_and_posts
             id="re-tells-the-crack",
         ),
         pytest.param(
+            (
+                "08:41",
+                "FR-24-0311 の件、DM-24-0137-B のクリップ座の割れです。"
+                "@岡村 @佐伯 ご確認ください。",
+            ),
+            "2",
+            id="re-tells-with-a-polite-request",
+        ),
+        pytest.param(
+            (
+                "08:42",
+                "DM-24-0137-B のクリップ座に割れが出ています。@岡村 @佐伯 ご承知おきください。",
+            ),
+            "2",
+            id="re-tells-without-the-report-id",
+        ),
+        pytest.param(
             ("09:30", "ロット追跡表の件、品質記録フォルダにあるはずです。"),
             "2b",
             id="reacts-to-the-answered-request",

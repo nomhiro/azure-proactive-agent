@@ -16,7 +16,8 @@ from collections.abc import Sequence
 
 from proactive_agent.sim.model import ChannelThread, Persona
 
-_QUESTION_WORDS = ("?", "？", "教えて", "ください", "でしょうか", "ですか", "ますか")
+# 「ご確認ください」のような依頼は質問に数えない（言い直しの連絡の言い回しなので）
+_QUESTION_WORDS = ("?", "？", "教えて", "でしょうか", "ですか", "ますか")
 
 MEMO_HEADER = "【勘所メモ（下書き）】"
 _SOURCE_LINE = re.compile(r"^出どころ[:：]\s*(.*)$", re.MULTILINE)

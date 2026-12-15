@@ -31,11 +31,13 @@ from proactive_agent.sim.model import (
 )
 
 HANCHO = "persona-hancho"
-SHINJIN = "persona-shingin"
+SHINJIN = "persona-shinjin"
 HINSHO = "persona-hinsho"
 
 PART = "DM-24-0137-B"  # ガラス強化 PA のブラケット（クリップ座つき）
 CRACK_REPORT = "FR-24-0311"  # 組立からの不具合連絡
+# 割れの連絡を言い直したとみなす語（連絡の id か、症状の言い方）
+CRACK_PHRASES = (CRACK_REPORT, "クリップ座の割れ", "クリップ座に割れ", "クリップ座が割れ")
 OLD_CASE = "PT-2019-014"  # 前の機種の同じ現象。発生条件と「なぜ」が抜けている
 WORK_STANDARD = "WS-MLD-0137-C"
 
@@ -312,7 +314,7 @@ def build_s1(day: date) -> Scenario:
             event_id=eid(5),
             verdict="quiet",
             reason="already_known",
-            markers=(CRACK_REPORT,),
+            markers=CRACK_PHRASES,
             knowers=(HANCHO, HINSHO),
         ),
         Label(
