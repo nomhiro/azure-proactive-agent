@@ -1,0 +1,32 @@
+# k2-door（模擬の職場）のプロジェクトのルール（設計書 21.19）。
+# 黙るかどうかは、起きたエージェントが charter に従って決める。Triage のモデルは道具を持たず、
+# 過去トラも読めないので、「新人の結論が過去トラと食い違う」ことを見分けられない（2026-12-16 の
+# 1 日目、チャットの書き込みと不具合連絡がすべて record になり、エージェントが一度も起きなかった）。
+# k2-door にはまとめ（brief）の予約がないので、record は誰にも読まれない。
+rules:
+- rule_id: k2-chat-message
+  layer: project
+  match:
+    type: com.contoso.chat.message.posted
+  action: wake
+
+- rule_id: k2-trouble
+  layer: project
+  match:
+    type: com.contoso.workplace.trouble.*
+  action: wake
+
+# 作業標準書と過去トラの登録は、読む道具のための写し。それだけで起こすことはない。
+- rule_id: k2-reference-records
+  layer: project
+  match:
+    type: com.contoso.workplace.doc.*
+  action: record
+  urgency: low
+
+- rule_id: k2-past-case-records
+  layer: project
+  match:
+    type: com.contoso.workplace.past_case.*
+  action: record
+  urgency: low
