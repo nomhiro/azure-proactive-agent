@@ -2946,7 +2946,7 @@ CLAUDE.md の取り決めでは、デプロイの前に利用者の確認が要�
 
 **2 日目のあとの直し（12-17 の夜）。** 利用者の了承を得て、チャットの書き込みの届き方の偏りを 2 か所直した。
 
-- Triage が起こしたチャットの書き込みは、`kind=source` のまま `thread_key` を持つ（`InboxEvent` の `thread_key` を、`member_message` と `source` に許した）。Triage は、送り元 `chat` の `com.contoso.chat.message.posted` のときだけ、`data.thread_key` を移す。run はこの key のスレッドの履歴（書き込みの ID 付き）を付け、「あなたあてではない。書くかどうかは charter で決める。黙るのが普通」と案内する。worker が最後の応答を代わりに書くのは、今までどおり `member_message` だけにする。
+- Triage が起こしたチャットの書き込みは、`kind=source` のまま `thread_key` を持つ（`InboxEvent` の `thread_key` を、`member_message` と `source` に許した）。Triage は、送り元 `chat` の `com.contoso.chat.message.posted` のときだけ、`data.thread_key` を移す。run はこの key のスレッドの履歴（書き込みの ID 付き）を付け、「`@agent` はない。ほかの人あてかもしれず、エージェントの前の書き込みへの答えかもしれないので、履歴で確かめる。書くかどうかは charter で決める」と案内する。「黙るのが普通」とは書かない。班長がエージェントの質問に答えたときも、この経路で届くからである。worker が最後の応答を代わりに書くのは、今までどおり `member_message` だけにする。
 - `mention` のプロジェクトで、「エージェントの書き込みのすぐ後の返事」を `member_message` にするのをやめた。人が始めたスレッドの書き込みは、`@agent` がなければすべて Triage を通る。k2-door ではルール `k2-chat-message` で wake になり、上の形で届く。
 - ツールの説明（`tool_schemas`）は変えていない。hosted agent の側に入っていて、変えると hosted agent の作り直しが要るからである。案内はプロンプトの節に書いた。
 - (3) の質問の聞き方（答えが 1 つに決まる形）は直していない。12-18 の結果を見て決める。

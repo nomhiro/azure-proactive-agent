@@ -152,12 +152,14 @@ def _thread_section(thread_key: str, messages: Sequence[ChatMessage], addressed:
             f"thread_key={thread_key}."
         )
     else:
-        # Triage が起こした書き込みは、エージェントあてではない。返事を求める枠付けにすると、
-        # 相づちや別の人あての質問にまで答える（設計書 21.19 の 2 日目）。
+        # Triage が起こした書き込み（@agent がない）。返事を求める枠付けにすると、相づちや
+        # 別の人あての質問にまで答える（設計書 21.19 の 2 日目）。ただし、エージェントの前の
+        # 質問への答えのこともあるので、黙れとも書かない。
         guide = (
-            "A member wrote in this thread, but not to you; Triage woke you because it may "
-            "matter. Decide by charter.md whether to post; staying silent is normal. If you "
-            f"post about it, use post_message with thread_key={thread_key}."
+            "A member wrote in this thread without @agent; Triage woke you because it may "
+            "matter. It may be addressed to someone else, or it may answer something you "
+            "posted earlier; check the history. Decide by charter.md whether to post. If you "
+            f"post, use post_message with thread_key={thread_key}."
         )
     return (
         f"## chat thread history (thread_key={thread_key}, oldest first, up to "

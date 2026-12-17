@@ -319,8 +319,8 @@ def test_thread_history_is_capped_at_twenty_messages():
 
 
 def test_a_chat_message_triage_woke_carries_its_thread_and_silence_stays_silent():
-    # Triage が起こした書き込みはエージェントあてではない。履歴と書き込みの ID は渡すが、
-    # 返事は求めず、黙って終えても worker は最後の応答を書かない（設計書 21.19）
+    # Triage が起こした書き込み（@agent がない）。履歴と書き込みの ID は渡すが、返事は
+    # 求めず、黙って終えても worker は最後の応答を書かない（設計書 21.19）
     chat = FakeChat()
     newcomer = Author(kind="member", id="persona-shinjin", name="新人")
     chat.add_message(
@@ -345,7 +345,7 @@ def test_a_chat_message_triage_woke_carries_its_thread_and_silence_stays_silent(
     prompt = agent.inputs[0]
     assert "thread_key=m-1" in prompt and '"id": "cm-1"' in prompt
     assert "異常なしと見ています" in prompt
-    assert "not to you" in prompt and "wrote to you" not in prompt
+    assert "without @agent" in prompt and "wrote to you" not in prompt
     assert result.posts == ()
 
 
