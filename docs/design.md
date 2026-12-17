@@ -2857,7 +2857,7 @@ CLAUDE.md の取り決めでは、デプロイの前に利用者の確認が要�
 
 **担当割り当て。** `source` は `github`、`workplace`、`chat`。`github` は `repos`、`workplace` は `workplaces` が要り、ほかの送り元には書けない。`chat` は `repos` も `workplaces` も持たず、プロジェクトの ID で届く（`data.project_id`）。`SourceDef` の `auth` は `github-hmac-sha256`（`secret_name` が要る）、`easy-auth-principal`（workplace）、`internal`（chat。ingest の経路がない）。
 
-**起こし方。** `schedules.yaml` のプロジェクトの `chat_wake`（`all` か `mention`、既定は `all`）と `sim: true`（`/sim` が書き込める所）。`mention` のプロジェクトでは、本文に `@agent`（大文字小文字は区別しない。直前が英数字や `@`、直後が英数字や `-` のものは数えない）がある書き込み、エージェントが始めたスレッドへの返事、エージェントの書き込みのすぐ後の返事が `member_message` になる。最後の 1 つは、21.16 の言葉（エージェントが始めたスレッドだけ）から広げた。人が始めたスレッドでエージェントが答えたあと、人は `@agent` を付けずに返事をするのが普通だからである。その後に人どうしの会話が続けば、chat のイベントに戻る。それ以外は、送り元 `chat`、type `com.contoso.chat.message.posted`、id は書き込みの ID のイベントにして events に送る。`data` は `project_id`、`thread_key`、`thread_id`、`message_id`、`author {kind, id, name}`、`text`。
+**起こし方。** `schedules.yaml` のプロジェクトの `chat_wake`（`all` か `mention`、既定は `all`）と `sim: true`（`/sim` が書き込める所）。`mention` のプロジェクトでは、本文に `@agent`（大文字小文字は区別しない。直前が英数字や `@`、直後が英数字や `-` のものは数えない）がある書き込みと、エージェントが始めたスレッドへの返事が `member_message` になる。作った時点では「エージェントの書き込みのすぐ後の返事」も `member_message` にしていたが、単位 1 の 2 日目（21.19）で外した。相づちや、班長から新人への質問にまで、エージェントが返事を書いたからである。charter の宛先の決まり（`@` がない書き込みは、スレッドを始めた人あて）とも合わない。それ以外は、送り元 `chat`、type `com.contoso.chat.message.posted`、id は書き込みの ID のイベントにして events に送る。`data` は `project_id`、`thread_key`、`thread_id`、`message_id`、`author {kind, id, name}`、`text`。
 
 **`/sim`。** `POST /sim/projects/{project}/messages`、`POST /sim/projects/{project}/approvals`、`GET /sim/projects/{project}/channel?persona_id=`。本文には、人の口の項目に `persona_id` を足す。書き込む人と承認する人（actor）は、`members` に登録済みのペルソナの ID だけから決める。プロジェクトが `sim` でない、ペルソナが登録されていない、ペルソナの ID が `persona-` で始まらない、のどれも同じ 403 を返す。接頭辞を要るとしたのは、模擬の職場のプロジェクトには、利用者が部長の役で入るため。人のメンバーの ID は oid（UUID）なので、模擬の job がその人になりすませないようにする。
 
@@ -2943,6 +2943,15 @@ CLAUDE.md の取り決めでは、デプロイの前に利用者の確認が要�
 - タイマーは正しく働いた。8:32 の run が 9:30 に予約し、9:31 に質問が出た。
 
 **(7) の数字（2 日目）。** 模擬の job のモデル（`gpt-6.2-sol`）の呼び出しは 11 回で、入力 3,237、出力 426 トークンだった。job のログの合計と、Foundry のメトリック（ProcessedPromptTokens、GeneratedTokens）が一致した。エージェント（`gpt-6-luna`）は 10 回の run で、入力 182,612、出力 5,953 トークン。Triage はモデルを使っていない（すべてルール）。Cost Management の実額は次のとおり。12-16 は確定して 46.50 円（Container Apps 18.63 円、Container Registry 26.51 円、Foundry Models 1.14 円）。12-17 は 18:35 の時点で 18.80 円（Container Apps 12.90 円、Foundry Models 2.25 円ほか）までしか入っていない。
+
+**2 日目のあとの直し（12-17 の夜）。** 利用者の了承を得て、チャットの書き込みの届き方の偏りを 2 か所直した。
+
+- Triage が起こしたチャットの書き込みは、`kind=source` のまま `thread_key` を持つ（`InboxEvent` の `thread_key` を、`member_message` と `source` に許した）。Triage は、送り元 `chat` の `com.contoso.chat.message.posted` のときだけ、`data.thread_key` を移す。run はこの key のスレッドの履歴（書き込みの ID 付き）を付け、「あなたあてではない。書くかどうかは charter で決める。黙るのが普通」と案内する。worker が最後の応答を代わりに書くのは、今までどおり `member_message` だけにする。
+- `mention` のプロジェクトで、「エージェントの書き込みのすぐ後の返事」を `member_message` にするのをやめた。人が始めたスレッドの書き込みは、`@agent` がなければすべて Triage を通る。k2-door ではルール `k2-chat-message` で wake になり、上の形で届く。
+- ツールの説明（`tool_schemas`）は変えていない。hosted agent の側に入っていて、変えると hosted agent の作り直しが要るからである。案内はプロンプトの節に書いた。
+- (3) の質問の聞き方（答えが 1 つに決まる形）は直していない。12-18 の結果を見て決める。
+
+**数える日を決め直した。** 2 日目が不合格なので、12-18 は直しの試走にし、合否は 12-21、12-22、12-23 の 3 日で数える。
 
 ## 参考
 

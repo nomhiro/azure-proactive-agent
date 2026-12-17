@@ -37,8 +37,9 @@ class InboxEvent(BaseModel):
     timer_id: str | None = None
     arm_token: str | None = None
     due_at: datetime | None = None
-    # kind=member_message のときだけ（必須）。メンバーが書いたスレッドの key。
-    # エージェントは同じ key で返事する。
+    # メンバーが書いたスレッドの key。エージェントは同じ key で返事する。
+    # kind=member_message（エージェントあて）では必須。kind=source では、Triage が起こした
+    # チャットの書き込み（エージェントあてではない）のときだけ付く（設計書 21.19）。
     thread_key: str | None = None
     # kind=approval_result のときだけ（すべて必須）。どの承認待ち（suspension）の、どの call を、
     # 誰がどう決めたか。actor_id は送る側（チャットアプリ、運用コンソール）が保証する（4.7）。
@@ -62,13 +63,14 @@ class InboxEvent(BaseModel):
 
     @model_validator(mode="after")
     def _member_message_fields(self) -> InboxEvent:
-        if self.kind == "member_message":
-            if not (self.actor_id and self.text and self.thread_key):
-                raise ValueError("kind=member_message には actor_id、text、thread_key が要る")
-            if not is_valid_thread_key(self.thread_key):
-                raise ValueError("thread_key は ^[a-z0-9][a-z0-9-]{0,63}$ の形にする")
-        elif self.thread_key is not None:
-            raise ValueError("thread_key は kind=member_message のときだけ使う")
+        if self.kind == "member_message" and not (self.actor_id and self.text and self.thread_key):
+            raise ValueError("kind=member_message には actor_id、text、thread_key が要る")
+        if self.thread_key is None:
+            return self
+        if self.kind not in ("member_message", "source"):
+            raise ValueError("thread_key は kind=member_message か source のときだけ使う")
+        if not is_valid_thread_key(self.thread_key):
+            raise ValueError("thread_key は ^[a-z0-9][a-z0-9-]{0,63}$ の形にする")
         return self
 
     @model_validator(mode="after")

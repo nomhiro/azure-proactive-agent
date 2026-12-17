@@ -285,6 +285,7 @@ def test_member_message_prompt_carries_the_thread_history_and_the_reply_uses_its
 
     prompt = agent.inputs[0]
     assert "thread_key=m-1" in prompt and "CI が落ちた" in prompt and "Hana" in prompt
+    assert "wrote to you" in prompt
     assert "別の話題" not in prompt
     # 書き込みの ID も渡す（勘所メモの出どころに書けるように）
     assert '"id": "a1"' in prompt and '"id": "m1"' in prompt
@@ -315,6 +316,37 @@ def test_thread_history_is_capped_at_twenty_messages():
     )
     prompt = agent.inputs[0]
     assert "msg-29" in prompt and "msg-10" in prompt and "msg-09" not in prompt
+
+
+def test_a_chat_message_triage_woke_carries_its_thread_and_silence_stays_silent():
+    # Triage が起こした書き込みはエージェントあてではない。履歴と書き込みの ID は渡すが、
+    # 返事は求めず、黙って終えても worker は最後の応答を書かない（設計書 21.19）
+    chat = FakeChat()
+    newcomer = Author(kind="member", id="persona-shinjin", name="新人")
+    chat.add_message(
+        "demo", "m-1", message_id="cm-1", author=newcomer, text="異常なしと見ています", at=NOW
+    )
+    agent = ScriptedAgent([Final("黙る", None)])
+    woken = make_event("e1", text="type: com.contoso.chat.message.posted").model_copy(
+        update={"thread_key": "m-1"}
+    )
+
+    result = run_batch(
+        [woken],
+        InMemoryStore(),
+        agent,
+        timers=make_timer_harness().service,
+        chat=chat,
+        policy=real_policy(),
+        github=SCOPE,
+        clock=lambda: NOW,
+    )
+
+    prompt = agent.inputs[0]
+    assert "thread_key=m-1" in prompt and '"id": "cm-1"' in prompt
+    assert "異常なしと見ています" in prompt
+    assert "not to you" in prompt and "wrote to you" not in prompt
+    assert result.posts == ()
 
 
 def test_source_events_get_no_thread_history():

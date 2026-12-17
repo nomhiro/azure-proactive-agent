@@ -71,11 +71,6 @@ def test_malformed_thread_key_is_rejected_on_the_event(key: str):
         InboxEvent.model_validate({**MEMBER, "thread_key": key})
 
 
-def test_thread_key_belongs_to_member_messages_only():
-    with pytest.raises(ValidationError):
-        InboxEvent.model_validate({**MEMBER, "kind": "source"})
-
-
 # ---- ツール post_message と list_threads ----
 
 

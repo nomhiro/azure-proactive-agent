@@ -21,8 +21,15 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
 
+from proactive_agent.chat import is_valid_thread_key
 from proactive_agent.events import InboxEvent, Urgency
-from proactive_agent.gateway import WORKPLACE_SOURCE, GatewayEvent, summarize
+from proactive_agent.gateway import (
+    CHAT_MESSAGE_TYPE,
+    CHAT_SOURCE,
+    WORKPLACE_SOURCE,
+    GatewayEvent,
+    summarize,
+)
 from proactive_agent.registry import Config
 from proactive_agent.rules import (
     Assignment,
@@ -415,6 +422,14 @@ def _duplicate_of(
     )
 
 
+def _chat_thread_key(event: GatewayEvent) -> str | None:
+    """チャットの書き込みなら、そのスレッドの key。run が履歴を付け、返事の宛先にする。"""
+    if event.source != CHAT_SOURCE or event.type != CHAT_MESSAGE_TYPE:
+        return None
+    key = (event.data or {}).get("thread_key")
+    return key if isinstance(key, str) and is_valid_thread_key(key) else None
+
+
 def _deliver(doc: TriageDecision, event: GatewayEvent, deps: TriageDeps) -> None:
     event_id = inbox_event_id(doc.event_key, doc.project_id)
     summary = summarize(event)
@@ -439,6 +454,7 @@ def _deliver(doc: TriageDecision, event: GatewayEvent, deps: TriageDeps) -> None
                 received_at=doc.received_at,
                 # M2 には GatewayEvent の保管先がない。エージェントに渡す内容は要約をここに持つ。
                 text=f"{summary}\ntriage: {doc.reason}",
+                thread_key=_chat_thread_key(event),
             )
         )
     elif doc.decision == "record":

@@ -170,28 +170,19 @@ def test_a_reply_in_a_thread_the_agent_started_wakes_the_agent(world: SimWorld):
     assert world.events.sent == []
 
 
-def test_a_reply_right_after_the_agent_in_a_thread_a_person_started_wakes_the_agent(
+def test_a_reply_right_after_the_agent_in_a_thread_a_person_started_goes_to_triage(
     world: SimWorld,
 ):
+    # 人が始めたスレッドの @ のない書き込みは、スレッドを始めた人あて（charter の宛先の決まり）。
+    # エージェントの書き込みのすぐ後でも、エージェントへの返事とはみなさない（設計書 21.19）
     first = world.human_post(SIM, "@agent 見て").json()
     key = world.chat.get_thread(SIM, first["thread_id"]).key
     world.chat.add_message(SIM, key, message_id="x", author=AGENT_AUTHOR, text="見ます", at=NOW)
     world.inbox.sent.clear()
     assert world.human_post(SIM, "ありがとう", first["thread_id"]).status_code == 200
-    (event,) = world.inbox.sent
-    assert event.kind == "member_message" and world.events.sent == []
-
-
-def test_people_talking_after_the_agent_in_a_thread_a_person_started_are_chat_events(
-    world: SimWorld,
-):
-    first = world.human_post(SIM, "@agent 見て").json()
-    key = world.chat.get_thread(SIM, first["thread_id"]).key
-    world.chat.add_message(SIM, key, message_id="x", author=AGENT_AUTHOR, text="見ます", at=NOW)
-    world.human_post(SIM, "ありがとう", first["thread_id"])
-    world.inbox.sent.clear()
-    assert world.human_post(SIM, "ところで明日の DR は", first["thread_id"]).status_code == 200
-    assert world.inbox.sent == [] and len(world.events.sent) == 1
+    assert world.inbox.sent == []
+    (event,) = world.events.sent
+    assert event.data["thread_key"] == key
 
 
 def test_the_default_wake_is_all_and_behaves_as_before(world: SimWorld):
@@ -262,7 +253,7 @@ def test_what_the_chat_app_emits_lands_in_triage_with_the_thread_and_the_text():
 
     assert receiver.settled == {message.message_id: "complete"}
     (sent,) = h.inbox.sent  # FakeModel の既定は wake
-    assert (sent.project_id, sent.kind) == (SIM, "source")
+    assert (sent.project_id, sent.kind, sent.thread_key) == (SIM, "source", thread.key)
     assert f"subject: {SIM}/{thread.key}" in sent.text
     assert "author: 生技の 新人" in sent.text and "body: 班長、乾燥の起点はどこですか" in sent.text
 

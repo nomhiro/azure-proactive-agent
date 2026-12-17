@@ -13,8 +13,7 @@
   イベント ID は呼び出し側が決める（`ap-<uuid>`）ので、同じクリックの再送は同じ ID で届く。
 - 起こし方はプロジェクトごと（schedules.yaml の `chat_wake`、M8）。既定の all は上のとおり、
   メンバーの書き込みをすべて `member_message` にする。mention は、エージェントあて
-  （本文に `@agent`、エージェントが始めたスレッドへの返事、エージェントの書き込みのすぐ後の返事）
-  だけを `member_message` にし、
+  （本文に `@agent`、エージェントが始めたスレッドへの返事）だけを `member_message` にし、
   それ以外は送り元 chat の CloudEvent にして events キューに送る（Triage が wake、record、
   ignore を決める）。
 - `/sim/...` は模擬の職場の job だけの入口（設計書 21.16）。サインインした人ではなく、組み込みの
@@ -282,14 +281,12 @@ class ChatService:
             return True
         if AGENT_MENTION.search(stored.text):
             return True
+        # 人が始めたスレッドの書き込みは、エージェントの書き込みのすぐ後でも、スレッドを始めた人
+        # あてとして扱う（charter の宛先の決まり）。エージェントへの返事とみなすと、相づちや
+        # 別の人あての質問にまで返事を書いた（設計書 21.19 の 2 日目）。Triage が起こせば、
+        # エージェントは履歴付きで読み、書くかどうかを自分で決める。
         thread = self.chat.get_thread(project_id, stored.thread_id)
-        if thread is not None and thread.created_by.kind == "agent":
-            return True
-        # 人が始めたスレッドでも、エージェントの書き込みのすぐ後の返事は、エージェントへの返事
-        # とみなす（返事に @agent を付けないのが普通なので）。
-        recent = self.chat.recent_messages(project_id, stored.thread_id, 2)
-        before = [m for m in recent if m.id != stored.id]
-        return bool(before) and before[-1].author.kind == "agent"
+        return thread is not None and thread.created_by.kind == "agent"
 
     def _send_to_inbox(
         self, member: Member, project_id: str, key: str, stored: ChatMessage
