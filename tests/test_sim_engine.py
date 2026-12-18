@@ -1,6 +1,7 @@
 """エンジンの振る舞い: 時刻、冪等、返事の時刻、判定のやり直し、隠れた知識の渡し方。"""
 
 import json
+from datetime import timedelta
 
 import pytest
 
@@ -101,6 +102,16 @@ def test_a_post_made_after_a_check_time_waits_for_the_next_one():
     assert not entries(h, ReplyLog)
     tick(h, "12:00")
     assert len(entries(h, ReplyLog)) == 1
+
+
+def test_a_question_the_agent_posted_on_an_earlier_day_is_neither_seen_nor_answered():
+    h = SimHarness()
+    tick(h, "08:50")
+    h.clock.now = at("08:55") - timedelta(days=1)
+    h.agent_post(ASK, thread_of=h.eid(6))
+    tick(h, "12:00")
+    assert not entries(h, SeenLog)
+    assert not entries(h, ReplyLog)
 
 
 def test_posts_not_addressed_to_a_persona_get_no_reply_but_are_logged_when_seen():

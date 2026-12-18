@@ -52,7 +52,7 @@ from proactive_agent.sim.ports import (
     WorkplaceIngest,
     WorldStore,
 )
-from proactive_agent.sim.scenario import Scenario, message_id_for, topic_id_of
+from proactive_agent.sim.scenario import Scenario, day_start, message_id_for, topic_id_of
 
 logger = logging.getLogger(__name__)
 
@@ -197,12 +197,14 @@ class Engine:
         run_id = self._scenario.run_id
         state = self._world.get_state(run_id, persona.id)
         threads = self._chat.channel(self._project_id, persona.id)
+        # チャットは日をまたいで残る。読むのはこの日の書き込みだけ（前の日の分に答え直さない）
+        opened = day_start(self._scenario.day)
         posts = sorted(
             (
                 (thread, m)
                 for thread in threads
                 for m in thread.messages
-                if m.kind == "agent" and m.created_at <= check
+                if m.kind == "agent" and opened <= m.created_at <= check
             ),
             key=lambda pair: (pair[1].created_at, pair[1].id),
         )
