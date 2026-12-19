@@ -128,6 +128,30 @@ def test_list_threads_only_shows_the_current_project():
     assert json.loads(run("list_threads", {}, make_context(chat=chat))) == []
 
 
+def test_read_thread_returns_the_messages_oldest_first_with_their_ids():
+    chat = FakeChat()
+    _post(chat, "demo", "topic", 0, "最初の質問")
+    _post(chat, "demo", "topic", 1, "返事")
+    _post(chat, "demo", "other-topic", 2, "別の話")
+    found = json.loads(run("read_thread", {"thread_key": "topic"}, make_context(chat=chat)))
+    assert [(m["id"], m["text"]) for m in found] == [
+        ("demo-topic-0", "最初の質問"),
+        ("demo-topic-1", "返事"),
+    ]
+    assert found[0]["author_kind"] == "agent"
+
+
+def test_read_thread_does_not_read_another_projects_thread():
+    chat = FakeChat()
+    _post(chat, "other", "topic", 0, "t")
+    assert run("read_thread", {"thread_key": "topic"}, make_context(chat=chat)).startswith("Error:")
+
+
+@pytest.mark.parametrize("key", ["", "Bad Key", "-x"])
+def test_read_thread_rejects_a_malformed_key(key: str):
+    assert run("read_thread", {"thread_key": key}, make_context()).startswith("Error:")
+
+
 def test_list_threads_rejects_a_bad_limit():
     assert run("list_threads", {"limit": 0}, make_context()).startswith("Error:")
     assert run("list_threads", {"limit": "5"}, make_context()).startswith("Error:")

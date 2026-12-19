@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import hashlib
 import re
-from datetime import datetime
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
 from azure.cosmos import ContainerProxy
@@ -92,11 +93,28 @@ class ChatMessage(BaseModel):
 
 
 class ChatReader(Protocol):
-    """worker が読むだけの口。run のプロンプトと list_threads ツールが使う。"""
+    """worker が読むだけの口。run のプロンプトと、list_threads、read_thread のツールが使う。"""
 
     def recent_threads(self, project_id: str | None, limit: int) -> list[ChatThread]: ...
 
     def recent_messages(self, project_id: str, thread_id: str, limit: int) -> list[ChatMessage]: ...
+
+
+def message_rows(messages: Sequence[ChatMessage]) -> list[dict[str, str]]:
+    """エージェントに見せるスレッドの書き込み。
+
+    id は、勘所メモなどの「出どころ」に書けるように渡す（設計書 21.8）。
+    """
+    return [
+        {
+            "id": m.id,
+            "author": m.author.name,
+            "author_kind": m.author.kind,
+            "at": m.created_at.astimezone(UTC).isoformat(timespec="seconds"),
+            "text": m.text,
+        }
+        for m in messages
+    ]
 
 
 def title_of(text: str) -> str:

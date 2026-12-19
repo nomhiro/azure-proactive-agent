@@ -141,6 +141,24 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             },
         },
     },
+    "read_thread": {
+        "description": (
+            "Read the recent messages of one chat thread of the project, oldest first (up to "
+            "20), each with id, author, author_kind, at and text. Use it when the thread's "
+            "history is not in the prompt, for example when a timer wakes you to check whether "
+            "a member replied. Executed by the worker."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "thread_key": {
+                    "type": "string",
+                    "description": "The thread's key, as list_threads returns it",
+                },
+            },
+            "required": ["thread_key"],
+        },
+    },
     "github_comment": {
         "description": (
             "Write a comment on an issue or pull request of one of the project's repositories. "

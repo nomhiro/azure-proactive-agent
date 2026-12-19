@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any, Literal
 
-from proactive_agent.chat import ChatReader, is_valid_thread_key
+from proactive_agent.chat import ChatReader, is_valid_thread_key, message_rows, thread_id_for
 from proactive_agent.github_client import GitHubApiError
 from proactive_agent.github_read import LOG_LINES_DEFAULT, LOG_LINES_MAX, MAX_LIST, GitHubReader
 from proactive_agent.github_target import NO_GITHUB, GitHubScope, mentions_in
@@ -44,6 +44,7 @@ MAX_GITHUB_ID = 2**53  # workflow run の ID は 11 桁ある（A2 の実機で�
 GITHUB_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 DEFAULT_THREAD_LIST = 10
 MAX_THREAD_LIST = 30
+READ_THREAD_LIMIT = 20  # read_thread が返す最近の書き込みの数
 
 
 class ToolArgumentError(Exception):
@@ -190,6 +191,21 @@ def _list_threads(ctx: ToolContext, args: dict[str, Any]) -> str:
         ],
         ensure_ascii=False,
     )
+
+
+def _read_thread(ctx: ToolContext, args: dict[str, Any]) -> str:
+    key = _string_arg(args, "thread_key")
+    if not is_valid_thread_key(key):
+        raise ToolArgumentError("thread_key は ^[a-z0-9][a-z0-9-]{0,63}$ の形にする")
+    project_id = ctx.scope.project_id
+    messages = ctx.chat.recent_messages(
+        project_id, thread_id_for(project_id, key), READ_THREAD_LIMIT
+    )
+    if not messages:
+        raise ToolArgumentError(
+            f"thread_key={key} のスレッドはない。list_threads で key を確かめる"
+        )
+    return json.dumps(message_rows(messages), ensure_ascii=False)
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -480,6 +496,7 @@ _HANDLERS: dict[str, Handler] = {
     "followup_list": _followup_list,
     "post_message": _post_message,
     "list_threads": _list_threads,
+    "read_thread": _read_thread,
     "github_list_pulls": _github_list_pulls,
     "github_get_pull": _github_get_pull,
     "github_list_issues": _github_list_issues,

@@ -11,7 +11,7 @@ from time import sleep
 from typing import Protocol
 
 from proactive_agent.approvals import ApprovalPolicy, GatedCall, Suspension
-from proactive_agent.chat import ChatMessage, ChatReader, thread_id_for
+from proactive_agent.chat import ChatMessage, ChatReader, message_rows, thread_id_for
 from proactive_agent.events import InboxEvent, run_id_for
 from proactive_agent.github_read import GitHubReader
 from proactive_agent.github_target import GitHubScope
@@ -135,17 +135,6 @@ def build_prompt(
 
 
 def _thread_section(thread_key: str, messages: Sequence[ChatMessage], addressed: bool) -> str:
-    rows = [
-        {
-            # 書き込みの ID。勘所メモなどの「出どころ」に書けるように渡す（設計書 21.8）
-            "id": m.id,
-            "author": m.author.name,
-            "author_kind": m.author.kind,
-            "at": m.created_at.astimezone(UTC).isoformat(timespec="seconds"),
-            "text": m.text,
-        }
-        for m in messages
-    ]
     if addressed:
         guide = (
             f"A member wrote to you in this thread; reply with post_message using "
@@ -164,7 +153,7 @@ def _thread_section(thread_key: str, messages: Sequence[ChatMessage], addressed:
     return (
         f"## chat thread history (thread_key={thread_key}, oldest first, up to "
         f"{THREAD_HISTORY_LIMIT} recent messages; JSON). {guide}\n"
-        + json.dumps(rows, ensure_ascii=False, indent=2)
+        + json.dumps(message_rows(messages), ensure_ascii=False, indent=2)
     )
 
 
