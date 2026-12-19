@@ -1338,7 +1338,7 @@ M4 では、エージェントの投稿を outbox に溜めて配信する Dispa
 | `src/proactive_agent/outbox.py` | `OutboxMessage`、`RunReceipt`、`CosmosOutboxStore`（1回のバッチ書き込み、受領証の検索、試した回数と状態の更新）、`ServiceBusDispatchQueue`（配信の依頼を `outbox` キューへ送る） |
 | `src/proactive_agent/dispatcher.py` | Dispatcher。`ChannelAdapter`（プロトコル）と `ChatAdapter`、配信の再試行、障害の注入（`DISPATCH_FAULTS`）。`__main__.py` の `dispatcher` ロール |
 | `src/proactive_agent/events.py` | `InboxEvent.thread_key`。`member_message` では `actor_id`、`text` と並んで必須 |
-| `src/proactive_agent/tools.py`、`tool_schemas.py` | `post_message(thread_key, text)`（run の中で溜めるだけ。1 run に 10 件まで）、`list_threads(limit?)` |
+| `src/proactive_agent/tools.py`、`tool_schemas.py` | `post_message(thread_key, text)`（run の中で溜めるだけ。1 run に 10 件まで）、`list_threads(limit?)`、`read_thread(thread_key)`（スレッドの最近の書き込み 20 件を ID 付きで読む。12-19 に足した。21.19） |
 | `src/proactive_agent/run.py` | `member_message` のプロンプトに、そのスレッドの最近のメッセージ（20 件まで）を入れる |
 | `src/proactive_agent/worker.py` | run の前に受領証を引き、処理済みのイベントは run し直さない。成功したら outbox と受領証を1回のバッチで書き、配信の依頼を送り、そのあと完了する |
 | `src/proactive_agent/console/` | outbox の行（状態、試した回数、最後の失敗）とチャットのスレッドの表示（`/api/outbox`、`/api/chat`） |
@@ -2979,6 +2979,12 @@ CLAUDE.md の取り決めでは、デプロイの前に利用者の確認が要�
 **(7) の数字（3 日目）。** 模擬のモデル（`gpt-6.2-sol`）は入力 2,659、出力 332 トークン。エージェント（`gpt-6-luna`）は 10 回の run で、入力 180,107、出力 7,362 トークン。Triage はモデルを使っていない。Cost Management の実額は、12-17 が確定して 57.28 円（Container Apps 26.99 円、Container Registry 26.51 円、Foundry Models 3.26 円、Foundry Tools 0.36 円、Cosmos DB 0.16 円）。12-18 は 12-19 の 9:45 の時点で 42.81 円（Container Registry がまだ 18.77 円しか入っていない）。模擬が動く平日は 1 日およそ 60 円、動かない日は Container Registry の日額 26.51 円が中心になる。
 
 **予算（12-19、利用者の了承を得て作った）。** `rg-proagent-m0` に Cost Management の予算 `budget-proagent-m0` を置いた。月 3,000 円（見込みのおよそ 2 倍）、実額の 50%、80%、100% と、予測の 100% でメールを送る（宛先はサブスクリプションのアカウントと Owner のロール）。予算は通知だけで、リソースも消費も止めない。データは 8 から 24 時間遅れて入り、予算は 24 時間ごとに評価される。リソースグループの予算には、メールか action group が少なくとも 1 つ要る。出典: [Create and manage budgets](https://learn.microsoft.com/azure/cost-management-billing/costs/tutorial-acm-create-budgets)、[Microsoft.Consumption budgets（2023-11-01）](https://learn.microsoft.com/azure/templates/microsoft.consumption/2023-11-01/budgets)
+
+**3 日目のあとの直し（12-19、利用者の了承を得た）。** 合否を数える 12-21 の前に、2 つ直した。
+
+- charter（`demo/memory/contoso/k2-door/charter.md`）の「聞き方」に 1 項を足した。「分からない」「見ないと言えない」のような返事や、問い返し、はぐらかしは答えではない。相手の言葉が指している 1 点に絞り、答えが 1 つに決まる形で、その日の 2 問めとして次の枠で聞き直す。模擬の決めてある話題の言葉は書いていない。`scripts/seed_memory.py --overwrite --only contoso/k2-door/charter.md` で Blob に置き、Blob の中身がファイルと一致することを確かめた。
+- 道具 `read_thread(thread_key)` を足した。プロジェクトのスレッドの最近の書き込み 20 件を、プロンプトの履歴と同じ形（`id`、`author`、`author_kind`、`at`、`text`。`chat.message_rows`）で返す。タイマーで起きた run が、返事が来たかを確かめられるようにするためである。タイマーに `thread_key` を持たせる案より小さく、最初の質問のように、タイマーを置いた時点でスレッドがまだない場合にも使える。worker をデプロイしてから、hosted agent の version 8 を作った（戻すなら version 7）。
+- Azure 上で確かめた。`verify-m4` に、エージェントの質問と、メンバーの返事の 2 件からなるスレッドを置き、2 分後の follow-up のタイマーを `set_followup` で置いた。タイマーで起きた run `458a7d5b27c3505e` は `read_thread` と `post_message` を呼び、返事の中身（通常 12 分、キャッシュが外れると 20 分超）を同じスレッドに 1 行で書いた。その前に、同じ依頼を `kind=source` のイベントの本文で送った run `0cb938a9652e35bc` は、外から来たデータとして扱い、何もしなかった（正しい振る舞い）。
 
 ## 参考
 
