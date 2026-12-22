@@ -269,7 +269,7 @@ def test_member_message_prompt_carries_the_thread_history_and_the_reply_uses_its
     chat.add_message(
         "demo", "m-1", message_id="m1", author=member, text="原因は？", at=NOW.replace(minute=1)
     )
-    chat.add_message("demo", "other", message_id="o1", author=AGENT_AUTHOR, text="別の話題", at=NOW)
+    chat.add_message("demo", "other", message_id="o1", author=member, text="別の話題", at=NOW)
     agent = posting_agent(("m-1", "テストが落ちています"))
 
     result = run_batch(
@@ -292,14 +292,57 @@ def test_member_message_prompt_carries_the_thread_history_and_the_reply_uses_its
     assert [(p.thread_key, p.text) for p in result.posts] == [("m-1", "テストが落ちています")]
 
 
+def test_the_prompt_lists_the_agents_posts_of_today_across_threads_but_not_yesterdays():
+    # 起きたスレッドの履歴だけでは、別のスレッドで同じ人に何問聞いたかが分からない（21.19 の 12-22）
+    chat = FakeChat()
+    yesterday = datetime(2026, 12, 10, 9, 0, tzinfo=UTC)
+    chat.add_message(
+        "demo",
+        "trouble-1",
+        message_id="old",
+        author=AGENT_AUTHOR,
+        text="昨日の質問 @岡村",
+        at=yesterday,
+    )
+    chat.add_message(
+        "demo",
+        "trouble-1",
+        message_id="q1",
+        author=AGENT_AUTHOR,
+        text="今朝の質問 @岡村",
+        at=NOW.replace(hour=0, minute=31),
+    )
+    newcomer = Author(kind="member", id="persona-shinjin", name="新人")
+    chat.add_message("demo", "m-2", message_id="cm-2", author=newcomer, text="分かりません", at=NOW)
+    agent = ScriptedAgent([Final("ok", None)])
+
+    run_batch(
+        [member_event("cm-2", "m-2", "分かりません")],
+        InMemoryStore(),
+        agent,
+        timers=make_timer_harness().service,
+        chat=chat,
+        policy=real_policy(),
+        github=SCOPE,
+        clock=lambda: NOW,
+    )
+
+    prompt = agent.inputs[0]
+    section = prompt[prompt.index("## your posts today") :]
+    assert '"id": "q1"' in section and '"thread_key": "trouble-1"' in section
+    assert "今朝の質問 @岡村" in section
+    assert "昨日の質問" not in prompt
+
+
 def test_thread_history_is_capped_at_twenty_messages():
     chat = FakeChat()
+    member = Author(kind="member", id="oid-1", name="Hana")
     for i in range(30):
         chat.add_message(
             "demo",
             "m-1",
             message_id=f"x{i}",
-            author=AGENT_AUTHOR,
+            author=member,
             text=f"msg-{i:02d}",
             at=datetime(2026, 12, 11, 8, i, tzinfo=UTC),
         )

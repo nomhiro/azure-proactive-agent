@@ -37,6 +37,8 @@ DEFAULT_MAX_ROUND_TRIPS = 8
 # 毎回読み込む memory（設計書 4.5）。
 CONTEXT_FILES = ("charter.md", "index.md")
 THREAD_HISTORY_LIMIT = 20  # member_message のスレッドから、プロンプトに入れる最近のメッセージ数
+TODAY_POSTS_LIMIT = 30  # その日にエージェントが書いた書き込みのうち、プロンプトに入れる数
+THREADS_FOR_KEYS = 100  # 書き込みの thread_id を key に引くために読むスレッドの数
 # 応答が failed（server_error）のとき、同じターンを送り直すまでの待ち（秒）。中身はモデルの
 # TPM の 429 で、1 分の窓が空けば通る（設計書 20.19）。1 つの run で待つ合計は RUN_RETRY_BUDGET
 # まで（worker のロックの更新 900 秒の内側）。尽きたら、run ごと再配信に任せる。
@@ -110,6 +112,7 @@ def build_prompt(
     timezone: tzinfo,
     pending: PendingBrief | None = None,
     histories: Mapping[str, Sequence[ChatMessage]] | None = None,
+    today_posts: Sequence[Mapping[str, str]] | None = None,
 ) -> str:
     local = now.astimezone(timezone)
     sections = [
@@ -129,6 +132,8 @@ def build_prompt(
     addressed = {e.thread_key for e in events if e.kind == "member_message"}
     for thread_key, messages in (histories or {}).items():
         sections.append(_thread_section(thread_key, messages, thread_key in addressed))
+    if today_posts is not None:
+        sections.append(_today_posts_section(today_posts))
     if pending is not None:
         sections.append(_pending_section(pending))
     return "\n\n".join(sections)
@@ -165,6 +170,31 @@ def _thread_histories(
         key: chat.recent_messages(project_id, thread_id_for(project_id, key), THREAD_HISTORY_LIMIT)
         for key in keys
     }
+
+
+def _today_posts_section(rows: Sequence[Mapping[str, str]]) -> str:
+    # run に見えるスレッドは、起きたイベントのものだけ。同じ人に何問聞いたか、いつ書いたかは
+    # スレッドをまたがないと数えられない（設計書 21.19 の 12-22）。
+    return (
+        "## your posts today in this project (all threads, oldest first, up to "
+        f"{TODAY_POSTS_LIMIT}; JSON). The thread histories above show only the threads of "
+        "these events. Count these when charter.md limits how often or when you ask "
+        "someone.\n" + json.dumps(list(rows), ensure_ascii=False, indent=2)
+    )
+
+
+def _today_posts(
+    chat: ChatReader, project_id: str, now: datetime, timezone: tzinfo
+) -> list[dict[str, str]]:
+    midnight = now.astimezone(timezone).replace(hour=0, minute=0, second=0, microsecond=0)
+    posts = chat.agent_messages_since(project_id, midnight, TODAY_POSTS_LIMIT)
+    if not posts:
+        return []
+    keys = {t.id: t.key for t in chat.recent_threads(project_id, THREADS_FOR_KEYS)}
+    return [
+        {"thread_key": keys.get(m.thread_id, m.thread_id), **row}
+        for m, row in zip(posts, message_rows(posts), strict=True)
+    ]
 
 
 def _pending_section(pending: PendingBrief) -> str:
@@ -369,14 +399,16 @@ def run_batch(
     tool_names: list[str] = []
     retry = _TurnRetry(run_id)
     try:
-        histories = _thread_histories(unique, chat, memory.scope.project_id)
+        now = clock()
+        project_id = memory.scope.project_id
         prompt = build_prompt(
             unique,
             memory,
-            now=clock(),
+            now=now,
             timezone=timezone,
             pending=pending,
-            histories=histories,
+            histories=_thread_histories(unique, chat, project_id),
+            today_posts=_today_posts(chat, project_id, now, timezone),
         )
         text, round_trips, suspended = _drive(
             retry.call(lambda: _start(agent, prompt, run_id, len(unique))),

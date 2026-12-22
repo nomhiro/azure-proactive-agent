@@ -18,7 +18,7 @@ from typing import Any, Literal, Protocol
 
 from azure.cosmos import ContainerProxy
 from azure.cosmos.exceptions import CosmosResourceExistsError, CosmosResourceNotFoundError
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 CHAT = "chat"
 THREAD_KEY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
@@ -99,6 +99,10 @@ class ChatReader(Protocol):
 
     def recent_messages(self, project_id: str, thread_id: str, limit: int) -> list[ChatMessage]: ...
 
+    def agent_messages_since(
+        self, project_id: str, since: datetime, limit: int
+    ) -> list[ChatMessage]: ...
+
 
 def message_rows(messages: Sequence[ChatMessage]) -> list[dict[str, str]]:
     """エージェントに見せるスレッドの書き込み。
@@ -124,6 +128,11 @@ def title_of(text: str) -> str:
 
 def _dump(model: BaseModel) -> dict[str, Any]:
     return model.model_dump(mode="json")
+
+
+def _dump_time(at: datetime) -> str:
+    """_dump が created_at を書くのと同じ形（pydantic の JSON の datetime）。"""
+    return TypeAdapter(datetime).dump_python(at.astimezone(UTC), mode="json")
 
 
 class CosmosChatStore:
@@ -229,6 +238,24 @@ class CosmosChatStore:
             "ORDER BY c.created_at DESC OFFSET 0 LIMIT @limit",
             parameters=[
                 {"name": "@thread", "value": thread_id},
+                {"name": "@limit", "value": limit},
+            ],
+            partition_key=project_id,
+        )
+        return [ChatMessage.model_validate(i) for i in reversed(list(items))]
+
+    def agent_messages_since(
+        self, project_id: str, since: datetime, limit: int
+    ) -> list[ChatMessage]:
+        """エージェントが since 以降に書いたメッセージ。全スレッド、古い順。
+
+        created_at は JSON の ISO 8601（UTC、末尾 Z）で入っているので、文字列で比べられる。
+        """
+        items = self._container.query_items(
+            "SELECT * FROM c WHERE c.type = 'message' AND c.author.kind = 'agent' "
+            "AND c.created_at >= @since ORDER BY c.created_at DESC OFFSET 0 LIMIT @limit",
+            parameters=[
+                {"name": "@since", "value": _dump_time(since)},
                 {"name": "@limit", "value": limit},
             ],
             partition_key=project_id,
