@@ -3033,6 +3033,13 @@ CLAUDE.md の取り決めでは、デプロイの前に利用者の確認が要�
 
 18:30 に `reset_sim_day.py --apply` を流した（chat 26 件、timers 4 件、pending 4 件、ノート 2 件）。流し直すと 0 件で、charter.md だけが残った。12-23 を仕込み（最初に起こすのは 12-23 の 8:00）、sim キューに予約が 1 件あることを確かめた。12-23 のための直しは、利用者に確認してから入れる。
 
+**12-22 のあとの直し（12-22 の晩、利用者の了承を得た）。** 合否は 12-23、12-24、12-25 の 3 日で数える（利用者が 12-22 に決めた）。
+
+- run のプロンプトに、その日（プロジェクトのタイムゾーンの 0:00 以降）にエージェントがこのプロジェクトで書いた書き込みを、全スレッド分、古い順に 30 件まで入れる（`## your posts today in this project`）。1 件は `thread_key` と `message_rows` の形（`id`、`author`、`at`、`text`）。読むのは `ChatReader.agent_messages_since`（Cosmos の 1 回の問い合わせ。`created_at` は UTC の ISO 8601 の文字列なので、文字列で比べる）と、`thread_id` を key に引くための `recent_threads`。道具にしなかったのは、毎回数える必要があり、呼び忘れると守れないからである。
+- charter の「取り決め」に、相づち（「承知しました」「あとで伺います」）や答えを持たない返事（「見つかりませんでした」）を書かない項を足し、「同じ人に 1 日 2 問まで」に「スレッドをまたいで数える」を足した。
+- worker だけをデプロイした（hosted agent は変えていない。version 8 のまま）。charter は `seed_memory.py` で置き直した。
+- Azure 上で確かめた。`verify-m4` のスレッド `verify-today-a-1222` にエージェントの質問（@hana あて）を置き、2 分後の follow-up を置いた。起きた run `82ae8c17c133f71f` は `post_message` だけを呼び、別のスレッド `verify-today-b-1222` に「verify-today-a-1222 で @hana に通常の CI 所要時間を質問しました」と書いた。`list_threads` も `read_thread` も呼んでいないので、プロンプトの新しい節から読んだ。
+
 ## 参考
 
 - [Building always-on agents（Anthropic）](https://claude.com/resources/articles/building-always-on-agents)
