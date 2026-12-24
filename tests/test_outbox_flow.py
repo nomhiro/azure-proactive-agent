@@ -267,13 +267,18 @@ def test_member_message_prompt_carries_the_thread_history_and_the_reply_uses_its
         "demo", "m-1", message_id="a1", author=AGENT_AUTHOR, text="CI が落ちた", at=NOW
     )
     chat.add_message(
-        "demo", "m-1", message_id="m1", author=member, text="原因は？", at=NOW.replace(minute=1)
+        "demo",
+        "m-1",
+        message_id="m1",
+        author=member,
+        text="@agent 原因は？",
+        at=NOW.replace(minute=1),
     )
     chat.add_message("demo", "other", message_id="o1", author=member, text="別の話題", at=NOW)
     agent = posting_agent(("m-1", "テストが落ちています"))
 
     result = run_batch(
-        [member_event("m1", "m-1", "原因は？")],
+        [member_event("m1", "m-1", "@agent 原因は？")],
         InMemoryStore(),
         agent,
         timers=make_timer_harness().service,
@@ -290,6 +295,63 @@ def test_member_message_prompt_carries_the_thread_history_and_the_reply_uses_its
     # 書き込みの ID も渡す（勘所メモの出どころに書けるように）
     assert '"id": "a1"' in prompt and '"id": "m1"' in prompt
     assert [(p.thread_key, p.text) for p in result.posts] == [("m-1", "テストが落ちています")]
+
+
+def run_reply_in_agent_thread(text: str):
+    """エージェントが始めたスレッドに岡村が text と書き、モデルは投稿せずに終わる。"""
+    chat = FakeChat()
+    okamura = Author(kind="member", id="oid-1", name="岡村")
+    newcomer = Author(kind="member", id="oid-2", name="新人")
+    yesterday = datetime(2026, 12, 10, 9, 0, tzinfo=UTC)
+    morning = NOW.replace(hour=1)
+
+    def write(key, message_id, author, body, at):
+        chat.add_message("demo", key, message_id=message_id, author=author, text=body, at=at)
+
+    write("m-9", "n1", newcomer, "割れの記録を確認しました", morning)
+    write("m-9", "h0", okamura, "昨日の話", yesterday)
+    write("m-9", "h1", okamura, "乾燥機、何時に入れた？", morning)
+    write("m-8", "n2", newcomer, "追跡表を置きました", morning)
+    write("trouble-1", "q1", AGENT_AUTHOR, "最初に見る項目は何ですか？ @岡村", morning)
+    write("trouble-1", "h2", okamura, text, NOW)
+    agent = ScriptedAgent([Final("明日の 9:30 にタイマーを置きました。", None)])
+    result = run_batch(
+        [member_event("h2", "trouble-1", text)],
+        InMemoryStore(),
+        agent,
+        timers=make_timer_harness().service,
+        chat=chat,
+        policy=real_policy(),
+        github=SCOPE,
+        clock=lambda: NOW,
+    )
+    return agent.inputs[0], result.posts
+
+
+def test_a_reply_in_a_thread_the_agent_started_does_not_force_a_post():
+    # 答えや相づちにまで書き返し、班長に「続きは明日」と 2 度書いた（21.19 の 12-24）
+    prompt, posts = run_reply_in_agent_thread("続きは明日にしてくれ")
+
+    assert posts == ()
+    assert "wrote to you" not in prompt and "nobody is waiting for a reply" in prompt
+
+
+def test_a_reply_brings_what_the_same_member_wrote_today_in_other_threads():
+    # 「見てみないと」の手がかりは、別のスレッドの「何時に入れた？」にあった（21.19 の 12-24）
+    prompt, _ = run_reply_in_agent_thread("それは見てみないと言えんな")
+
+    section = prompt[prompt.index("## what the same members wrote today") :]
+    section = section[: section.index("## your posts today")]
+    assert "乾燥機、何時に入れた？" in section and "割れの記録を確認しました" in section  # 題
+    assert "昨日の話" not in prompt and "追跡表" not in prompt
+    assert "見てみないと" not in section
+
+
+def test_a_mention_in_a_thread_the_agent_started_is_still_always_answered():
+    prompt, posts = run_reply_in_agent_thread("@agent 原因は何だった？")
+
+    assert [p.thread_key for p in posts] == ["trouble-1"]
+    assert "wrote to you" in prompt and "what the same members wrote today" not in prompt
 
 
 def test_the_prompt_lists_the_agents_posts_of_today_across_threads_but_not_yesterdays():

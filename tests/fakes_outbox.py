@@ -94,6 +94,18 @@ class FakeChat:
         ]
         return sorted(found, key=lambda m: m.created_at)[-limit:]
 
+    def member_messages_since(
+        self, project_id: str, member_id: str, since: datetime, limit: int
+    ) -> list[ChatMessage]:
+        found = [
+            m
+            for m in self.messages.values()
+            if m.project_id == project_id
+            and (m.author.kind, m.author.id) == ("member", member_id)
+            and m.created_at >= since
+        ]
+        return sorted(found, key=lambda m: m.created_at)[-limit:]
+
     def in_thread(self, project_id: str, thread_key: str) -> list[ChatMessage]:
         return self.recent_messages(project_id, thread_id_for(project_id, thread_key), 1000)
 

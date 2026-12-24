@@ -51,6 +51,7 @@ from proactive_agent.approvals import (
     mask_actor,
 )
 from proactive_agent.chat import (
+    AGENT_MENTION,
     Author,
     ChatMessage,
     ChatThread,
@@ -72,8 +73,6 @@ TEXT_MAX_CHARS = 4000
 THREADS_SHOWN = 15
 MESSAGES_SHOWN = 30
 SOURCE = "chat"
-# 本文の @agent。直前が英数字や @（メールアドレス）、直後が英数字や - （@agent-x）のときは数えない
-AGENT_MENTION = re.compile(r"(?<![A-Za-z0-9_@])@agent(?![A-Za-z0-9_-])", re.IGNORECASE)
 # 模擬のペルソナの ID。人のメンバーの ID は Entra の oid（UUID）なので、接頭辞で分ける
 PERSONA_ID_PATTERN = re.compile(r"^persona-[a-z0-9][a-z0-9-]{0,56}$")
 

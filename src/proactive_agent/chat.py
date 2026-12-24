@@ -95,6 +95,8 @@ class ChatMessage(BaseModel):
 class ChatReader(Protocol):
     """worker が読むだけの口。run のプロンプトと、list_threads、read_thread のツールが使う。"""
 
+    def get_thread(self, project_id: str, thread_id: str) -> ChatThread | None: ...
+
     def recent_threads(self, project_id: str | None, limit: int) -> list[ChatThread]: ...
 
     def recent_messages(self, project_id: str, thread_id: str, limit: int) -> list[ChatMessage]: ...
@@ -102,6 +104,14 @@ class ChatReader(Protocol):
     def agent_messages_since(
         self, project_id: str, since: datetime, limit: int
     ) -> list[ChatMessage]: ...
+
+    def member_messages_since(
+        self, project_id: str, member_id: str, since: datetime, limit: int
+    ) -> list[ChatMessage]: ...
+
+
+# 本文の @agent。直前が英数字や @（メールアドレス）、直後が英数字や - （@agent-x）のときは数えない
+AGENT_MENTION = re.compile(r"(?<![A-Za-z0-9_@])@agent(?![A-Za-z0-9_-])", re.IGNORECASE)
 
 
 def message_rows(messages: Sequence[ChatMessage]) -> list[dict[str, str]]:
@@ -251,10 +261,33 @@ class CosmosChatStore:
 
         created_at は JSON の ISO 8601（UTC、末尾 Z）で入っているので、文字列で比べられる。
         """
+        return self._messages_since(project_id, "c.author.kind = 'agent'", [], since, limit)
+
+    def member_messages_since(
+        self, project_id: str, member_id: str, since: datetime, limit: int
+    ) -> list[ChatMessage]:
+        """そのメンバーが since 以降に書いたメッセージ。全スレッド、古い順。"""
+        return self._messages_since(
+            project_id,
+            "c.author.kind = 'member' AND c.author.id = @member",
+            [{"name": "@member", "value": member_id}],
+            since,
+            limit,
+        )
+
+    def _messages_since(
+        self,
+        project_id: str,
+        author_filter: str,
+        author_parameters: list[dict[str, Any]],
+        since: datetime,
+        limit: int,
+    ) -> list[ChatMessage]:
         items = self._container.query_items(
-            "SELECT * FROM c WHERE c.type = 'message' AND c.author.kind = 'agent' "
+            f"SELECT * FROM c WHERE c.type = 'message' AND {author_filter} "
             "AND c.created_at >= @since ORDER BY c.created_at DESC OFFSET 0 LIMIT @limit",
             parameters=[
+                *author_parameters,
                 {"name": "@since", "value": _dump_time(since)},
                 {"name": "@limit", "value": limit},
             ],
