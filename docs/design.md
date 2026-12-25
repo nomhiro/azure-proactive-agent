@@ -3171,6 +3171,8 @@ CLAUDE.md の取り決めでは、デプロイの前に利用者の確認が要�
 
 22:47 に `reset_sim_day.py --apply` を流した（chat 14 件、timers 3 件、pending 4 件、ノート 2 件）。流し直すと 0 件で、charter.md だけが残った。12-28 を仕込み（最初に起こすのは 12-28 の 8:00）、sim キューに予約が 1 件あることを確かめた。案 2 を入れるかと、数え直す日は、利用者に確認する。
 
+**12-25 のあとの直し（12-25 の晩、利用者の了承を得た）。** 上の案 2 を charter の「聞き方」に入れ、`seed_memory.py` で Blob に置き直した（Blob の中身がファイルと一致することを確かめた）。worker（`azd-1798106509`）と hosted agent（version 8）は変えていない。1 日を通した流れは 12-28 が最初になる。合否は 12-28、12-29、12-30 の 3 日で数える（利用者が 12-25 に決めた）。
+
 ## 参考
 
 - [Building always-on agents（Anthropic）](https://claude.com/resources/articles/building-always-on-agents)
