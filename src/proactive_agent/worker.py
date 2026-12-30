@@ -307,6 +307,7 @@ def _handle(
             github=deps.github_scopes.get(session_id, NO_GITHUB),
             github_reader=deps.github_reader,
             workplace=deps.workplace_readers.get(session_id),
+            asking=deps.schedules.asking.get(session_id, ()),
             clock=deps.clock,
         )
         # 記録はどれも冪等。ここで落ちたら abandon して、同じ束でやり直す。
@@ -470,6 +471,9 @@ def _process_approval(
             github=deps.github_scopes.get(session_id, NO_GITHUB),
             github_reader=deps.github_reader,
             workplace=deps.workplace_readers.get(session_id),
+            timezone=deps.schedules.timezone_of(session_id),
+            asking=deps.schedules.asking.get(session_id, ()),
+            clock=deps.clock,
         )
 
     now = deps.clock()

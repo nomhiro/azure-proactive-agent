@@ -26,3 +26,13 @@ projects:
     timezone: Asia/Tokyo
     chat_wake: mention
     sim: true
+    # 班長は休憩と終業後にしかチャットを見ない。質問は ask_member が、この数と時刻の中だけで受ける
+    asking:
+      - member_id: persona-hancho
+        handles: [岡村, 班長]
+        daily_limit: 2
+        windows:
+          - {start: "09:30", end: "10:00"}
+          - {start: "11:30", end: "12:00"}
+          - {start: "14:30", end: "15:00"}
+          - {start: "17:00", end: "18:00"}

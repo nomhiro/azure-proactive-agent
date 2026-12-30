@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 import yaml
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from proactive_agent.asking import AskRule
 from proactive_agent.memory import MemoryScope
 from proactive_agent.timers import validate_cron
 
@@ -49,6 +50,8 @@ class ProjectSchedules(BaseModel):
     chat_wake: ChatWake = "all"
     # 模擬の職場のプロジェクト。模擬の job の ID が /sim/... で書き込める所はここだけ（21.16 の 2）
     sim: bool = False
+    # 質問の数と時刻に決まりがあるメンバー。質問は ask_member だけで書かせる（21.19 の 12-30）
+    asking: list[AskRule] = []
     schedules: list[ScheduleConfig] = []
 
 
@@ -84,6 +87,7 @@ class Schedules:
     )  # project_id -> tenant_id（周期のないものも）
     chat_wake: dict[str, ChatWake] = field(default_factory=dict)  # 書いていないものは all
     sim_projects: frozenset[str] = frozenset()
+    asking: dict[str, tuple[AskRule, ...]] = field(default_factory=dict)  # 決まりのあるものだけ
 
     def timezone_of(self, project_id: str) -> ZoneInfo:
         """プロジェクトのタイムゾーン。登録がなければ UTC。"""
@@ -123,4 +127,5 @@ def load_schedules(directory: Path) -> Schedules:
         {pid: p.tenant_id for pid, p in body.projects.items()},
         {pid: p.chat_wake for pid, p in body.projects.items()},
         frozenset(pid for pid, p in body.projects.items() if p.sim),
+        {pid: tuple(p.asking) for pid, p in body.projects.items() if p.asking},
     )

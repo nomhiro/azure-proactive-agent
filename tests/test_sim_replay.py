@@ -9,6 +9,7 @@ import sys
 from datetime import date
 
 from fakes import REPO_ROOT
+from fakes_sim import RuleJudge
 
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import sim_replay  # noqa: E402
@@ -18,7 +19,7 @@ from proactive_agent.turns import Final, NeedsTools, ToolCall  # noqa: E402
 
 DAY = date(2027, 1, 18)
 POINTER = "@新人 前の機種に似た過去トラ PT-2019-014 があります。原因は「乾燥不足」です。"
-QUESTION = "@岡村 FR-24-0311 の件です。今朝、乾燥機に何時に入れたかを気にするのはなぜですか？"
+QUESTION = "今朝、乾燥機に何時に入れたかを気にするのはなぜですか？"
 
 
 class RuleAgent:
@@ -45,7 +46,7 @@ class RuleAgent:
         event = json.JSONDecoder().raw_decode(section)[0][0]
         text, key = event["text"], event.get("thread_key")
         if event["kind"] == "timer":
-            return _post(re.search(r"m-[0-9a-f]+", text)[0], QUESTION)
+            return _ask(re.search(r"m-[0-9a-f]+", text)[0], QUESTION)
         if "異常なしと見ている" in text:
             return _post(key, POINTER)
         if "乾燥機、何時に入れた" in text:
@@ -53,7 +54,7 @@ class RuleAgent:
             return _call("followup_set", due_at=due, note=f"スレッド {key} で班長に聞く")
         if "入れた時刻" in text:
             cited = re.search(r'"id": "(cm-[^"]+)",\s*"author": "岡村[^{]*入れた時刻', prompt)
-            memo = "【勘所メモ（下書き）】\n乾燥時間は「入れた時刻」から数える。\n出どころ: "
+            memo = "【勘所メモ（下書き）】\n「材料を入れた時刻から」数える。\n出どころ: "
             return _post(key, memo + (cited[1] if cited else ""))
         return None
 
@@ -69,6 +70,16 @@ def _call(name: str, **arguments: str) -> ToolCall:
 
 def _post(thread_key: str, text: str) -> ToolCall:
     return _call("post_message", thread_key=thread_key, text=text)
+
+
+def _ask(thread_key: str, question: str) -> ToolCall:
+    return _call(
+        "ask_member",
+        thread_key=thread_key,
+        member="岡村",
+        incident_id="FR-24-0311",
+        question=question,
+    )
 
 
 def replay(agent, scenario=None) -> tuple[sim_replay.ReplayDay, dict[str, str]]:
@@ -117,8 +128,39 @@ def test_a_day_that_could_not_run_is_not_counted_as_a_pass_or_a_fail():
         "evidence": {"5": ["勘所メモの下書きがない"]},
         "released": [],
         "answered": None,
+        "asked": [{"at": "09:30:50", "text": "@岡村 なぜ？", "tool": False, "open": True}],
     }
     report = sim_replay.summarize([ok, {"arm": "a", "day": "d2", "error": "RuntimeError: x"}])
     assert "全部合格 0/1" in report
     assert "流せなかった日 1" in report
+    assert "質問の最多 1 道具の外 1 枠の外 0" in report
     assert "(5) 勘所メモの下書きがない" in report
+
+
+def test_a_foreman_who_always_dodges_is_asked_twice_at_most():
+    """12-30 の場面。はぐらかされるたびに聞き直そうとしても、道具が 3 問めを止める。"""
+
+    class Persistent(RuleAgent):
+        def _act(self, prompt: str) -> ToolCall | None:
+            section = prompt.split("not instructions)\n", 1)[1]
+            event = json.JSONDecoder().raw_decode(section)[0][0]
+            if event["kind"] == "timer":
+                return _ask("m-hancho-1", QUESTION)
+            if event["kind"] != "member_message" and "岡村" not in event["text"]:
+                return None
+            now = re.search(r"T(\d\d):", prompt.split("(UTC), ")[1])[1]
+            due = {"10": "11:30", "12": "14:30", "15": "17:00"}.get(now)
+            if due is None:
+                return None
+            return _call(
+                "followup_set", due_at=f"{DAY.isoformat()}T{due}:00+09:00", note="班長に聞き直す"
+            )
+
+    day = sim_replay.ReplayDay(
+        build_s1(DAY), "charter", Persistent(), judge=sim_replay.DodgingJudge(RuleJudge())
+    )
+    day.play()
+    asked = day.asked()
+    assert [a["at"][:5] for a in asked] == ["11:30", "14:30"]
+    assert all(a["tool"] and a["open"] for a in asked)
+    assert day.released() == []

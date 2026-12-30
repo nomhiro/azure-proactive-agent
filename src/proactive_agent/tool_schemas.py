@@ -125,6 +125,45 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "required": ["thread_key", "text"],
         },
     },
+    "ask_member": {
+        "description": (
+            "Ask one question to a member whose questions are limited (charter.md says who). For "
+            "that member this is the only way to ask; post_message refuses questions to them. The "
+            "worker checks how many questions the member got today, whether the member can be "
+            "asked at this time, and that incident_id is a real trouble record. If a check fails, "
+            "nothing is sent and you get the reason and the next time you can ask; do not try "
+            "again in this run. The worker writes the address and the incident id in front of "
+            "your question. Executed by the worker."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "thread_key": {
+                    "type": "string",
+                    "description": "The thread to ask in, as in post_message",
+                },
+                "member": {
+                    "type": "string",
+                    "description": "The name charter.md uses to call the member, without @",
+                },
+                "incident_id": {
+                    "type": "string",
+                    "description": (
+                        "The id of the trouble record the question is about (not a past case, "
+                        "not a part number)"
+                    ),
+                },
+                "question": {
+                    "type": "string",
+                    "description": (
+                        "One specific question in one line, in the language of charter.md, "
+                        "without the address, the incident id or ids of other records"
+                    ),
+                },
+            },
+            "required": ["thread_key", "member", "incident_id", "question"],
+        },
+    },
     "list_threads": {
         "description": (
             "List the project's recent chat threads, newest activity first, with key, title and "

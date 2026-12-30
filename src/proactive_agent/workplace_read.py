@@ -169,6 +169,11 @@ class WorkplaceReader:
     store: WorkplaceReadStore
     workplaces: frozenset[str]
 
+    def find(self, record_id: str) -> WorkplaceRecord | None:
+        """読める職場のどれかにある記録。質問や勘所メモに書かれた ID を確かめるのに使う。"""
+        found = (self.store.get(w, record_id) for w in sorted(self.workplaces))
+        return next((r for r in found if r is not None), None)
+
     def search_past_cases(
         self, workplace: str, query: str, part_no: str, tag: str, limit: int
     ) -> str:

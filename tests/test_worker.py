@@ -1,10 +1,12 @@
 import json
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
 
 from fakes import (
     NOW,
+    REPO_ROOT,
     SCOPE,
     FakeGitHub,
     FakeMembers,
@@ -20,7 +22,7 @@ from fakes import (
 from fakes_outbox import FakeChat, FakeDispatchQueue, FakeMessage, FakeOutbox, FakeReceiver
 from proactive_agent import worker
 from proactive_agent.events import InboxEvent
-from proactive_agent.schedules import Schedules, ScheduleSpec
+from proactive_agent.schedules import Schedules, ScheduleSpec, load_schedules
 from proactive_agent.timers import Timer
 from proactive_agent.triage import PendingEvent
 from proactive_agent.turns import Final, NeedsTools, ToolCall
@@ -363,3 +365,21 @@ def test_prompt_carries_the_current_time_in_the_project_timezone():
     agent = ScriptedAgent([Final("ok", None)])
     handle([message_for("e1")], agent)
     assert "2026-12-11T09:00:00Z (UTC), 2026-12-11T18:00:00+09:00 (Asia/Tokyo" in agent.inputs[0]
+
+
+def test_the_asking_rules_of_the_project_reach_the_tools():
+    """設定の決まりが run に渡らないと、質問の検査は黙って消える。"""
+    (rule,) = load_schedules(REPO_ROOT / "config").asking["k2-door"]
+    question = json.dumps({"thread_key": "t-1", "text": "@岡村 何時からですか？"})
+    outcomes = {}
+    for asking in ({"demo": (rule,)}, {}):
+        agent = ScriptedAgent(
+            [NeedsTools((ToolCall("c1", "post_message", question),), None, "r1"), Final("ok", None)]
+        )
+        deps = replace(
+            make_deps(agent), schedules=Schedules([], {"demo": "Asia/Tokyo"}, asking=asking)
+        )
+        worker._handle(FakeReceiver(), "demo", [message_for("e1")], deps)
+        outcomes[bool(asking)] = agent.branches[-1][1][0]["output"]
+    assert "ask_member" in outcomes[True]
+    assert outcomes[False].startswith("キューに入れた")

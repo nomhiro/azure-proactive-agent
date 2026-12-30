@@ -17,6 +17,18 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any, Literal
 
+from proactive_agent.asking import (
+    MEMO_HEADER,
+    NO_ASKS,
+    AskDesk,
+    AskRule,
+    is_memo,
+    looks_like_question,
+    memo_quotes,
+    memo_sources,
+    quotes_any,
+    refusal_to_ask,
+)
 from proactive_agent.chat import ChatReader, is_valid_thread_key, message_rows, thread_id_for
 from proactive_agent.github_client import GitHubApiError
 from proactive_agent.github_read import LOG_LINES_DEFAULT, LOG_LINES_MAX, MAX_LIST, GitHubReader
@@ -28,6 +40,7 @@ from proactive_agent.turns import ToolCall
 from proactive_agent.workplace_read import (
     DEFAULT_SEARCH,
     DEFAULT_TROUBLES,
+    KIND_TROUBLE,
     MAX_SEARCH,
     MAX_TROUBLES,
     RecordNotFound,
@@ -45,6 +58,9 @@ GITHUB_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 DEFAULT_THREAD_LIST = 10
 MAX_THREAD_LIST = 30
 READ_THREAD_LIMIT = 20  # read_thread が返す最近の書き込みの数
+MAX_QUESTION_CHARS = 200
+TODAY_ASKS_SCAN = 200  # その日の質問を数えるために読む、エージェントの書き込みの数
+_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]+")
 
 
 class ToolArgumentError(Exception):
@@ -93,6 +109,8 @@ class ToolContext:
     # 模擬の職場の記録を読むもの。担当に workplace があるプロジェクトだけにある（None は読めない）。
     # 読める職場は、その担当の workplaces だけ
     workplace: WorkplaceReader | None = None
+    # 人に質問してよい数と時刻。決まりのないプロジェクトでは空
+    asks: AskDesk = NO_ASKS
 
     @property
     def scope(self) -> MemoryScope:
@@ -175,8 +193,107 @@ def _followup_list(ctx: ToolContext, args: dict[str, Any]) -> str:
 
 
 def _post_message(ctx: ToolContext, args: dict[str, Any]) -> str:
-    ctx.posts.add(_string_arg(args, "thread_key"), _string_arg(args, "text"))
+    thread_key, text = _string_arg(args, "thread_key"), _string_arg(args, "text")
+    _refuse_question_to_limited_member(ctx, thread_key, text)
+    if is_memo(text):
+        _check_memo(ctx, text)
+    return _queue_post(ctx, thread_key, text)
+
+
+def _queue_post(ctx: ToolContext, thread_key: str, text: str) -> str:
+    ctx.posts.add(thread_key, text)
     return f"キューに入れた（この run で {len(ctx.posts.posts)} 件目。run が成功したあとに届く）"
+
+
+def _refuse_question_to_limited_member(ctx: ToolContext, thread_key: str, text: str) -> None:
+    """質問の数と時刻に決まりがある人への質問は、ask_member だけで書かせる。
+
+    宛先は charter と同じ決まりで読む。`@呼び名` があればその人、なければスレッドを始めた人。
+    """
+    if not ctx.asks.rules or not looks_like_question(text):
+        return
+    rule = next((r for r in ctx.asks.rules if r.mentioned_in(text)), None)
+    if rule is None and "@" not in text and is_valid_thread_key(thread_key):
+        project_id = ctx.scope.project_id
+        thread = ctx.chat.get_thread(project_id, thread_id_for(project_id, thread_key))
+        starter = thread.created_by.id if thread else None
+        rule = next((r for r in ctx.asks.rules if r.member_id == starter), None)
+    if rule is not None:
+        raise ToolArgumentError(
+            f"{rule.handles[0]}への質問は post_message では書けない。ask_member を使う"
+        )
+
+
+def _check_memo(ctx: ToolContext, text: str) -> None:
+    """勘所メモは、出どころの ID が全部実在し、本人の言葉がそのまま引いてあるときだけ書ける。"""
+    if not text.lstrip().startswith(MEMO_HEADER):
+        raise ToolArgumentError(f"勘所メモの 1 行めは {MEMO_HEADER} にする")
+    sources = memo_sources(text)
+    if not sources:
+        raise ToolArgumentError("勘所メモの最後に「出どころ: <ID>, <ID>」の行がない")
+    messages, unknown = [], []
+    for source in dict.fromkeys(sources):
+        message = ctx.chat.get_message(ctx.scope.project_id, source)
+        if message is not None:
+            messages.append(message)
+        elif ctx.workplace is None or ctx.workplace.find(source) is None:
+            unknown.append(source)
+    if unknown:
+        raise ToolArgumentError(
+            f"出どころの {', '.join(unknown)} は、書き込みの ID でも記録の ID でもない。"
+            "品番や説明は出どころに書かず、実在する ID だけにする"
+        )
+    said = [m.text for m in messages if m.author.kind == "member"]
+    if not said:
+        raise ToolArgumentError("出どころに、答えてくれた人の書き込みの ID（cm- で始まる）がない")
+    if not quotes_any(memo_quotes(text), said):
+        raise ToolArgumentError(
+            "出どころの書き込みにある本人の言葉を、言い換えずに「」で引く（時刻、量、条件など）"
+        )
+
+
+def _asked_today(ctx: ToolContext, rule: AskRule) -> int:
+    """その人に今日聞いた数。この run の再配信で、自分の前の書き込みを数えない。"""
+    project_id, desk = ctx.scope.project_id, ctx.asks
+    stored = ctx.chat.agent_messages_since(project_id, desk.midnight(), TODAY_ASKS_SCAN)
+    earlier = [m.text for m in stored if m.run_id != desk.run_id]
+    return sum(rule.is_question(t) for t in (*earlier, *(p.text for p in ctx.posts.posts)))
+
+
+def _ask_member(ctx: ToolContext, args: dict[str, Any]) -> str:
+    if not ctx.asks.rules:
+        raise ToolArgumentError("このプロジェクトでは ask_member を使わない。post_message で聞く")
+    handle = _string_arg(args, "member")
+    rule = ctx.asks.rule_for(handle)
+    if rule is None:
+        known = ", ".join(r.handles[0] for r in ctx.asks.rules)
+        raise ToolArgumentError(f"ask_member で聞ける相手は {known} だけ")
+    refusal = refusal_to_ask(rule, _asked_today(ctx, rule), ctx.asks.now())
+    if refusal:
+        raise ToolArgumentError(refusal)
+    incident_id = _string_arg(args, "incident_id").strip()
+    record = ctx.workplace.find(incident_id) if ctx.workplace else None
+    if record is None or record.kind != KIND_TROUBLE:
+        raise ToolArgumentError(
+            f"incident_id {incident_id!r} は不具合連絡の ID ではない。過去トラや品番ではなく、"
+            "いま聞きたい不具合連絡の ID を workplace_list_troubles で確かめて入れる"
+        )
+    question = _string_arg(args, "question").strip()
+    if not question or len(question) > MAX_QUESTION_CHARS or "\n" in question:
+        raise ToolArgumentError(f"question は 1 行で、1 から {MAX_QUESTION_CHARS} 文字")
+    if "@" in question:
+        raise ToolArgumentError("question に @ は書かない。宛先は worker が付ける")
+    others = [
+        word
+        for word in dict.fromkeys(_WORD.findall(question))
+        if word != incident_id and ctx.workplace and ctx.workplace.find(word)
+    ]
+    if others:
+        raise ToolArgumentError(
+            f"question に別の記録の ID（{', '.join(others)}）を書かない。"
+            f"{incident_id} のこととして聞く"
+        )
+    return _queue_post(ctx, _string_arg(args, "thread_key"), rule.compose(incident_id, question))
 
 
 def _list_threads(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -495,6 +612,7 @@ _HANDLERS: dict[str, Handler] = {
     "followup_cancel": _followup_cancel,
     "followup_list": _followup_list,
     "post_message": _post_message,
+    "ask_member": _ask_member,
     "list_threads": _list_threads,
     "read_thread": _read_thread,
     "github_list_pulls": _github_list_pulls,
